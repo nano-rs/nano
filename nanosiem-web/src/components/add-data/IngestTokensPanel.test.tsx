@@ -24,11 +24,16 @@ const calls = vi.hoisted(() => ({
   bindInstallToken: vi.fn(),
 }));
 
-// Radix Select needs these in jsdom.
+// Radix Select and Checkbox (inside forms) need these in jsdom.
 beforeEach(() => {
   Element.prototype.hasPointerCapture ??= () => false;
   Element.prototype.releasePointerCapture ??= () => {};
   Element.prototype.scrollIntoView ??= () => {};
+  globalThis.ResizeObserver ??= class {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  };
 });
 
 vi.mock('@/contexts/AuthContext', () => ({

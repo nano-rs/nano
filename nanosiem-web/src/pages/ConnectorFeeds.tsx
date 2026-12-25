@@ -306,6 +306,7 @@ export function ConnectorFeeds() {
       <LogSourcesPageHeader
         icon={CloudDownload}
         title={<Term id="pull-feed">3rd-Party Feeds</Term>}
+        description="Configure scheduled API pull connectors for SaaS, identity, and security platforms."
         actions={
           <>
             {canViewFeeds && (

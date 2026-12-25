@@ -445,7 +445,12 @@ pub fn build_ocsf_detection_finding_2004(input: &DetectionFinding2004Input<'_>) 
     } else if !input.risk_entity_type.trim().is_empty() {
         input.risk_entity_type.trim().to_ascii_lowercase()
     } else {
-        infer_risk_entity_type(effective_entity, input.risk_entity_field).to_string()
+        infer_risk_entity_type_for_rows(
+            effective_entity,
+            input.risk_entity_field,
+            input.matched_rows,
+        )
+        .to_string()
     };
 
     let resources: Vec<Value> = if effective_entity.is_empty() {
@@ -726,27 +731,132 @@ pub fn infer_risk_entity_type(entity: &str, field_name: Option<&str>) -> &'stati
     if entity.contains('@') {
         return "email";
     }
-    if let Some(field) = field_name {
-        if field_has_token(field, "cloud") && field_has_token(field, "account") {
-            return CLOUD_ACCOUNT_ENTITY_TYPE;
-        }
-        if field_has_token(field, "ip") {
-            return "ip";
-        }
-        if field_has_token(field, "host") || field_has_token(field, "hostname") {
-            return "hostname";
-        }
-        if field_has_token(field, "user") {
-            return "user";
-        }
-        if field_has_token(field, "hash") || field_has_token(field, "hashes") {
-            return "hash";
-        }
-        if field_has_token(field, "domain") {
-            return "domain";
-        }
+    if let Some(etype) = field_name.and_then(infer_entity_type_from_field_name) {
+        return etype;
     }
     infer_entity_type_from_value(entity)
+}
+
+/// Infer canonical risk entity type using field-name tokens first, then explicit or
+/// relation-derived deviation `subject_kind` metadata on matched `class_uid = 2099` /
+/// behavioral rows, before falling back to heuristic value-based inference.
+///
+/// Prevents dotless hostnames (e.g. `ws-01`) on deviation rows from being guessed as `"user"`,
+/// and dotted usernames (e.g. `jane.doe`) with `subject_kind = "user"` from being guessed as
+/// `"hostname"`.
+pub fn infer_risk_entity_type_for_rows(
+    entity: &str,
+    field_name: Option<&str>,
+    matched_rows: &[Value],
+) -> &'static str {
+    let entity = entity.trim();
+    if entity.contains('@') {
+        return "email";
+    }
+    if let Some(etype) = field_name.and_then(infer_entity_type_from_field_name) {
+        return etype;
+    }
+    if let Some(etype) = matched_rows
+        .iter()
+        .find_map(|row| infer_deviation_row_entity_type(entity, row))
+    {
+        return etype;
+    }
+    infer_entity_type_from_value(entity)
+}
+
+/// Map a deviation/baseline `subject_kind` (or `entity_kind`) value onto NanoSIEM's canonical
+/// risk entity type vocabulary (`hostname`, `ip`, `user`, `email`, `domain`, `hash`,
+/// `cloud_account`), matching `ENTITY_TYPE_PRECEDENCE` and `canonical_risk_entity_type`.
+pub fn map_subject_kind_to_risk_entity_type(kind: &str, entity: &str) -> Option<&'static str> {
+    match kind.trim().to_ascii_lowercase().as_str() {
+        "host" | "hostname" | "device" | "computer" | "endpoint" | "fqdn" | "server" | "node"
+        | "workload" | "asset" | "machine" => Some("hostname"),
+        "ip" | "src_ip" | "dst_ip" | "dest_ip" | "ip_address" | "ipaddress" | "address" => {
+            Some("ip")
+        }
+        "domain" | "dns_domain" => Some("domain"),
+        "email" | "email_addr" | "email_address" => Some("email"),
+        "hash" | "file_hash" | "sha256" | "sha1" | "md5" => Some("hash"),
+        "cloud_account" | "aws_account" | "gcp_project" | "azure_subscription" => {
+            Some(CLOUD_ACCOUNT_ENTITY_TYPE)
+        }
+        "user" | "username" | "user_name" | "principal" | "account" | "actor" | "identity"
+        | "role" | "service" | "service_account" => {
+            Some(if entity.trim().contains('@') { "email" } else { "user" })
+        }
+        _ => None,
+    }
+}
+
+fn infer_entity_type_from_field_name(field: &str) -> Option<&'static str> {
+    if field_has_token(field, "cloud") && field_has_token(field, "account") {
+        return Some(CLOUD_ACCOUNT_ENTITY_TYPE);
+    }
+    if field_has_token(field, "ip") {
+        return Some("ip");
+    }
+    if field_has_token(field, "host") || field_has_token(field, "hostname") {
+        return Some("hostname");
+    }
+    if field_has_token(field, "user") {
+        return Some("user");
+    }
+    if field_has_token(field, "hash") || field_has_token(field, "hashes") {
+        return Some("hash");
+    }
+    if field_has_token(field, "domain") {
+        return Some("domain");
+    }
+    None
+}
+
+fn infer_deviation_row_entity_type(entity: &str, row: &Value) -> Option<&'static str> {
+    // Ignore unrelated non-deviation OCSF classes (e.g. class_uid = 3002) that carry no
+    // `deviation.*` attributes so a stray top-level `subject_kind` never mislabels them.
+    let has_deviation_keys = row.get("deviation").is_some()
+        || row
+            .as_object()
+            .is_some_and(|o| o.keys().any(|k| k.starts_with("deviation.")));
+    if let Some(cid) = row.get("class_uid").and_then(json_value_to_i64) {
+        if cid != nanosiem_core::schema::DEVIATION_CLASS_UID as i64 && !has_deviation_keys {
+            return None;
+        }
+    }
+
+    // Only apply deviation subject metadata when `deviation.subject` is absent or matches `entity`,
+    // so a host deviation row's `subject_kind` never overrides an unrelated entity column.
+    if let Some(subj) = lookup_json_field_str(row, "deviation.subject") {
+        if !subj.eq_ignore_ascii_case(entity) {
+            return None;
+        }
+    }
+
+    for key in [
+        "deviation.subject_kind",
+        "subject_kind",
+        "entity_kind",
+        "primary_subject_kind",
+    ] {
+        if let Some(kind) = lookup_json_field_str(row, key) {
+            if let Some(mapped) = map_subject_kind_to_risk_entity_type(&kind, entity) {
+                return Some(mapped);
+            }
+        }
+    }
+
+    if let Some(relation) = lookup_json_field_str(row, "deviation.relation") {
+        let object = lookup_json_field_str(row, "deviation.object").unwrap_or_default();
+        let (_, derived_kind, _) =
+            nanosiem_core::behavior::episodes::classify_deviation_relation(
+                &relation, entity, &object,
+            );
+        if let Some(mapped) = map_subject_kind_to_risk_entity_type(derived_kind, entity) {
+            return Some(mapped);
+        }
+    }
+
+    None
 }
 
 fn infer_entity_type_from_value(entity: &str) -> &'static str {
@@ -793,7 +903,12 @@ pub fn extract_risk_entity_from_alert(
                 .or_else(|| lookup_json_field_str(row, mapped.as_ref()))
             {
                 if !val.eq_ignore_ascii_case("unknown") {
-                    let etype = infer_risk_entity_type(&val, Some(raw_field)).to_string();
+                    let etype = infer_risk_entity_type_for_rows(
+                        &val,
+                        Some(raw_field),
+                        std::slice::from_ref(row),
+                    )
+                    .to_string();
                     return (val, etype, Some(raw_field.to_string()));
                 }
             }
@@ -809,13 +924,14 @@ pub fn extract_risk_entity_from_alert(
                 let v = val.trim();
                 if !v.is_empty() && !v.eq_ignore_ascii_case("unknown") {
                     let field_opt = (!f.is_empty()).then_some(f);
-                    let etype = infer_risk_entity_type(v, field_opt).to_string();
+                    let etype =
+                        infer_risk_entity_type_for_rows(v, field_opt, matched_rows).to_string();
                     return (v.to_string(), etype, field_opt.map(str::to_string));
                 }
             } else {
                 let v = segment.trim();
                 if !v.is_empty() && !v.eq_ignore_ascii_case("unknown") {
-                    let etype = infer_risk_entity_type(v, None).to_string();
+                    let etype = infer_risk_entity_type_for_rows(v, None, matched_rows).to_string();
                     return (v.to_string(), etype, None);
                 }
             }
@@ -836,12 +952,18 @@ pub fn extract_risk_entity_from_alert(
         "cloud.account.uid",
         "file.hashes.sha256",
         "process.file.hashes.sha256",
+        "deviation.subject",
     ];
     for row in matched_rows {
         for &field in OCSF_ENTITY_CANDIDATES {
             if let Some(val) = lookup_json_field_str(row, field) {
                 if !val.eq_ignore_ascii_case("unknown") {
-                    let etype = infer_risk_entity_type(&val, Some(field)).to_string();
+                    let etype = infer_risk_entity_type_for_rows(
+                        &val,
+                        Some(field),
+                        std::slice::from_ref(row),
+                    )
+                    .to_string();
                     return (val, etype, Some(field.to_string()));
                 }
             }
@@ -1113,7 +1235,7 @@ fn resolve_finding_row_entity_type(entity: &str, stamped_type: &str) -> &'static
     }
     match stamped_type.trim().to_ascii_lowercase().as_str() {
         "ip" => return "ip",
-        "hostname" => return "hostname",
+        "hostname" | "host" => return "hostname",
         "user" => return "user",
         "hash" => return "hash",
         "cloud_account" => return CLOUD_ACCOUNT_ENTITY_TYPE,
@@ -6630,20 +6752,41 @@ fn sanitize_evidence_value(val: &Value, max_str_chars: usize, preserve_full_str:
     }
 }
 
-/// Build one OCSF `2004` `evidences[]` entry (`{"data": ...}`) stripped of raw-text bloat,
-/// with strings truncated to `<= 512` chars and total serialized JSON capped at `<= 2 KiB`,
+/// Build one OCSF `2004` `evidences[]` entry (`{"uid": ..., "data": ...}`) stripped of raw-text
+/// bloat, with strings truncated to `<= 512` chars and total serialized JSON capped at `<= 2 KiB`,
+/// populating `uid` from the matched event's `id` / `_id` / `metadata.uid` when non-empty and
 /// ALWAYS preserving `data.source_type` for row-level `finding_origin_visible` RBAC.
 fn build_bounded_finding_evidence(row: &Value) -> Value {
     use nanosiem_core::detection::match_payload::json_len;
 
+    let evidence_uid = lookup_json_field_str(row, "id")
+        .or_else(|| lookup_json_field_str(row, "_id"))
+        .or_else(|| lookup_json_field_str(row, "metadata.uid"))
+        .map(|s| truncate_evidence_str(&s, MAX_FINDING_EVIDENCE_STRING_CHARS));
+
     let data = sanitize_evidence_value(row, MAX_FINDING_EVIDENCE_STRING_CHARS, false);
-    let mut item = json!({ "data": data });
+    let mut item_map = Map::new();
+    if let Some(ref uid) = evidence_uid {
+        item_map.insert("uid".to_string(), Value::String(uid.clone()));
+    }
+    item_map.insert("data".to_string(), data);
+    let mut item = Value::Object(item_map);
     if json_len(&item) <= MAX_FINDING_EVIDENCE_ITEM_BYTES {
         return item;
     }
 
     if !item.get("data").is_some_and(Value::is_object) {
-        return json!({ "data": {} });
+        let mut fallback = Map::new();
+        if let Some(uid) = evidence_uid {
+            let bounded_uid = if uid.len() > 256 {
+                truncate_evidence_str(&uid, 128)
+            } else {
+                uid
+            };
+            fallback.insert("uid".to_string(), Value::String(bounded_uid));
+        }
+        fallback.insert("data".to_string(), json!({}));
+        return Value::Object(fallback);
     }
 
     // 1. Drop non-essential keys while retaining `source_type`, identity/envelope, and entity/
@@ -6655,7 +6798,13 @@ fn build_bounded_finding_evidence(row: &Value) -> Value {
         return item;
     }
 
-    // 2. Tighten remaining string values (except `source_type`) to 128 chars.
+    // 2. Tighten remaining string values (except `source_type`) to 128 chars, and bound
+    //    oversized multi-byte `uid` strings so the 2 KiB cap is always achievable.
+    if let Some(Value::String(uid)) = item.get_mut("uid") {
+        if uid.len() > 256 {
+            *uid = truncate_evidence_str(uid, 128);
+        }
+    }
     if let Some(obj) = item.get_mut("data").and_then(Value::as_object_mut) {
         let shrunk = sanitize_evidence_value(&Value::Object(std::mem::take(obj)), 128, false);
         if let Value::Object(new_map) = shrunk {
@@ -9713,5 +9862,278 @@ mod tests {
         assert!(capped_empty.executed_gear.is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finding_2004_populates_evidences_uid_from_id_or_metadata_uid_and_validates_ocsf() {
+        let huge_blob = "x".repeat(4096);
+        let matched = vec![
+            json!({
+                "id": "019a0000-0000-8000-8000-000000000111",
+                "source_type": "windows_sysmon",
+                "device.hostname": "WIN-SRV-01",
+                "unmapped.extra": huge_blob,
+            }),
+            json!({
+                "id": "",
+                "metadata": { "uid": "meta-uid-nested-222" },
+                "source_type": "okta",
+            }),
+            json!({
+                "metadata.uid": "meta-uid-flat-333",
+                "source_type": "aws_cloudtrail",
+            }),
+            json!({
+                "source_type": "zeek_dns",
+                "query.hostname": "no-id.example",
+            }),
+        ];
+
+        let finding = build_ocsf_detection_finding_2004(&DetectionFinding2004Input {
+            finding_uid: "019a0000-0000-7000-8000-000000000999",
+            rule_id: "019a0000-0000-7000-8000-000000000888",
+            rule_name: "Evidence UID Contract Test",
+            severity: "high",
+            risk_score: 75,
+            risk_entity: "WIN-SRV-01",
+            risk_entity_type: "hostname",
+            risk_entity_field: Some("device.hostname"),
+            detection_path: "nanostore_scheduled",
+            signal_type: "alert",
+            rule_mode: "alerting",
+            is_late_arrival_backcheck: false,
+            dedup_hash: "dedup-ev-uid",
+            match_count: 4,
+            event_time_ms: 1_765_000_000_000,
+            matched_rows: &matched,
+            origin_source_types: &["windows_sysmon".to_string(), "okta".to_string()],
+            mitre_tactics: &["TA0002".to_string()],
+            mitre_techniques: &["T1059".to_string()],
+            tenant_id: None,
+        });
+
+        let evidences = finding["evidences"]
+            .as_array()
+            .expect("evidences array expected");
+        assert_eq!(evidences.len(), 4);
+        assert_eq!(evidences[0]["uid"], "019a0000-0000-8000-8000-000000000111");
+        assert_eq!(evidences[0]["data"]["source_type"], "windows_sysmon");
+        assert!(
+            nanosiem_core::detection::match_payload::json_len(&evidences[0])
+                <= MAX_FINDING_EVIDENCE_ITEM_BYTES,
+            "evidence item with uid must remain within 2 KiB cap"
+        );
+        assert_eq!(evidences[1]["uid"], "meta-uid-nested-222");
+        assert_eq!(evidences[2]["uid"], "meta-uid-flat-333");
+        assert!(
+            evidences[3].get("uid").is_none(),
+            "evidence without id/metadata.uid must omit uid: {:?}",
+            evidences[3]
+        );
+
+        let mut ocsf_only = finding.clone();
+        ocsf_only.as_object_mut().unwrap().remove("source_type");
+        let res = nanosiem_core::parsers::validate_ocsf_event(&ocsf_only);
+        assert!(
+            res.valid,
+            "OCSF 1.10.0 contract validation failed with evidences[].uid: {:#?}",
+            res.errors
+        );
+    }
+
+    #[test]
+    fn deviation_subject_kind_resolves_risk_entity_type_without_string_guessing() {
+        // 1. Dotless hostname `ws-01` with explicit `deviation.subject_kind = "host"` MUST
+        //    resolve to canonical `"hostname"` (never guessed as `"user"`!).
+        let host_row_flat = json!({
+            "class_uid": 2099,
+            "deviation.subject": "ws-01",
+            "deviation.subject_kind": "host",
+            "deviation.relation": "custom.endpoint_anomaly",
+            "deviation.origin_source_type": "windows_sysmon",
+        });
+        assert_eq!(
+            infer_risk_entity_type_for_rows(
+                "ws-01",
+                Some("deviation.subject"),
+                std::slice::from_ref(&host_row_flat),
+            ),
+            "hostname"
+        );
+        let (entity, etype, field) = extract_risk_entity_from_alert(
+            Some("deviation.subject"),
+            "deviation.subject=ws-01",
+            std::slice::from_ref(&host_row_flat),
+        );
+        assert_eq!(entity, "ws-01");
+        assert_eq!(etype, "hostname");
+        assert_eq!(field.as_deref(), Some("deviation.subject"));
+
+        // Nested JSON `deviation: { subject_kind: "host" }` and top-level `subject_kind` / `entity_kind`.
+        let host_row_nested = json!({
+            "class_uid": 2099,
+            "deviation": { "subject": "ws-01", "subject_kind": "host" },
+        });
+        assert_eq!(
+            infer_risk_entity_type_for_rows("ws-01", None, &[host_row_nested]),
+            "hostname"
+        );
+        let top_subject_kind = json!({
+            "class_uid": 2099,
+            "deviation.subject": "ws-02",
+            "subject_kind": "host",
+        });
+        assert_eq!(
+            infer_risk_entity_type_for_rows("ws-02", Some("deviation.subject"), &[top_subject_kind]),
+            "hostname"
+        );
+        let top_entity_kind = json!({
+            "class_uid": 2099,
+            "deviation.subject": "ws-03",
+            "entity_kind": "device",
+        });
+        assert_eq!(
+            infer_risk_entity_type_for_rows("ws-03", Some("deviation.subject"), &[top_entity_kind]),
+            "hostname"
+        );
+
+        // 2. Real WS-B `class_uid = 2099` row without explicit `subject_kind` derives `host`
+        //    from `deviation.relation` (`process.*` / `file.*` / `registry.*` / `network.*`).
+        let wsb_host_row = json!({
+            "class_uid": 2099,
+            "deviation.relation": "process.host_rare_parent_child",
+            "deviation.subject": "ws-01",
+            "deviation.object": "winword.exe->powershell.exe",
+        });
+        assert_eq!(
+            infer_risk_entity_type_for_rows("ws-01", Some("deviation.subject"), &[wsb_host_row]),
+            "hostname"
+        );
+
+        // 3. Explicit `user` (including dotted `jane.doe`!), `ip`, `domain`, `service`/`role`/
+        //    `account`/`principal`, and `cloud_account`.
+        let user_row = json!({
+            "class_uid": 2099,
+            "deviation.subject": "jdoe",
+            "deviation.subject_kind": "user",
+        });
+        assert_eq!(
+            infer_risk_entity_type_for_rows("jdoe", Some("deviation.subject"), &[user_row]),
+            "user"
+        );
+        let dotted_user_row = json!({
+            "class_uid": 2099,
+            "deviation.subject": "jane.doe",
+            "deviation.subject_kind": "user",
+        });
+        assert_eq!(
+            infer_risk_entity_type_for_rows("jane.doe", Some("deviation.subject"), &[dotted_user_row]),
+            "user"
+        );
+        let ip_row = json!({
+            "class_uid": 2099,
+            "deviation.subject": "10.1.2.3",
+            "deviation.subject_kind": "ip",
+        });
+        assert_eq!(
+            infer_risk_entity_type_for_rows("10.1.2.3", Some("deviation.subject"), &[ip_row]),
+            "ip"
+        );
+        let domain_row = json!({
+            "class_uid": 2099,
+            "deviation.subject": "evil.example",
+            "deviation.subject_kind": "domain",
+        });
+        assert_eq!(
+            infer_risk_entity_type_for_rows("evil.example", Some("deviation.subject"), &[domain_row]),
+            "domain"
+        );
+        for kind in ["service", "role", "account", "principal", "service_account"] {
+            let row = json!({
+                "class_uid": 2099,
+                "deviation.subject": "svc-deploy",
+                "deviation.subject_kind": kind,
+            });
+            assert_eq!(
+                infer_risk_entity_type_for_rows("svc-deploy", Some("deviation.subject"), &[row]),
+                "user",
+                "kind={kind}"
+            );
+        }
+        let cloud_acct_row = json!({
+            "class_uid": 2099,
+            "deviation.subject": "123456789012",
+            "deviation.subject_kind": "cloud_account",
+        });
+        assert_eq!(
+            infer_risk_entity_type_for_rows(
+                "123456789012",
+                Some("deviation.subject"),
+                &[cloud_acct_row],
+            ),
+            CLOUD_ACCOUNT_ENTITY_TYPE
+        );
+
+        // 4. Non-subject field (`src_endpoint.ip`) on a host deviation row keeps its own type!
+        let multi_field_row = json!({
+            "class_uid": 2099,
+            "deviation.subject": "ws-01",
+            "deviation.subject_kind": "host",
+            "src_endpoint.ip": "10.1.2.3",
+        });
+        assert_eq!(
+            infer_risk_entity_type_for_rows(
+                "10.1.2.3",
+                Some("src_endpoint.ip"),
+                std::slice::from_ref(&multi_field_row),
+            ),
+            "ip"
+        );
+        assert_eq!(
+            infer_risk_entity_type_for_rows(
+                "10.1.2.3",
+                None,
+                std::slice::from_ref(&multi_field_row),
+            ),
+            "ip"
+        );
+
+        // 5. `build_ocsf_detection_finding_2004` populates `resources[0].type = "hostname"` and
+        //    `resources[0].hostname = "ws-01"` when `risk_entity_type` is empty on a host deviation.
+        let finding = build_ocsf_detection_finding_2004(&DetectionFinding2004Input {
+            finding_uid: "019a0000-0000-7000-8000-000000001111",
+            rule_id: "019a0000-0000-7000-8000-000000002222",
+            rule_name: "Host Deviation Rule",
+            severity: "medium",
+            risk_score: 0,
+            risk_entity: "ws-01",
+            risk_entity_type: "",
+            risk_entity_field: Some("deviation.subject"),
+            detection_path: "nanostore_live",
+            signal_type: "detection_match",
+            rule_mode: "live",
+            is_late_arrival_backcheck: false,
+            dedup_hash: "dedup-dev-host",
+            match_count: 1,
+            event_time_ms: 1_765_000_000_000,
+            matched_rows: std::slice::from_ref(&host_row_flat),
+            origin_source_types: &["windows_sysmon".to_string()],
+            mitre_tactics: &[],
+            mitre_techniques: &[],
+            tenant_id: None,
+        });
+        assert_eq!(finding["resources"][0]["type"], "hostname");
+        assert_eq!(finding["resources"][0]["hostname"], "ws-01");
+        assert_eq!(finding["observables"][0]["type_id"], 1);
+
+        // 6. Unrelated non-deviation OCSF class with stray top-level `subject_kind` is ignored.
+        let non_dev_row = json!({
+            "class_uid": 3002,
+            "subject_kind": "host",
+        });
+        assert_eq!(
+            infer_risk_entity_type_for_rows("jdoe", None, &[non_dev_row]),
+            "user"
+        );
     }
 }

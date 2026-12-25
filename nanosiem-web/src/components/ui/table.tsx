@@ -9,7 +9,7 @@ function Table({ className, ref, ...props }: React.HTMLAttributes<HTMLTableEleme
     <div className="relative w-full overflow-auto">
       <table
         ref={ref}
-        className={cn('w-full caption-bottom text-sm', className)}
+        className={cn('w-full caption-bottom text-[12px]', className)}
         {...props}
       />
     </div>
@@ -18,7 +18,7 @@ function Table({ className, ref, ...props }: React.HTMLAttributes<HTMLTableEleme
 
 function TableHeader({ className, ref, ...props }: React.HTMLAttributes<HTMLTableSectionElement> & { ref?: React.Ref<HTMLTableSectionElement> }) {
   return (
-    <thead ref={ref} className={cn('[&_tr]:border-b', className)} {...props} />
+    <thead ref={ref} className={cn('[&_tr]:border-b [&_tr]:border-border', className)} {...props} />
   );
 }
 
@@ -50,7 +50,7 @@ function TableRow({ className, ref, ...props }: React.HTMLAttributes<HTMLTableRo
     <tr
       ref={ref}
       className={cn(
-        'border-b transition-colors hover:bg-muted/50 data-[state=selected]:bg-muted',
+        'border-b border-border transition-colors hover:bg-muted/50 data-[state=selected]:bg-muted',
         className
       )}
       {...props}
@@ -63,7 +63,7 @@ function TableHead({ className, ref, ...props }: React.ThHTMLAttributes<HTMLTabl
     <th
       ref={ref}
       className={cn(
-        'h-10 px-2 text-left align-middle font-medium text-muted-foreground [&:has([role=checkbox])]:pr-0 [&>[role=checkbox]]:translate-y-[2px]',
+        'h-8 px-2 text-left align-middle text-[11px] font-medium text-muted-foreground whitespace-nowrap [&:has([role=checkbox])]:pr-0 [&>[role=checkbox]]:translate-y-[2px]',
         className
       )}
       {...props}
@@ -76,7 +76,7 @@ function TableCell({ className, ref, ...props }: React.TdHTMLAttributes<HTMLTabl
     <td
       ref={ref}
       className={cn(
-        'p-2 align-middle [&:has([role=checkbox])]:pr-0 [&>[role=checkbox]]:translate-y-[2px]',
+        'px-2 py-1.5 align-middle [&:has([role=checkbox])]:pr-0 [&>[role=checkbox]]:translate-y-[2px]',
         className
       )}
       {...props}
@@ -88,7 +88,7 @@ function TableCaption({ className, ref, ...props }: React.HTMLAttributes<HTMLTab
   return (
     <caption
       ref={ref}
-      className={cn('mt-4 text-sm text-muted-foreground', className)}
+      className={cn('mt-3 text-[11px] text-muted-foreground', className)}
       {...props}
     />
   );

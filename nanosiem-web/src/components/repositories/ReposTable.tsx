@@ -6,12 +6,13 @@
 import { Term } from '@/components/ui/term';
 import type { ReactNode } from 'react';
 import {
-  Box,
   Download,
   GitCommit,
   Search as SearchIcon,
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
+import { BetaBadge } from '@/components/ui/beta-badge';
+import { PageHeader } from '@/components/ui/page-header';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { PermissionAction } from './PermissionAction';
 import { Chk, FilterPills, SeverityDot, StatusChip } from './chips';
@@ -35,30 +36,25 @@ interface HeaderProps {
 
 export function ReposHeader({ airgapSlot, pushTargetsSlot }: HeaderProps) {
   return (
-    <div className="shrink-0 border-b border-border bg-card/30 px-5 py-3.5 flex items-start gap-4">
-      <div className="w-[38px] h-[38px] rounded-lg border border-border bg-card flex items-center justify-center shrink-0">
-        <Box className="w-[18px] h-[18px] text-foreground/70" strokeWidth={1.5} />
-      </div>
-      <div className="flex-1 min-w-0">
-        <div className="flex items-center gap-2.5 flex-wrap">
-          <div className="text-[16.5px] font-semibold tracking-[-0.01em] text-foreground">
-            Rule repositories
-          </div>
-          <span className="text-[10px] font-mono uppercase tracking-wider text-muted-foreground border border-border rounded px-1.5 py-px">
-            beta
-          </span>
-        </div>
-        <div className="text-[11.5px] text-muted-foreground mt-0.5 leading-relaxed max-w-[740px]">
-          Sync rules from Git. Your local edits are kept, and rules that differ from the repo show as <Term id="rule-drift">drift</Term>.
-        </div>
-      </div>
-
-      {pushTargetsSlot}
-
-      {airgapSlot && (
-        <div className="flex items-center shrink-0">{airgapSlot}</div>
-      )}
-    </div>
+    <PageHeader
+      className="shrink-0 border-b border-border bg-card/30 px-5 py-3.5"
+      title="Rule repositories"
+      badge={<BetaBadge />}
+      description={
+        <>
+          Sync rules from Git. Your local edits are kept, and rules that differ from the repo show as{' '}
+          <Term id="rule-drift">drift</Term>.
+        </>
+      }
+      actions={
+        pushTargetsSlot || airgapSlot ? (
+          <>
+            {pushTargetsSlot}
+            {airgapSlot}
+          </>
+        ) : undefined
+      }
+    />
   );
 }
 

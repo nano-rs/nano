@@ -29,6 +29,7 @@ import { LoadErrorBanner } from '@/components/ui/load-error-banner';
 
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
+import { PageHeader } from '@/components/ui/page-header';
 import { PivtIcon } from '@/components/icons/PivtIcon';
 import {
   Dialog,
@@ -562,48 +563,43 @@ export function Dashboards() {
         className="hidden"
       />
 
-      {/* Eyebrow + title row */}
-      <div className="flex items-start gap-4">
-        <div className="flex-1">
-          <div className="flex items-center gap-2 mb-2">
-            <LayoutDashboard className="w-[12px] h-[12px] text-primary" />
-            <span className="font-mono text-[10px] uppercase tracking-[0.14em] text-muted-foreground font-semibold">
-              Dashboard Index
-            </span>
-          </div>
-          <div className="text-[22px] font-semibold text-foreground tracking-[-0.01em]">Dashboards</div>
-        </div>
-        <div className="flex items-center gap-2 pt-1">
-          <Button variant="outline" size="sm" className="h-[30px]" onClick={() => refetch()}>
-            <RefreshCw className="w-[12px] h-[12px]" />
-            Refresh
-          </Button>
-          {canCreate && (
-            <Button
-              variant="outline"
-              size="sm"
-              className="h-[30px]"
-              onClick={handleImportClick}
-              disabled={importing}
-            >
-              {importing ? <LoadingIcon className="w-[12px] h-[12px]" /> : <Upload className="w-[12px] h-[12px]" />}
-              Import
+      {/* Page header */}
+      <PageHeader
+        title="Dashboards"
+        description="Build, import, and share security monitoring views powered by saved nPL visualizations."
+        actions={
+          <>
+            <Button variant="outline" size="sm" className="h-[30px]" onClick={() => refetch()}>
+              <RefreshCw className="w-[12px] h-[12px]" />
+              Refresh
             </Button>
-          )}
-          {canGenerate && (
-            <Button variant="outline" size="sm" className="h-[30px]" onClick={generateWithPivt}>
-              <PivtIcon className="w-[12px] h-[12px]" />
-              Generate with pivt
-            </Button>
-          )}
-          {canCreate && (
-            <Button size="sm" className="h-[30px]" onClick={() => openBlank()}>
-              <Plus className="w-[12px] h-[12px]" />
-              New Dashboard
-            </Button>
-          )}
-        </div>
-      </div>
+            {canCreate && (
+              <Button
+                variant="outline"
+                size="sm"
+                className="h-[30px]"
+                onClick={handleImportClick}
+                disabled={importing}
+              >
+                {importing ? <LoadingIcon className="w-[12px] h-[12px]" /> : <Upload className="w-[12px] h-[12px]" />}
+                Import
+              </Button>
+            )}
+            {canGenerate && (
+              <Button variant="outline" size="sm" className="h-[30px]" onClick={generateWithPivt}>
+                <PivtIcon className="w-[12px] h-[12px]" />
+                Generate with pivt
+              </Button>
+            )}
+            {canCreate && (
+              <Button size="sm" className="h-[30px]" onClick={() => openBlank()}>
+                <Plus className="w-[12px] h-[12px]" />
+                New Dashboard
+              </Button>
+            )}
+          </>
+        }
+      />
 
       {/* Tabs + search + density */}
       <div className="flex items-center gap-3 flex-wrap">

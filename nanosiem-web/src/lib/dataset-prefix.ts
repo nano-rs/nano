@@ -23,6 +23,8 @@ const KNOWN: Record<string, SearchDataset> = {
   risk: 'risk',
   signals: 'signals',
   signal: 'signals',
+  deviations: 'deviations',
+  deviation: 'deviations',
 };
 
 /** The dataset a leading token selects, and the query without it. */

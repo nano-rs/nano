@@ -1,0 +1,37 @@
+slug: slack_file_export_burst
+name: Slack file download / workspace export burst
+description: Flags abnormal spikes in Slack file downloads, public link creation, and workspace export operations per user.
+family: file
+mode: rate_burst
+privileged: false
+default_enabled: false
+default_shadow: true
+spec:
+  match:
+    class_uids: [6003, 6006]
+    source_types: [slack_audit, slack_access, slack_access_log]
+    where:
+      - field: api.operation
+        op: contains_any
+        values:
+          - file_download
+          - file_shared
+          - file_public
+          - export
+      - field: status_id
+        op: eq
+        value: "1"
+  subject:
+    fields:
+      - actor.user.name
+      - actor.user.uid
+    kind: user
+    normalizer: lower
+  thresholds:
+    min_active_days: 3
+    surprise_floor_bits: 6.5
+    burst_multiplier: 4.0
+    burst_floor: 20.0
+    fleet_common_damping: true
+  limits:
+    max_edges_per_tenant: 50000

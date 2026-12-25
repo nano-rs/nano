@@ -37,12 +37,14 @@ interface CodeLensProps {
   archived?: boolean;
   /** Extracted from the YAML frontmatter; purely for the tone of the toolbar badge. */
   detectionMode?: 'realtime' | 'scheduled' | null;
+  /** True on nano/spool deployments that expose `dataset: deviations`. */
+  continuousBaselines?: boolean;
   /** Triggered by the context menu Format Query entry. */
   onFormat?: () => void;
 }
 
 export const CodeLens = forwardRef<CodeMirrorEditorRef, CodeLensProps>(function CodeLens(
-  { value, onChange, onValidationChange, readOnly, archived, detectionMode, onFormat },
+  { value, onChange, onValidationChange, readOnly, archived, detectionMode, continuousBaselines = false, onFormat },
   ref,
 ) {
   // Context menu actions. We defer Cut/Copy/Paste/Select All/Undo/Redo to the
@@ -104,6 +106,7 @@ export const CodeLens = forwardRef<CodeMirrorEditorRef, CodeLensProps>(function 
               onChange={onChange}
               onValidationChange={onValidationChange}
               readOnly={readOnly}
+              continuousBaselines={continuousBaselines}
               className="h-full"
             />
           </div>

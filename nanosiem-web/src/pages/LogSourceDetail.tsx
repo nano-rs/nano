@@ -28,6 +28,9 @@ import { enclaveStorageKey } from '@/lib/enclave-isolation';
 
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
+import { MetaRow } from '@/components/ui/page-header';
+import { SectionLabel } from '@/components/ui/section-label';
+import { StatusText } from '@/components/ui/status-text';
 import { Textarea } from '@/components/ui/textarea';
 import { Switch } from '@/components/ui/switch';
 import {
@@ -376,11 +379,11 @@ export function LogSourceDetail() {
       const latestDeploy = deployments?.[0] ?? null;
       return {
         pageKey: 'log-source',
-        title: `Log Source · ${logSource.name}`,
+        title: `Log Source: ${logSource.name}`,
         entity: { kind: 'log_source', id: logSource.id, name: logSource.name },
         facts: [
           { label: 'source_type', value: sourceSlugs.join(', ') },
-          { label: 'status', value: `${logSource.deployed ? 'deployed' : 'undeployed'} · ${logSource.enabled ? 'enabled' : 'paused'}` },
+          { label: 'status', value: `${logSource.deployed ? 'deployed' : 'undeployed'}, ${logSource.enabled ? 'enabled' : 'paused'}` },
           { label: 'tab', value: activeTab },
           ...(draftStatus?.has_draft_changes ? [{ label: 'draft', value: 'unpublished changes' }] : []),
           ...(validationResult ? [{ label: 'vrl check', value: validationResult.valid ? 'valid' : `${validationResult.errors.length} error(s)` }] : []),
@@ -1193,74 +1196,39 @@ export function LogSourceHero({
     <div className="shrink-0 border-b border-border bg-card/40">
       {/* Top band */}
       <div className="px-5 pt-4 pb-3 flex items-start gap-4">
-        <div className="w-[38px] h-[38px] rounded-lg border border-border bg-card flex items-center justify-center shrink-0 mt-0.5">
-          <Rss className="w-[18px] h-[18px] text-muted-foreground" />
-        </div>
         <div className="flex-1 min-w-0">
-          <div className="flex items-center gap-2 flex-wrap">
-            <div className="text-[17px] font-semibold tracking-[-0.01em] text-foreground whitespace-nowrap truncate">
-              {source.name}
-            </div>
-            <span className="text-[10px] font-mono uppercase tracking-wider text-muted-foreground border border-border rounded px-1.5 py-px whitespace-nowrap">
-              Feed workspace
-            </span>
-            <span className="text-[10px] font-mono uppercase tracking-wider text-muted-foreground whitespace-nowrap">
-              {transportLabel} · Parser
-            </span>
-          </div>
+          <h1 className="text-[20px] font-semibold leading-tight tracking-tight text-foreground truncate">
+            {source.name}
+          </h1>
           {source.description && (
             <div
-              className="text-[11.5px] text-muted-foreground mt-1 leading-relaxed max-w-[820px] line-clamp-2"
+              className="text-[12px] text-muted-foreground mt-1 leading-relaxed max-w-[820px] line-clamp-2"
               title={descriptionSummary(source.description)}
             >
               {descriptionSummary(source.description)}
             </div>
           )}
-          <div className="flex items-center gap-1.5 mt-2 flex-wrap">
-            {source.deployed ? (
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <span
-                    tabIndex={0}
-                    className="inline-flex items-center gap-1 text-[10.5px] font-mono text-emerald-500 bg-emerald-500/15 rounded px-1.5 py-0.5 cursor-help focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                  >
-                    <Check className="w-3 h-3" /> DEPLOYED
-                  </span>
-                </TooltipTrigger>
-                <TooltipContent side="bottom" className="max-w-[320px] text-[11px]">
-                  Saved and live in the ingest pipeline. No need to redeploy unless you want to re-sync.
-                </TooltipContent>
-              </Tooltip>
-            ) : (
-              <span className="inline-flex items-center gap-1 text-[10.5px] font-mono text-foreground/80 bg-foreground/[0.05] border border-border rounded px-1.5 py-0.5">
-                READY
-              </span>
-            )}
+          <MetaRow className="mt-2 gap-x-3 gap-y-1">
+            <span>{transportLabel}</span>
+            <span className="font-mono text-[10.5px] text-foreground/80">{effectiveSourceType(source)}</span>
             {source.namespace && source.namespace !== 'default' && (
-              <span className="inline-flex items-center gap-1 text-[10.5px] font-mono text-foreground/80 bg-foreground/[0.03] border border-border rounded px-1.5 py-0.5">
-                {source.namespace}
-              </span>
+              <span className="font-mono text-[10.5px] text-foreground/80">{source.namespace}</span>
             )}
-            {source.validated ? (
-              <span className="inline-flex items-center gap-1 text-[10.5px] font-mono text-primary bg-primary/15 rounded px-1.5 py-0.5">
-                <Check className="w-3 h-3" /> Validated
-              </span>
-            ) : (
-              <span className="inline-flex items-center gap-1 text-[10.5px] font-mono text-amber-500 bg-amber-500/15 rounded px-1.5 py-0.5">
-                <AlertTriangle className="w-3 h-3" /> Not validated
-              </span>
+            {!source.deployed && (
+              <StatusText tone="neutral">Ready to deploy</StatusText>
+            )}
+            {!source.validated && (
+              <StatusText tone="warning">Not validated</StatusText>
             )}
             <OcsfAttestationBadge attestation={ocsfAttestation} />
             {dirty && (
-              <span className="inline-flex items-center gap-1 text-[10.5px] font-mono text-amber-500 bg-amber-500/15 rounded px-1.5 py-0.5">
-                <Edit className="w-3 h-3" /> Unsaved VRL changes
-              </span>
+              <StatusText tone="warning">Unsaved VRL changes</StatusText>
             )}
             {source.validation_error && (
               <Tooltip>
                 <TooltipTrigger asChild>
-                  <span className="inline-flex items-center gap-1 text-[10.5px] font-mono text-red-500 bg-red-500/15 rounded px-1.5 py-0.5 cursor-help">
-                    <AlertTriangle className="w-3 h-3" /> Validation failed
+                  <span tabIndex={0} className="inline-flex cursor-help focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring">
+                    <StatusText tone="danger">Validation failed</StatusText>
                   </span>
                 </TooltipTrigger>
                 <TooltipContent side="bottom" className="max-w-[420px] text-[11px]">
@@ -1268,7 +1236,7 @@ export function LogSourceHero({
                 </TooltipContent>
               </Tooltip>
             )}
-          </div>
+          </MetaRow>
         </div>
 
         {/* Live telemetry */}
@@ -1290,7 +1258,7 @@ export function LogSourceHero({
           <EnabledToggle checked={source.enabled} onClick={onToggleEnabled} />
           <span
             className={cn(
-              'text-[10.5px] font-mono uppercase tracking-wider',
+              'text-[11px] font-medium',
               source.enabled ? 'text-foreground/80' : 'text-muted-foreground',
             )}
           >
@@ -1311,10 +1279,10 @@ export function LogSourceHero({
         <div className="flex-1" />
         {deployAction.statusHint && (
           <span
-            className="hidden sm:inline-flex items-center gap-1.5 text-[10.5px] font-mono text-muted-foreground mr-1 whitespace-nowrap"
+            className="hidden sm:inline-flex items-center gap-1.5 text-[11px] text-muted-foreground mr-1 whitespace-nowrap"
             data-testid="deploy-status-hint"
           >
-            <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 shrink-0" />
+            <span className="w-1.5 h-1.5 rounded-full bg-success shrink-0" />
             {deployAction.statusHint}
           </span>
         )}
@@ -1324,7 +1292,7 @@ export function LogSourceHero({
             size="sm"
             disabled={undeploying}
             onClick={onUndeploy}
-            className="h-7 gap-1.5 text-amber-500 hover:text-amber-500 hover:bg-amber-500/10"
+            className="h-7 gap-1.5 text-warning hover:text-warning hover:bg-warning/10"
           >
             {undeploying ? <LoadingIcon className="w-3.5 h-3.5" /> : <X className="w-3.5 h-3.5" />}
             Undeploy
@@ -1361,9 +1329,9 @@ function HeroStat({ value, label }: { value: string; label: string }) {
   return (
     <div className="flex flex-col items-end justify-center">
       <div className="font-mono text-[14px] text-foreground tabular-nums whitespace-nowrap">{value}</div>
-      <div className="text-[9.5px] font-mono uppercase tracking-[0.12em] text-muted-foreground whitespace-nowrap">
+      <SectionLabel as="div" className="whitespace-nowrap">
         {label}
-      </div>
+      </SectionLabel>
     </div>
   );
 }
@@ -1440,12 +1408,12 @@ function DraftBanner({
 }) {
   if (!show) return null;
   return (
-    <div className="shrink-0 flex items-center justify-between gap-3 px-5 py-2 border-b border-border bg-amber-500/10">
+    <div className="shrink-0 flex items-center justify-between gap-3 px-5 py-2 border-b border-border bg-warning/10">
       <div className="flex items-start gap-2 min-w-0">
-        <AlertTriangle className="w-3.5 h-3.5 text-amber-500 shrink-0 mt-0.5" />
-        <div className="text-[11.5px] text-amber-600 dark:text-amber-400 leading-snug">
+        <AlertTriangle className="w-3.5 h-3.5 text-warning shrink-0 mt-0.5" />
+        <div className="text-[11.5px] text-warning leading-snug">
           <span className="font-medium"><Term id="publish">Unpublished</Term> changes</span>
-          <span className="text-amber-600/80 dark:text-amber-400/80 ml-2">
+          <span className="text-warning/80 ml-2">
             Differs from deployed version
             {activeVersion ? ` (v${activeVersion})` : ''}; not live until published.
           </span>
@@ -1464,7 +1432,7 @@ function DraftBanner({
         </Button>
         <PublishDraftButton
           label="Publish"
-          className="bg-amber-600 hover:bg-amber-700 text-white"
+          className="bg-warning hover:bg-warning/90 text-warning-foreground"
           publishing={publishing}
           validated={validated}
           onPublish={onPublish}
@@ -1498,7 +1466,7 @@ function TabNav({ active, onChange }: { active: TabId; onChange: (id: TabId) => 
           aria-pressed={active === t.id}
           onClick={() => onChange(t.id)}
           className={cn(
-            'relative h-9 px-3 text-[10px] font-medium uppercase tracking-[0.12em] transition-colors',
+            'relative h-9 px-3 text-[12px] font-medium transition-colors',
             active === t.id ? 'text-foreground' : 'text-muted-foreground hover:text-foreground/80',
           )}
         >
@@ -1516,24 +1484,21 @@ function TabNav({ active, onChange }: { active: TabId; onChange: (id: TabId) => 
 
 function LSCard({
   title,
-  eyebrow,
   action,
   children,
   className,
 }: {
   title: string;
-  eyebrow?: string;
   action?: ReactNode;
   children: ReactNode;
   className?: string;
 }) {
   return (
-    <div className={cn('rounded-lg border border-border bg-card overflow-hidden', className)}>
+    <div className={cn('rounded-md border border-border bg-card overflow-hidden', className)}>
       <div className="flex items-center gap-2 px-4 py-2.5 border-b border-border">
-        {eyebrow && (
-          <span className="text-[9.5px] font-mono uppercase tracking-[0.14em] text-muted-foreground/70">{eyebrow}</span>
-        )}
-        <div className="text-[11.5px] font-medium text-foreground">{title}</div>
+        <SectionLabel as="h2" className="text-[12px] text-foreground">
+          {title}
+        </SectionLabel>
         <div className="flex-1" />
         {action}
       </div>
@@ -1545,9 +1510,9 @@ function LSCard({
 function LSRow({ label, children, mono }: { label: string; children: ReactNode; mono?: boolean }) {
   return (
     <div className="flex items-start gap-4 px-4 py-2.5 border-b border-border last:border-b-0">
-      <div className="w-[140px] text-[10.5px] font-mono uppercase tracking-[0.12em] text-muted-foreground shrink-0 pt-[1px]">
+      <SectionLabel as="div" className="w-[140px] shrink-0 pt-[1px]">
         {label}
-      </div>
+      </SectionLabel>
       <div className={cn('flex-1 text-[12px]', mono ? 'font-mono text-foreground' : 'text-foreground')}>{children}</div>
     </div>
   );
@@ -1599,7 +1564,6 @@ function OverviewTab({
     | undefined;
   sparklinePoints: number[];
 }) {
-  const isLive = source.deployed && (sparklinePoints.length > 0 || (health?.events_last_24h ?? 0) > 0);
   const parseErrors = health?.parse_errors_24h ?? 0;
   const parseAttempts = health?.parse_attempts_24h ?? 0;
   const parseSuccessRate = health?.parse_success_rate_24h;
@@ -1635,7 +1599,7 @@ function OverviewTab({
         />
       )}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-        <LSCard eyebrow="About" title="Feed details">
+        <LSCard title="Feed details">
           <LSRow label="Description">
             <div className="text-foreground/80 leading-relaxed whitespace-pre-line">{source.description || '—'}</div>
           </LSRow>
@@ -1646,13 +1610,12 @@ function OverviewTab({
             <span className="text-primary">{effectiveSourceType(source)}</span>
           </LSRow>
           <LSRow label="Vendor">
-            <span className="text-foreground">{source.vendor || '—'}</span>
-            {source.product && (
-              <>
-                <span className="text-muted-foreground/70 mx-2">·</span>
-                <span className="text-foreground/80">{source.product}</span>
-              </>
-            )}
+            <div className="flex flex-wrap items-center gap-x-2">
+              <span className="text-foreground">{source.vendor || '—'}</span>
+              {source.product && (
+                <span className="text-muted-foreground">{source.product}</span>
+              )}
+            </div>
           </LSRow>
           <LSRow label="Namespace" mono>
             <span className="text-foreground/80">{source.namespace || 'default'}</span>
@@ -1665,18 +1628,7 @@ function OverviewTab({
           </LSRow>
         </LSCard>
 
-        <LSCard
-          eyebrow="Health"
-          title="Feed health"
-          action={
-            isLive && (
-              <span className="inline-flex items-center gap-1.5 text-[10px] font-mono text-emerald-500">
-                <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
-                LIVE
-              </span>
-            )
-          }
-        >
+        <LSCard title="Feed health">
           <LSRow label="Status">
             {/*
               NAN-2196: collector failure outranks everything below it. The
@@ -1686,30 +1638,25 @@ function OverviewTab({
               "Stale", which is exactly how the original bug stayed invisible.
             */}
             {collectorFailing ? (
-              <span className="inline-flex items-center gap-1.5 text-red-500">
-                <XCircle className="w-3.5 h-3.5" />
-                <span className="text-[12px]">Collector failing: not receiving data</span>
-              </span>
+              <StatusText tone="danger" className="text-[12px]">
+                Collector failing: not receiving data
+              </StatusText>
             ) : health?.health_status === 'error' ? (
-              <span className="inline-flex items-center gap-1.5 text-red-500">
-                <XCircle className="w-3.5 h-3.5" />
-                <span className="text-[12px]">Errors detected</span>
-              </span>
+              <StatusText tone="danger" className="text-[12px]">
+                Errors detected
+              </StatusText>
             ) : source.deployed && (parseErrors > 0 || fallbackWarning) ? (
-              <span className="inline-flex items-center gap-1.5 text-amber-500">
-                <AlertTriangle className="w-3.5 h-3.5" />
-                <span className="text-[12px]">Parsing degraded</span>
-              </span>
+              <StatusText tone="warning" className="text-[12px]">
+                Parsing degraded
+              </StatusText>
             ) : health?.health_status === 'healthy' ? (
-              <span className="inline-flex items-center gap-1.5 text-emerald-500">
-                <Check className="w-3.5 h-3.5" />
-                <span className="text-[12px]">Healthy</span>
-              </span>
+              <StatusText tone="success" className="text-[12px]">
+                Healthy
+              </StatusText>
             ) : health?.health_status === 'stale' ? (
-              <span className="inline-flex items-center gap-1.5 text-amber-500">
-                <AlertTriangle className="w-3.5 h-3.5" />
-                <span className="text-[12px]">Stale: no recent events</span>
-              </span>
+              <StatusText tone="warning" className="text-[12px]">
+                Stale: no recent events
+              </StatusText>
             ) : !source.deployed ? (
               <span className="text-foreground/80 text-[12px]">Ready to <Term id="deploy">deploy</Term></span>
             ) : (
@@ -1723,10 +1670,10 @@ function OverviewTab({
               <span
                 className={cn(
                   parseSuccessRate < 0.99
-                    ? 'text-red-500'
+                    ? 'text-destructive'
                     : parseSuccessRate < 1
-                      ? 'text-amber-500'
-                      : 'text-emerald-500',
+                      ? 'text-warning'
+                      : 'text-success',
                 )}
               >
                 {(parseSuccessRate * 100).toFixed(2)}%
@@ -1735,7 +1682,7 @@ function OverviewTab({
           </LSRow>
           <LSRow label="Failures (24h)" mono>
             <div>
-              <span className={parseErrors > 0 ? 'text-amber-500' : 'text-foreground'}>
+              <span className={parseErrors > 0 ? 'text-warning' : 'text-foreground'}>
                 {fmtCount(parseErrors)}
               </span>
               {parseAttempts > 0 && (
@@ -1747,7 +1694,7 @@ function OverviewTab({
           </LSRow>
           <LSRow label="Fallbacks (24h)" mono>
             <div>
-              <span className={fallbackWarning ? 'text-amber-500' : 'text-foreground'}>
+              <span className={fallbackWarning ? 'text-warning' : 'text-foreground'}>
                 {fmtCount(parseFallbacks)}
               </span>
               {parseFallbackRate != null && parseFallbacks > 0 && (
@@ -1761,7 +1708,7 @@ function OverviewTab({
           {claimsIgnored > 0 && (
             <LSRow label="Ignored claims (24h)" mono>
               <div>
-                <span className="text-amber-500">{fmtCount(claimsIgnored)}</span>
+                <span className="text-warning">{fmtCount(claimsIgnored)}</span>
                 <div className="mt-0.5 text-[10.5px] font-sans text-muted-foreground">
                   Sender declared another <span className="font-mono">X-Source-Type</span>; the token decides
                 </div>
@@ -1783,7 +1730,7 @@ function OverviewTab({
             <span className="text-foreground/80">{source.deployed_at ? formatUTCCompact(source.deployed_at) : '—'}</span>
           </LSRow>
           {fallbackWarning && parseFallbackRate != null && (
-            <div className="px-4 py-2.5 text-[11.5px] leading-relaxed text-amber-600 dark:text-amber-500 border-b border-border">
+            <div className="px-4 py-2.5 text-[11.5px] leading-relaxed text-warning border-b border-border">
               {formatShare(parseFallbackRate)} of events in the last 24h fell back
               (<code className="font-mono">unmapped.parse_fallback</code>); the input likely doesn&apos;t match this parser,
               for example a JSON envelope. Compare a stored event&apos;s <code className="font-mono">raw_data</code> with the
@@ -1804,13 +1751,12 @@ function OverviewTab({
       */}
       {collectorErrors.length > 0 && (
         <LSCard
-          eyebrow="Collector"
           title="Recent collector errors"
           action={
             <span
               className={cn(
-                'text-[10px] font-mono',
-                collectorFailing ? 'text-red-500' : 'text-muted-foreground',
+                'text-[10.5px] font-mono tabular-nums',
+                collectorFailing ? 'text-destructive' : 'text-muted-foreground',
               )}
             >
               {fmtCount(health?.collector_errors_24h ?? collectorErrors.length)} in 24h
@@ -1833,7 +1779,7 @@ function OverviewTab({
 
           {/* A diagnosis for a feed that has since recovered would misdirect. */}
           {collectorFailing && health?.collector_error_hint && (
-            <div className="px-4 py-3 text-[11.5px] leading-relaxed text-amber-600 dark:text-amber-500 border-b border-border">
+            <div className="px-4 py-3 text-[11.5px] leading-relaxed text-warning border-b border-border">
               {health.collector_error_hint}
             </div>
           )}
@@ -1841,7 +1787,7 @@ function OverviewTab({
           <div className="overflow-x-auto">
             <table className="w-full text-[11.5px]">
               <thead>
-                <tr className="text-[10px] font-mono uppercase tracking-wide text-muted-foreground">
+                <tr className="text-[11px] font-medium text-muted-foreground">
                   <th className="text-left font-medium px-4 py-1.5">Time</th>
                   <th className="text-left font-medium px-4 py-1.5">Level</th>
                   <th className="text-left font-medium px-4 py-1.5">Message</th>
@@ -1855,7 +1801,7 @@ function OverviewTab({
                       {formatUTCCompact(e.timestamp)}
                     </td>
                     <td className="px-4 py-1.5 font-mono text-[10.5px] whitespace-nowrap">
-                      <span className={e.level === 'ERROR' ? 'text-red-500' : 'text-amber-500'}>
+                      <span className={e.level === 'ERROR' ? 'text-destructive' : 'text-warning'}>
                         {e.level || '—'}
                       </span>
                     </td>
@@ -1881,7 +1827,7 @@ function OverviewTab({
         </LSCard>
       )}
 
-      <Sparkline points={sparklinePoints} isLive={isLive} sourceDeployed={source.deployed} />
+      <Sparkline points={sparklinePoints} sourceDeployed={source.deployed} />
       {/* NAN-4922 (main's NAN-3661 / NAN-3207): delivery paths, then volume vs the expected band. */}
       <LogSourceDelivery logSourceId={source.id} dispatchSourceConfigId={source.dispatch_source_config_id} matchValues={source.match_values} health={health as LogSourceHealth | null | undefined} />
       <LogSourceHealthPanel logSourceId={source.id} />
@@ -1921,45 +1867,35 @@ function HistoricalBackparseCard({
       : null;
 
   const statusBadge = active ? (
-    <span className="inline-flex items-center gap-1 text-[10px] font-mono uppercase tracking-wider text-primary bg-primary/15 rounded px-1.5 py-0.5">
+    <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-primary">
       <LoadingIcon className="w-3 h-3" strokeWidth={1.5} />
       {status.status === 'queued' ? 'Queued' : 'Running'}
     </span>
   ) : status.status === 'completed' ? (
-    <span className="inline-flex items-center gap-1 text-[10px] font-mono uppercase tracking-wider text-emerald-500 bg-emerald-500/15 rounded px-1.5 py-0.5">
-      <Check className="w-3 h-3" strokeWidth={1.5} />
-      Completed
-    </span>
+    <StatusText tone="success">Completed</StatusText>
   ) : status.status === 'failed' ? (
-    <span className="inline-flex items-center gap-1 text-[10px] font-mono uppercase tracking-wider text-red-500 bg-red-500/15 rounded px-1.5 py-0.5">
-      <AlertTriangle className="w-3 h-3" strokeWidth={1.5} />
-      Failed
-    </span>
+    <StatusText tone="danger">Failed</StatusText>
   ) : status.status === 'cancelled' ? (
-    <span className="inline-flex items-center gap-1 text-[10px] font-mono uppercase tracking-wider text-muted-foreground border border-border rounded px-1.5 py-0.5">
-      Cancelled
-    </span>
+    <StatusText tone="neutral">Cancelled</StatusText>
   ) : (
-    <span className="inline-flex items-center gap-1 text-[10px] font-mono uppercase tracking-wider text-amber-500 bg-amber-500/15 rounded px-1.5 py-0.5">
-      Unparsed data
-    </span>
+    <StatusText tone="warning">Unparsed data</StatusText>
   );
 
   return (
     <div data-testid="log-source-backparse-card">
-      <LSCard eyebrow="Slow lane" title="Historical Back-Parse (Slow Lane)" action={statusBadge}>
+      <LSCard title="Historical back-parse" action={statusBadge}>
         <div className="px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div className="space-y-1.5 min-w-0">
-            <div className="font-mono text-[11.5px] text-muted-foreground tabular-nums">
+            <div className="text-[12px] text-muted-foreground tabular-nums">
               {status.remaining_rows > 0 ? (
                 <>
-                  <strong className="text-foreground">{status.remaining_rows.toLocaleString()}</strong> unparsed raw event
+                  <strong className="font-mono text-foreground">{status.remaining_rows.toLocaleString()}</strong> unparsed raw event
                   {status.remaining_rows === 1 ? '' : 's'} across{' '}
-                  <strong className="text-foreground">{status.remaining_segments.toLocaleString()}</strong> segment
+                  <strong className="font-mono text-foreground">{status.remaining_segments.toLocaleString()}</strong> segment
                   {status.remaining_segments === 1 ? '' : 's'}
                 </>
               ) : status.status === 'completed' ? (
-                <span className="text-emerald-500">
+                <span className="text-success">
                   All historical raw events back-parsed into <Term id="ocsf">OCSF</Term>
                 </span>
               ) : (
@@ -1968,20 +1904,20 @@ function HistoricalBackparseCard({
             </div>
 
             {showProgressCounters && (
-              <div className="flex flex-wrap items-center gap-x-3.5 gap-y-1 font-mono text-[10.5px] text-muted-foreground tabular-nums">
+              <MetaRow className="gap-x-3.5 gap-y-1 text-[11px] tabular-nums">
                 <span>
-                  reparsed <strong className="text-foreground">{status.rows_reparsed.toLocaleString()}</strong>
+                  Reparsed <strong className="font-mono text-foreground">{status.rows_reparsed.toLocaleString()}</strong>
                 </span>
                 <span>
-                  reclassified <strong className="text-emerald-500">{status.rows_reclassified.toLocaleString()}</strong>
+                  Reclassified <strong className="font-mono text-success">{status.rows_reclassified.toLocaleString()}</strong>
                 </span>
                 <span>
-                  remaining <strong className="text-foreground">{status.remaining_rows.toLocaleString()}</strong>
+                  Remaining <strong className="font-mono text-foreground">{status.remaining_rows.toLocaleString()}</strong>
                 </span>
                 <span>
-                  segments replaced <strong className="text-foreground">{status.segments_replaced.toLocaleString()}</strong>
+                  Segments replaced <strong className="font-mono text-foreground">{status.segments_replaced.toLocaleString()}</strong>
                 </span>
-              </div>
+              </MetaRow>
             )}
 
             {progressPct !== null && (
@@ -1994,7 +1930,7 @@ function HistoricalBackparseCard({
             )}
 
             {status.error && (
-              <div className="font-mono text-[10.5px] text-red-500">{status.error}</div>
+              <div className="font-mono text-[10.5px] text-destructive">{status.error}</div>
             )}
 
             <div className="text-[11px] text-muted-foreground">
@@ -2047,17 +1983,15 @@ function HistoricalBackparseCard({
 
 function Sparkline({
   points,
-  isLive,
   sourceDeployed,
 }: {
   points: number[];
-  isLive: boolean;
   sourceDeployed: boolean;
 }) {
   // Empty state when there's no data — the chart slot still renders so the page doesn't reflow.
   if (points.length < 2) {
     return (
-      <LSCard eyebrow="Live" title="Event volume">
+      <LSCard title="Event volume">
         <div className="flex flex-col items-center justify-center py-10 gap-2 text-muted-foreground">
           <Rss className="w-5 h-5 opacity-40" />
           <div className="text-[11.5px]">No event volume recorded yet.</div>
@@ -2087,11 +2021,10 @@ function Sparkline({
 
   return (
     <LSCard
-      eyebrow={isLive ? 'Live' : 'Recent'}
       title="Event volume"
       action={
-        <span className="text-[10.5px] font-mono text-muted-foreground">
-          Peak <span className="text-foreground">{max.toLocaleString()}</span>{' '}
+        <span className="text-[11px] text-muted-foreground">
+          Peak <span className="font-mono text-[10.5px] tabular-nums text-foreground">{max.toLocaleString()}</span>{' '}
           <span className="text-muted-foreground/70">/ bucket</span>
         </span>
       }
@@ -2160,7 +2093,6 @@ function ConfigurationTab({
   return (
     <div className="p-4 space-y-4">
       <LSCard
-        eyebrow="Identity"
         title="Source configuration"
         action={
           isEditing ? (
@@ -2272,14 +2204,12 @@ function ConfigurationTab({
             <span className="text-foreground">{source.product || '—'}</span>
           )}
         </LSRow>
-        <LSRow label="Transport">
-          <span className="inline-flex items-center gap-1.5 h-[22px] px-2 rounded-[4px] border border-border bg-foreground/[0.03]">
-            <span className="text-[10.5px] font-mono text-foreground/80">{transportLabel}</span>
-          </span>
+        <LSRow label="Transport" mono>
+          <span className="text-foreground/85">{transportLabel}</span>
         </LSRow>
       </LSCard>
 
-      <LSCard eyebrow="Time" title="Source timezone">
+      <LSCard title="Source timezone">
         <div className="flex items-start gap-4 px-4 py-3">
           <div className="flex-1 min-w-0">
             <div className="text-[12px] text-foreground"><Term id="source-timezone">Time zone</Term> of the device clock</div>
@@ -2302,20 +2232,8 @@ function ConfigurationTab({
       </LSCard>
 
       <LSCard
-        eyebrow="Alerting"
         title="Staleness monitoring"
-        action={
-          <span
-            className={cn(
-              'inline-flex items-center gap-1 text-[10px] font-mono uppercase tracking-wider rounded px-1.5 py-0.5',
-              staleEnabled
-                ? 'text-emerald-500 bg-emerald-500/15'
-                : 'text-muted-foreground bg-foreground/[0.03] border border-border',
-            )}
-          >
-            {staleEnabled ? 'ENABLED' : 'DISABLED'}
-          </span>
-        }
+        action={!staleEnabled ? <span className="text-[11px] text-muted-foreground">Disabled</span> : undefined}
       >
         <div className="flex items-start gap-4 px-4 py-3 border-b border-border">
           <div className="flex-1 min-w-0">
@@ -2339,9 +2257,9 @@ function ConfigurationTab({
             staleEnabled ? '' : 'opacity-40 pointer-events-none',
           )}
         >
-          <div className="w-[140px] text-[10.5px] font-mono uppercase tracking-[0.12em] text-muted-foreground">
+          <SectionLabel as="div" className="w-[140px] shrink-0">
             Stale threshold
-          </div>
+          </SectionLabel>
           <div className="flex items-center gap-2">
             {isEditing ? (
               <Input
@@ -2363,20 +2281,8 @@ function ConfigurationTab({
       </LSCard>
 
       <LSCard
-        eyebrow="Volume"
         title="Event sampling"
-        action={
-          <span
-            className={cn(
-              'inline-flex items-center gap-1 text-[10px] font-mono uppercase tracking-wider rounded px-1.5 py-0.5',
-              samplingPct != null
-                ? 'text-emerald-500 bg-emerald-500/15'
-                : 'text-muted-foreground bg-foreground/[0.03] border border-border',
-            )}
-          >
-            {samplingPct != null ? 'ENABLED' : 'OFF'}
-          </span>
-        }
+        action={samplingPct != null ? <span className="font-mono text-[11px] text-foreground tabular-nums">{samplingPct}%</span> : undefined}
       >
         <div className="flex items-start gap-4 px-4 py-3 border-b border-border">
           <div className="flex-1 min-w-0">
@@ -2398,9 +2304,9 @@ function ConfigurationTab({
         </div>
         {samplingPct != null && (
           <div className="flex items-center gap-4 px-4 py-3 border-b border-border">
-            <div className="w-[140px] text-[10.5px] font-mono uppercase tracking-[0.12em] text-muted-foreground">
+            <SectionLabel as="div" className="w-[140px] shrink-0">
               Sampling rate
-            </div>
+            </SectionLabel>
             <div className="flex items-center gap-2 flex-1 max-w-[460px]">
               {isEditing ? (
                 <input
@@ -2424,9 +2330,9 @@ function ConfigurationTab({
         )}
         {samplingPct != null && samplingPct > 0 && samplingPct < 100 && (
           <div className="flex items-start gap-4 px-4 py-3">
-            <div className="w-[140px] text-[10.5px] font-mono uppercase tracking-[0.12em] text-muted-foreground pt-[1px]">
+            <SectionLabel as="div" className="w-[140px] shrink-0 pt-[1px]">
               Exclude condition
-            </div>
+            </SectionLabel>
             <div className="flex-1">
               {isEditing ? (
                 <Input
@@ -2514,21 +2420,13 @@ function VrlEditorTab({
         <div className="flex items-center gap-2 min-w-0">
           <PivtIcon className="w-3.5 h-3.5 text-muted-foreground" />
           <span className="text-[11.5px] font-mono text-foreground truncate">{effectiveSourceType(source)}.vrl</span>
-          <span className="text-[9.5px] font-mono uppercase tracking-[0.14em] text-muted-foreground/70">
-            VRL · parser
-          </span>
-          {dirty && (
-            <span className="inline-flex items-center gap-1 text-[10px] font-mono text-amber-500 bg-amber-500/15 rounded px-1.5 py-0.5">
-              <span className="w-1 h-1 rounded-full bg-amber-500" />
-              UNSAVED
-            </span>
-          )}
+          {dirty && <StatusText tone="warning">Unsaved</StatusText>}
         </div>
         <div className="flex-1" />
 
         {currentDiff ? (
           <>
-            <Button size="sm" className="h-7 text-[11.5px] gap-1.5 bg-emerald-600 hover:bg-emerald-700 text-white" onClick={onAcceptDiff}>
+            <Button size="sm" className="h-7 text-[11.5px] gap-1.5" onClick={onAcceptDiff}>
               <Check className="w-3 h-3" />
               Accept changes
             </Button>
@@ -2593,9 +2491,9 @@ function VrlEditorTab({
         )}
 
         {validatedJustNow && !validating && (
-          <span className="text-[10px] font-mono text-muted-foreground whitespace-nowrap ml-1">
-            <span className="text-emerald-500">✓</span> Validated
-          </span>
+          <StatusText tone="success" className="ml-1">
+            Validated
+          </StatusText>
         )}
       </div>
 
@@ -2688,10 +2586,10 @@ function DiagnosticsPanel({ result }: { result: ValidationResult }) {
   if (result.valid) {
     return (
       <div className="p-3">
-        <div className="rounded-md bg-emerald-500/10 border border-emerald-500/30 p-3">
+        <div className="rounded-md bg-success/10 border border-success/30 p-3">
           <div className="flex items-start gap-2">
-            <Check className="w-3.5 h-3.5 text-emerald-500 shrink-0 mt-0.5" />
-            <div className="text-[11.5px] text-emerald-600 dark:text-emerald-400">
+            <Check className="w-3.5 h-3.5 text-success shrink-0 mt-0.5" />
+            <div className="text-[11.5px] text-success">
               <div className="font-medium">All validator checks passed.</div>
             </div>
           </div>
@@ -2701,15 +2599,15 @@ function DiagnosticsPanel({ result }: { result: ValidationResult }) {
   }
   return (
     <div className="p-3">
-      <div className="text-[10px] font-mono uppercase tracking-[0.14em] text-muted-foreground mb-2">
+      <SectionLabel as="div" className="mb-2">
         {result.errors.length} error{result.errors.length === 1 ? '' : 's'}
-      </div>
+      </SectionLabel>
       <div className="space-y-2">
         {result.errors.map((err, i) => (
-          <div key={i} className="rounded-md bg-red-500/10 border border-red-500/30 p-2.5">
+          <div key={i} className="rounded-md bg-destructive/10 border border-destructive/30 p-2.5">
             <div className="flex items-start gap-2">
-              <XCircle className="w-3.5 h-3.5 text-red-500 shrink-0 mt-0.5" />
-              <pre className="font-mono text-[11px] text-red-600 dark:text-red-400 whitespace-pre-wrap leading-relaxed flex-1 min-w-0">
+              <XCircle className="w-3.5 h-3.5 text-destructive shrink-0 mt-0.5" />
+              <pre className="font-mono text-[11px] text-destructive whitespace-pre-wrap leading-relaxed flex-1 min-w-0">
                 {err}
               </pre>
             </div>
@@ -2728,7 +2626,7 @@ function DeploymentsTab({ deployments }: { deployments: LogSourceDeployment[] | 
   if (!deployments || deployments.length === 0) {
     return (
       <div className="p-4">
-        <LSCard eyebrow="History" title="Deployment history">
+        <LSCard title="Deployment history">
           <div className="flex flex-col items-center justify-center py-12 gap-2 text-muted-foreground">
             <Upload className="w-5 h-5 opacity-40" />
             <div className="text-[11.5px]">No deployments yet.</div>
@@ -2744,11 +2642,10 @@ function DeploymentsTab({ deployments }: { deployments: LogSourceDeployment[] | 
   return (
     <div className="p-4">
       <LSCard
-        eyebrow="History"
         title="Deployment history"
         action={
-          <span className="text-[10.5px] font-mono text-muted-foreground">
-            {deployments.length} event{deployments.length === 1 ? '' : 's'}
+          <span className="text-[11px] text-muted-foreground tabular-nums">
+            <span className="font-mono">{deployments.length}</span> event{deployments.length === 1 ? '' : 's'}
           </span>
         }
       >
@@ -2758,25 +2655,25 @@ function DeploymentsTab({ deployments }: { deployments: LogSourceDeployment[] | 
             const ok = d.status === 'success';
             return (
               <div key={d.id} className="relative flex items-start gap-3 px-4 py-3 border-b border-border last:border-b-0">
-                {!isLast && <div className="absolute left-[30px] top-[32px] bottom-[-12px] w-px bg-border" />}
+                {!isLast && <div className="absolute left-[26px] top-[30px] bottom-[-12px] w-px bg-border" />}
                 <div
                   className={cn(
-                    'w-5 h-5 rounded-full border-2 flex items-center justify-center shrink-0 mt-0.5',
-                    ok ? 'border-emerald-500/40 bg-emerald-500/10' : 'border-red-500/40 bg-red-500/10',
+                    'w-5 h-5 rounded-full border flex items-center justify-center shrink-0 mt-0.5',
+                    ok ? 'border-success/40 bg-success/10' : 'border-destructive/40 bg-destructive/10',
                   )}
                 >
                   {ok ? (
-                    <Check className="w-3 h-3 text-emerald-500" />
+                    <Check className="w-3 h-3 text-success" />
                   ) : (
-                    <X className="w-3 h-3 text-red-500" />
+                    <X className="w-3 h-3 text-destructive" />
                   )}
                 </div>
                 <div className="flex-1 min-w-0">
-                  <div className="flex items-center gap-2 flex-wrap">
+                  <div className="flex items-center gap-2.5 flex-wrap">
                     <span
                       className={cn(
                         'text-[12px] font-medium whitespace-nowrap',
-                        ok ? 'text-foreground' : 'text-red-500',
+                        ok ? 'text-foreground' : 'text-destructive',
                       )}
                     >
                       {d.action === 'deploy'
@@ -2787,24 +2684,17 @@ function DeploymentsTab({ deployments }: { deployments: LogSourceDeployment[] | 
                         ? 'Undeployed successfully'
                         : 'Undeploy failed'}
                     </span>
-                    <span
-                      className={cn(
-                        'text-[10px] font-mono uppercase tracking-wider rounded px-1.5 py-0.5',
-                        ok ? 'text-emerald-500 bg-emerald-500/15' : 'text-red-500 bg-red-500/15',
-                      )}
-                    >
-                      {d.status}
-                    </span>
+                    {!ok && <StatusText tone="danger">{d.status}</StatusText>}
                     <span className="text-[10.5px] font-mono text-muted-foreground">
                       {formatUTCCompact(d.deployed_at)}
                     </span>
                   </div>
                   {d.error_message && (
-                    <div className="text-[11px] text-red-500/90 mt-1 leading-relaxed">{d.error_message}</div>
+                    <div className="text-[11px] text-destructive/90 mt-1 leading-relaxed">{d.error_message}</div>
                   )}
                 </div>
                 {i === 0 && (
-                  <span className="shrink-0 text-[10px] font-mono uppercase tracking-wider text-primary bg-primary/15 rounded px-1.5 py-0.5 self-center">
+                  <span className="shrink-0 text-[11px] font-medium text-primary self-center">
                     Current
                   </span>
                 )}
@@ -2845,7 +2735,7 @@ function VersionsTab({
   if (!versions || versions.length === 0) {
     return (
       <div className="p-4">
-        <LSCard eyebrow="Audit" title="Version history">
+        <LSCard title="Version history">
           <div className="flex flex-col items-center justify-center py-12 gap-2 text-muted-foreground">
             <GitCommit className="w-5 h-5 opacity-40" />
             <div className="text-[11.5px]">No published versions yet.</div>
@@ -2864,12 +2754,11 @@ function VersionsTab({
   return (
     <div className="p-4">
       <LSCard
-        eyebrow="Audit"
         title="Version history"
         action={
           <div className="flex items-center gap-2">
-            <span className="text-[10.5px] font-mono text-muted-foreground">
-              {versions.length} version{versions.length === 1 ? '' : 's'}
+            <span className="text-[11px] text-muted-foreground tabular-nums">
+              <span className="font-mono">{versions.length}</span> version{versions.length === 1 ? '' : 's'}
             </span>
             {hasDraft && (
               <PublishDraftButton
@@ -2885,19 +2774,19 @@ function VersionsTab({
         <table className="w-full">
           <thead>
             <tr className="border-b border-border">
-              <th className="text-left px-4 py-2 w-[90px] text-[9.5px] font-mono uppercase tracking-[0.14em] text-muted-foreground/70">
+              <th className="text-left px-4 py-2 w-[110px] text-[11px] font-medium text-muted-foreground">
                 Version
               </th>
-              <th className="text-left px-4 py-2 w-[140px] text-[9.5px] font-mono uppercase tracking-[0.14em] text-muted-foreground/70">
+              <th className="text-left px-4 py-2 w-[160px] text-[11px] font-medium text-muted-foreground">
                 Reason
               </th>
-              <th className="text-left px-4 py-2 w-[200px] text-[9.5px] font-mono uppercase tracking-[0.14em] text-muted-foreground/70">
+              <th className="text-left px-4 py-2 w-[200px] text-[11px] font-medium text-muted-foreground">
                 Date
               </th>
-              <th className="text-right px-4 py-2 w-[180px] text-[9.5px] font-mono uppercase tracking-[0.14em] text-muted-foreground/70">
+              <th className="text-right px-4 py-2 w-[180px] text-[11px] font-medium text-muted-foreground">
                 Change
               </th>
-              <th className="text-right px-4 py-2 w-[120px] text-[9.5px] font-mono uppercase tracking-[0.14em] text-muted-foreground/70">
+              <th className="text-right px-4 py-2 w-[120px] text-[11px] font-medium text-muted-foreground">
                 Actions
               </th>
             </tr>
@@ -2958,21 +2847,17 @@ function VersionRow({
             <ChevronRight className={cn('w-3 h-3 text-muted-foreground/70 transition-transform', open && 'rotate-90')} />
             <span className="font-mono text-[11.5px] text-foreground">v{v.version_number}</span>
             {v.is_active && (
-              <span className="text-[9.5px] font-mono uppercase tracking-wider text-primary bg-primary/15 rounded px-1 py-px">
-                active
-              </span>
+              <span className="text-[11px] font-medium text-primary">Active</span>
             )}
             {isFirst && !v.is_active && (
-              <span className="text-[9.5px] font-mono uppercase tracking-wider text-muted-foreground bg-foreground/[0.05] rounded px-1 py-px">
-                latest
-              </span>
+              <span className="text-[11px] text-muted-foreground">Latest</span>
             )}
           </div>
         </td>
         <td className="px-4 py-2.5">
           <ReasonBadge reason={v.change_reason} />
           {v.reverted_from_version != null && (
-            <span className="text-[10.5px] text-muted-foreground ml-2">from v{v.reverted_from_version}</span>
+            <span className="text-[11px] text-muted-foreground ml-2">from v{v.reverted_from_version}</span>
           )}
         </td>
         <td className="px-4 py-2.5">
@@ -2981,8 +2866,8 @@ function VersionRow({
         <td className="px-4 py-2.5 text-right">
           {stats ? (
             <span className="inline-flex items-center gap-2 font-mono text-[10.5px] tabular-nums">
-              <span className="text-emerald-500">+{stats.added}</span>
-              <span className="text-red-500">−{stats.removed}</span>
+              <span className="text-success">+{stats.added}</span>
+              <span className="text-destructive">−{stats.removed}</span>
               <DiffBar added={stats.added} removed={stats.removed} />
             </span>
           ) : (
@@ -2994,7 +2879,7 @@ function VersionRow({
             <Button
               variant="outline"
               size="sm"
-              className="h-7 text-[10.5px] gap-1.5"
+              className="h-7 text-[11px] gap-1.5"
               onClick={(e) => {
                 e.stopPropagation();
                 onRequestRevert();
@@ -3019,21 +2904,12 @@ function VersionRow({
 
 function ReasonBadge({ reason }: { reason: string }) {
   const map: Record<string, { label: string; cls: string }> = {
-    publish: { label: 'Published', cls: 'text-emerald-500 bg-emerald-500/15' },
-    revert: { label: 'Reverted', cls: 'text-amber-500 bg-amber-500/15' },
-    initial_creation: { label: 'Created', cls: 'text-emerald-500 bg-emerald-500/15' },
+    publish: { label: 'Published', cls: 'text-foreground/85' },
+    revert: { label: 'Reverted', cls: 'text-warning font-medium' },
+    initial_creation: { label: 'Created', cls: 'text-muted-foreground' },
   };
-  const m = map[reason] ?? { label: reason, cls: 'text-foreground/80 bg-foreground/[0.05] border border-border' };
-  return (
-    <span
-      className={cn(
-        'inline-flex items-center gap-1 text-[10px] font-mono uppercase tracking-wider rounded px-1.5 py-0.5',
-        m.cls,
-      )}
-    >
-      {m.label}
-    </span>
-  );
+  const m = map[reason] ?? { label: reason, cls: 'text-foreground/80' };
+  return <span className={cn('text-[11.5px]', m.cls)}>{m.label}</span>;
 }
 
 function DiffBar({ added, removed }: { added: number; removed: number }) {
@@ -3042,8 +2918,8 @@ function DiffBar({ added, removed }: { added: number; removed: number }) {
   const rw = (removed / total) * 100;
   return (
     <span className="inline-flex w-[60px] h-[6px] rounded-sm overflow-hidden bg-foreground/[0.05] border border-border">
-      <span className="h-full bg-emerald-500" style={{ width: `${aw}%` }} />
-      <span className="h-full bg-red-500" style={{ width: `${rw}%` }} />
+      <span className="h-full bg-success" style={{ width: `${aw}%` }} />
+      <span className="h-full bg-destructive" style={{ width: `${rw}%` }} />
     </span>
   );
 }
@@ -3058,17 +2934,17 @@ function VersionDiffPanel({ v, prev }: { v: LogSourceVersion; prev: LogSourceVer
     return (
       <div className="bg-foreground/[0.02] border-t border-border px-5 py-3">
         <div className="flex items-center gap-2 mb-2">
-          <span className="text-[9.5px] font-mono uppercase tracking-[0.14em] text-muted-foreground/70">Initial VRL</span>
+          <SectionLabel as="div">Initial VRL</SectionLabel>
           <span className="text-[10.5px] font-mono text-muted-foreground">v{v.version_number}</span>
           <div className="flex-1" />
-          <span className="text-[10.5px] font-mono text-emerald-500">+{lines.length} lines</span>
+          <span className="text-[10.5px] font-mono text-success">+{lines.length} lines</span>
         </div>
         <div className="rounded-md border border-border bg-background overflow-auto max-h-[360px]">
           <pre className="font-mono text-[11px] leading-[1.6] p-0 m-0">
             {lines.map((line, i) => (
-              <div key={i} className="flex bg-emerald-500/[0.06]">
+              <div key={i} className="flex bg-success/[0.06]">
                 <span className="w-10 pr-2 text-right shrink-0 text-muted-foreground/70 select-none">{i + 1}</span>
-                <span className="w-5 text-center text-emerald-500 shrink-0 select-none">+</span>
+                <span className="w-5 text-center text-success shrink-0 select-none">+</span>
                 <span className="text-foreground/80 pr-4 flex-1 whitespace-pre">
                   <VrlLine segments={newHl[i]} text={line} />
                 </span>
@@ -3086,22 +2962,22 @@ function VersionDiffPanel({ v, prev }: { v: LogSourceVersion; prev: LogSourceVer
   return (
     <div className="bg-foreground/[0.02] border-t border-border px-5 py-3">
       <div className="flex items-center gap-2 mb-3 flex-wrap">
-        <span className="text-[9.5px] font-mono uppercase tracking-[0.14em] text-muted-foreground/70">VRL diff</span>
+        <SectionLabel as="div">VRL diff</SectionLabel>
         <span className="font-mono text-[10.5px] text-muted-foreground">v{prev.version_number}</span>
         <ChevronRight className="w-3 h-3 text-muted-foreground/70" />
         <span className="font-mono text-[10.5px] text-foreground">v{v.version_number}</span>
         <div className="flex-1" />
-        <span className="font-mono text-[10.5px] text-emerald-500">+{stats.added}</span>
-        <span className="font-mono text-[10.5px] text-red-500">−{stats.removed}</span>
+        <span className="font-mono text-[10.5px] text-success">+{stats.added}</span>
+        <span className="font-mono text-[10.5px] text-destructive">−{stats.removed}</span>
       </div>
       <div className="rounded-md border border-border bg-background overflow-auto max-h-[420px]">
         <pre className="font-mono text-[11px] leading-[1.6] p-0 m-0">
           {diff.map((d, i) => {
             const rowBg =
-              d.kind === 'add' ? 'bg-emerald-500/[0.08]' : d.kind === 'del' ? 'bg-red-500/[0.08]' : '';
+              d.kind === 'add' ? 'bg-success/[0.08]' : d.kind === 'del' ? 'bg-destructive/[0.08]' : '';
             const sign = d.kind === 'add' ? '+' : d.kind === 'del' ? '−' : ' ';
             const signColor =
-              d.kind === 'add' ? 'text-emerald-500' : d.kind === 'del' ? 'text-red-500' : 'text-muted-foreground/70';
+              d.kind === 'add' ? 'text-success' : d.kind === 'del' ? 'text-destructive' : 'text-muted-foreground/70';
             return (
               <div key={i} className={cn('flex', rowBg)}>
                 <span className="w-9 pr-1 text-right shrink-0 text-muted-foreground/70 select-none">{d.l || ''}</span>
@@ -3131,27 +3007,25 @@ function VrlAiDiffView({ prevVrl, newVrl }: { prevVrl: string; newVrl: string })
   return (
     <div className="flex flex-col h-full min-h-0">
       <div className="shrink-0 flex items-center gap-2 px-4 py-2 border-b border-border bg-foreground/[0.02]">
-        <span className="text-[9.5px] font-mono uppercase tracking-[0.14em] text-muted-foreground/70">
-          <span className="normal-case">pivt</span> diff
-        </span>
+        <SectionLabel as="div">pivt diff</SectionLabel>
         <span className="text-[10.5px] font-mono text-muted-foreground">current</span>
         <ChevronRight className="w-3 h-3 text-muted-foreground/70" />
         <span className="text-[10.5px] font-mono text-foreground">proposed</span>
         <div className="flex-1" />
-        <span className="font-mono text-[10.5px] text-emerald-500">+{stats.added}</span>
-        <span className="font-mono text-[10.5px] text-red-500">−{stats.removed}</span>
+        <span className="font-mono text-[10.5px] text-success">+{stats.added}</span>
+        <span className="font-mono text-[10.5px] text-destructive">−{stats.removed}</span>
       </div>
       <div className="flex-1 min-h-0 overflow-auto bg-background">
         <pre className="font-mono text-[11px] leading-[1.6] p-0 m-0">
           {diff.map((d, i) => {
             const rowBg =
-              d.kind === 'add' ? 'bg-emerald-500/[0.08]' : d.kind === 'del' ? 'bg-red-500/[0.08]' : '';
+              d.kind === 'add' ? 'bg-success/[0.08]' : d.kind === 'del' ? 'bg-destructive/[0.08]' : '';
             const sign = d.kind === 'add' ? '+' : d.kind === 'del' ? '−' : ' ';
             const signColor =
               d.kind === 'add'
-                ? 'text-emerald-500'
+                ? 'text-success'
                 : d.kind === 'del'
-                  ? 'text-red-500'
+                  ? 'text-destructive'
                   : 'text-muted-foreground/70';
             return (
               <div key={i} className={cn('flex', rowBg)}>
@@ -3495,9 +3369,9 @@ function LogSourceAiPanel({
         </div>
         {showSampleInput && (
           <div className="mb-2">
-            <label className="mb-1 block font-mono text-[10px] font-semibold uppercase tracking-[0.12em] text-muted-foreground">
+            <SectionLabel as="label" className="mb-1 block">
               Sample logs (one per line)
-            </label>
+            </SectionLabel>
             <Textarea
               value={sampleLogs}
               onChange={(e) => setSampleLogs(e.target.value)}
@@ -3508,8 +3382,9 @@ function LogSourceAiPanel({
           </div>
         )}
         {autoSampleCount > 0 && !showSampleInput && (
-          <div className="mb-2 font-mono text-[10px] text-muted-foreground">
-            {autoSampleCount} recent event{autoSampleCount === 1 ? '' : 's'} loaded automatically · {sourceField}={sourceType}
+          <div className="mb-2 text-[11px] text-muted-foreground">
+            {autoSampleCount} recent event{autoSampleCount === 1 ? '' : 's'} loaded automatically for{' '}
+            <span className="font-mono text-[10.5px]">{sourceField}={sourceType}</span>
           </div>
         )}
         <div className="flex items-end gap-2">
@@ -3586,21 +3461,17 @@ function AiMessage({ message }: { message: AiChatMessage }) {
           </Markdown>
         </div>
         {message.hasChanges && (
-          <div className="mt-1.5 inline-flex items-center gap-1 text-[10px] font-mono text-emerald-500 bg-emerald-500/15 rounded px-1.5 py-0.5">
-            <Check className="w-3 h-3" /> Changes applied. See the diff in the editor.
+          <div className="mt-1.5">
+            <StatusText tone="success">Changes applied. See the diff in the editor.</StatusText>
           </div>
         )}
         {message.validation && (
-          <div
-            className={cn(
-              'mt-1.5 inline-flex items-center gap-1 text-[10px] font-mono rounded px-1.5 py-0.5',
-              message.validation.valid
-                ? 'text-emerald-500 bg-emerald-500/15'
-                : 'text-red-500 bg-red-500/15',
-            )}
-          >
-            {message.validation.valid ? <Check className="w-3 h-3" /> : <XCircle className="w-3 h-3" />}
-            {message.validation.valid ? 'VRL valid' : `${message.validation.errors.length} error${message.validation.errors.length === 1 ? '' : 's'}`}
+          <div className="mt-1.5">
+            <StatusText tone={message.validation.valid ? 'success' : 'danger'}>
+              {message.validation.valid
+                ? 'VRL valid'
+                : `${message.validation.errors.length} error${message.validation.errors.length === 1 ? '' : 's'}`}
+            </StatusText>
           </div>
         )}
       </div>
@@ -3640,7 +3511,7 @@ function ConfirmDialog({
       <AlertDialogContent className="max-w-md gap-0 p-0 bg-card border-border text-foreground">
         <AlertDialogHeader className="border-b border-border px-5 py-4">
           <AlertDialogTitle className="text-[14px] font-semibold">{title}</AlertDialogTitle>
-          <AlertDialogDescription className="font-mono text-[11px] text-muted-foreground">
+          <AlertDialogDescription className="text-[12px] text-muted-foreground">
             {description}
           </AlertDialogDescription>
         </AlertDialogHeader>
@@ -3650,8 +3521,8 @@ function ConfirmDialog({
           <AlertDialogAction
             className={cn(
               'h-8 text-[11.5px] gap-1.5',
-              confirmTone === 'warn' && 'bg-amber-600 hover:bg-amber-700 text-white',
-              confirmTone === 'danger' && 'bg-red-600 hover:bg-red-700 text-white',
+              confirmTone === 'warn' && 'bg-warning hover:bg-warning/90 text-warning-foreground',
+              confirmTone === 'danger' && 'bg-destructive hover:bg-destructive/90 text-destructive-foreground',
             )}
             disabled={disabled}
             onClick={onConfirm}
@@ -3757,23 +3628,15 @@ function ExtensionTab({
           <span className="text-[11.5px] font-mono text-foreground truncate">
             {effectiveSourceType(source)}.ext.vrl
           </span>
-          <span className="text-[9.5px] font-mono uppercase tracking-[0.14em] text-muted-foreground/70">
-            VRL · extension
-          </span>
           {isStub && (
-            <span className="font-mono text-[10px] text-muted-foreground/80">
+            <span className="text-[11px] text-muted-foreground">
               (stub: the extension is the parser)
             </span>
           )}
-          {dirty && (
-            <span className="inline-flex items-center gap-1 text-[10px] font-mono text-amber-500 bg-amber-500/15 rounded px-1.5 py-0.5">
-              <span className="w-1 h-1 rounded-full bg-amber-500" />
-              UNSAVED
-            </span>
-          )}
+          {dirty && <StatusText tone="warning">Unsaved</StatusText>}
         </div>
         <div className="flex-1" />
-        <label className="flex items-center gap-1.5 font-mono text-[10px] font-semibold uppercase tracking-[0.12em] text-muted-foreground">
+        <label className="flex items-center gap-1.5 text-[11px] font-medium text-muted-foreground">
           <Switch checked={enabled} onCheckedChange={setEnabled} disabled={updating} />
           <span>Enabled</span>
         </label>
@@ -3797,9 +3660,9 @@ function ExtensionTab({
           Save
         </Button>
         {validatedJustNow && !validating && validationResult?.valid && (
-          <span className="text-[10px] font-mono text-muted-foreground whitespace-nowrap ml-1">
-            <span className="text-emerald-500">✓</span> Validated
-          </span>
+          <StatusText tone="success" className="ml-1">
+            Validated
+          </StatusText>
         )}
       </div>
 

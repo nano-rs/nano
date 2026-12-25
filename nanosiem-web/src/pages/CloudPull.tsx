@@ -492,6 +492,7 @@ export function CloudPull() {
       <LogSourcesPageHeader
         icon={CloudDownload}
         title={<Term id="cloud-pull">Cloud pull</Term>}
+        description="Pull logs directly from cloud queues, storage buckets, event hubs, and Kafka topics."
         meta={
           canSources ? (
             <>

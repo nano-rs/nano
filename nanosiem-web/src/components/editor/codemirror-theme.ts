@@ -19,7 +19,7 @@ export const editorTheme = EditorView.theme({
     // default and matches the design-ref/shadcn/editor-code.jsx reference.
     fontSize: '12.5px',
     lineHeight: '1.7',
-    fontFamily: '"Geist Mono", Menlo, Courier, monospace',
+    fontFamily: 'var(--font-mono)',
     backgroundColor: 'var(--background)',
   },
   '.cm-scroller': {
@@ -87,7 +87,7 @@ export const editorTheme = EditorView.theme({
   },
   '.cm-tooltip.cm-tooltip-autocomplete': {
     '& > ul': {
-      fontFamily: '"Geist Mono", Menlo, Courier, monospace',
+      fontFamily: 'var(--font-mono)',
       fontSize: '13px',
       maxHeight: '300px',
     },
@@ -134,7 +134,7 @@ export const editorTheme = EditorView.theme({
     display: 'inline-flex',
     alignItems: 'center',
     justifyContent: 'center',
-    fontFamily: '"Geist Mono", Menlo, Courier, monospace',
+    fontFamily: 'var(--font-mono)',
     fontSize: '11px',
     fontWeight: '600',
     width: '16px',

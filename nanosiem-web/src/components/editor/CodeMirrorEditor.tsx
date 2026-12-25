@@ -37,6 +37,7 @@ export interface CodeMirrorEditorProps {
   onChange: (value: string) => void;
   onValidationChange?: (validation: ValidationState | null) => void;
   readOnly?: boolean;
+  continuousBaselines?: boolean;
   className?: string;
 }
 
@@ -48,6 +49,7 @@ export function CodeMirrorEditor({
   onChange,
   onValidationChange,
   readOnly = false,
+  continuousBaselines = false,
   className = '',
   ref,
 }: CodeMirrorEditorProps & { ref?: React.Ref<CodeMirrorEditorRef> }) {
@@ -56,6 +58,7 @@ export function CodeMirrorEditor({
     const onChangeRef = useRef(onChange);
     const isInternalChange = useRef(false);
     const readOnlyCompartment = useRef(new Compartment());
+    const continuousBaselinesCompartment = useRef(new Compartment());
     const validationDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const lastValidationRef = useRef<ValidationState | null>(null);
 
@@ -127,14 +130,14 @@ export function CodeMirrorEditor({
         // Detection-specific extensions
         detectionLanguage,
         detectionTheme,
-        detectionAutocomplete(),
+        continuousBaselinesCompartment.current.of([
+          detectionAutocomplete({ continuousBaselines }),
+          createEmptyFieldHintsPlugin({ continuousBaselines }),
+        ]),
         detectionLinter(),
 
         // Clickable fields
         createClickableFieldPlugin(),
-
-        // Empty field hints (ghost text showing available options)
-        createEmptyFieldHintsPlugin(),
 
         // Update listener
         createUpdateListener(),
@@ -147,7 +150,7 @@ export function CodeMirrorEditor({
         // Read-only mode (using compartment for dynamic updates)
         readOnlyCompartment.current.of(EditorState.readOnly.of(readOnly)),
       ];
-    }, [readOnly, createUpdateListener]);
+    }, [readOnly, continuousBaselines, createUpdateListener]);
 
     // Initialize editor
     useEffect(() => {
@@ -206,6 +209,19 @@ export function CodeMirrorEditor({
         effects: readOnlyCompartment.current.reconfigure(EditorState.readOnly.of(readOnly)),
       });
     }, [readOnly]);
+
+    // Handle continuousBaselines capability changes dynamically
+    useEffect(() => {
+      const view = viewRef.current;
+      if (!view) return;
+
+      view.dispatch({
+        effects: continuousBaselinesCompartment.current.reconfigure([
+          detectionAutocomplete({ continuousBaselines }),
+          createEmptyFieldHintsPlugin({ continuousBaselines }),
+        ]),
+      });
+    }, [continuousBaselines]);
 
     // Expose ref methods
     useImperativeHandle(ref, () => ({

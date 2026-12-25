@@ -25,13 +25,15 @@ import {
   isRuleImportEligible,
   needsOperatorAcknowledgment,
   resolveRequiredSourceState,
-  severityBadgeClass,
   summarizeFixtures,
   telemetryStatusMeta,
 } from './types';
 import { Button } from '@/components/ui/button';
 import { Checkbox } from '@/components/ui/checkbox';
 import { Input } from '@/components/ui/input';
+import { MetaRow } from '@/components/ui/page-header';
+import { SeverityBadge, StatusText } from '@/components/ui/status-text';
+import { Term } from '@/components/ui/term';
 import { LoadingIcon } from '@/components/icons/LoadingIcon';
 import { cn } from '@/lib/utils';
 
@@ -62,10 +64,10 @@ function GateChip({ label, passed, title }: { label: string; passed: boolean; ti
     <span
       title={title}
       className={cn(
-        'inline-flex items-center gap-0.5 rounded-sm border px-1 py-px font-mono text-[10px] tabular-nums',
+        'inline-flex items-center gap-0.5 rounded-sm border px-1 py-px font-mono text-[10.5px] tabular-nums',
         passed
-          ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400'
-          : 'border-red-500/30 bg-red-500/10 text-red-600 dark:text-red-400',
+          ? 'border-success/30 bg-success/10 text-success'
+          : 'border-destructive/30 bg-destructive/10 text-destructive',
       )}
     >
       {passed ? (
@@ -178,11 +180,15 @@ export function ConversionResultsTable({
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
           <h2 className="text-[13px] font-semibold text-foreground">
-            3. Conversion &amp; 4-gate synthetic proof results
+            3. Review converted rules
           </h2>
-          <div className="font-mono text-[10.5px] text-muted-foreground tabular-nums mt-0.5">
-            {results.length} converted · {counts.allGates} passed all gates · {counts.verifiedExact} exact · {counts.adapted} adapted · {counts.needsReview} needs review · {aiUsed ? 'AI + CEGIS' : 'deterministic'} · skill v{skillVersion}
-          </div>
+          <MetaRow className="mt-0.5 gap-x-3 text-[11px]">
+            <span className="tabular-nums">
+              <span className="font-mono text-foreground">{counts.allGates}/{results.length}</span> passed all checks
+            </span>
+            <span>{aiUsed ? 'AI-assisted conversion' : 'Built-in translator'}</span>
+            {skillVersion && <span className="font-mono">v{skillVersion}</span>}
+          </MetaRow>
         </div>
         <Button
           type="button"
@@ -202,24 +208,31 @@ export function ConversionResultsTable({
         <div
           role="status"
           data-testid="import-summary-banner"
-          className="rounded-md border border-emerald-500/30 bg-emerald-500/10 px-4 py-3 text-[12px] space-y-2"
+          className="rounded-md border border-success/30 bg-success/10 px-4 py-3 text-[12px] space-y-2"
         >
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="space-y-1">
-              <div className="flex items-center gap-1.5 font-medium text-emerald-700 dark:text-emerald-400">
+              <div className="flex items-center gap-1.5 font-medium text-success">
                 <CheckCircle2 className="w-4 h-4 shrink-0" strokeWidth={1.5} aria-hidden="true" />
-                Imported {importSummary.importedCount} detection{' '}
-                {importSummary.importedCount === 1 ? 'rule' : 'rules'} into nano (staging)
-                {importSummary.skippedCount > 0 ? ` · ${importSummary.skippedCount} skipped` : ''}
+                <span>
+                  Imported {importSummary.importedCount} detection{' '}
+                  {importSummary.importedCount === 1 ? 'rule' : 'rules'} into nano (staging)
+                  {importSummary.skippedCount > 0 ? ` (${importSummary.skippedCount} skipped)` : ''}
+                </span>
               </div>
-              <div className="font-mono text-[11px] text-foreground/80 tabular-nums">
-                {persistedFixtureTotal} permanent synthetic{' '}
-                {persistedFixtureTotal === 1 ? 'fixture' : 'fixtures'} persisted ·{' '}
-                {importSummary.linkedOnboardingSources.length} log{' '}
-                {importSummary.linkedOnboardingSources.length === 1 ? 'source' : 'sources'} linked in onboarding
-                {importSummary.linkedOnboardingSources.length > 0 &&
-                  ` (${importSummary.linkedOnboardingSources.join(', ')})`}
-              </div>
+              <MetaRow className="gap-x-3 text-[11px] text-foreground/80">
+                <span className="tabular-nums">
+                  {persistedFixtureTotal} permanent synthetic{' '}
+                  {persistedFixtureTotal === 1 ? 'fixture' : 'fixtures'} persisted
+                </span>
+                <span className="tabular-nums">
+                  {importSummary.linkedOnboardingSources.length} log{' '}
+                  {importSummary.linkedOnboardingSources.length === 1 ? 'source' : 'sources'} linked in onboarding
+                  {importSummary.linkedOnboardingSources.length > 0 && (
+                    <> (<span className="font-mono">{importSummary.linkedOnboardingSources.join(', ')}</span>)</>
+                  )}
+                </span>
+              </MetaRow>
             </div>
             <div className="flex items-center gap-2">
               <Button asChild size="sm" variant="outline" className="h-7 px-2.5 text-[11.5px]">
@@ -239,7 +252,7 @@ export function ConversionResultsTable({
           </div>
 
           {failedImportEntries.length > 0 && (
-            <ul className="border-t border-border/60 pt-2 space-y-0.5 font-mono text-[10.5px] text-amber-800 dark:text-amber-300">
+            <ul className="border-t border-border/60 pt-2 space-y-0.5 font-mono text-[10.5px] text-warning">
               {failedImportEntries.map((entry) => (
                 <li key={entry.conversionId}>
                   {entry.ruleName} ({entry.status}): {entry.error}
@@ -259,59 +272,6 @@ export function ConversionResultsTable({
         </div>
       )}
 
-      {/* Dense KPI strip */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 border border-border rounded-md bg-card">
-        {(
-          [
-            {
-              id: 'all',
-              label: 'All gates passed',
-              value: `${counts.allGates}/${results.length}`,
-              tone: 'text-emerald-600 dark:text-emerald-400',
-              hint: 'compile + attack + benign + CEGIS',
-            },
-            {
-              id: 'verified_exact',
-              label: 'Verified Exact',
-              value: String(counts.verifiedExact),
-              tone: 'text-emerald-600 dark:text-emerald-400',
-              hint: '1:1 OCSF 1.10 semantic parity',
-            },
-            {
-              id: 'adapted_with_notes',
-              label: 'Adapted',
-              value: String(counts.adapted),
-              tone: 'text-amber-600 dark:text-amber-400',
-              hint: 'documented translation notes',
-            },
-            {
-              id: 'needs_review',
-              label: 'Needs Review',
-              value: String(counts.needsReview),
-              tone: 'text-red-600 dark:text-red-400',
-              hint: 'inspect & edit nPL or acknowledge',
-            },
-          ] as const
-        ).map((card, idx) => (
-          <button
-            key={card.id}
-            type="button"
-            onClick={() => setFilter(card.id)}
-            className={cn(
-              'p-3 text-left transition-colors hover:bg-muted/30',
-              idx > 0 && 'border-l border-border',
-              filter === card.id && 'bg-muted/25',
-            )}
-          >
-            <div className="font-mono text-[10px] uppercase tracking-wider text-muted-foreground">
-              {card.label}
-            </div>
-            <div className={cn('font-mono text-xl tabular-nums', card.tone)}>{card.value}</div>
-            <div className="text-[11px] text-muted-foreground">{card.hint}</div>
-          </button>
-        ))}
-      </div>
-
       {/* Results Table Card */}
       <div className="border border-border rounded-md bg-card overflow-hidden">
         <div className="flex flex-wrap items-center gap-2 px-3 py-2.5 border-b border-border">
@@ -322,7 +282,7 @@ export function ConversionResultsTable({
                 { id: 'verified_exact', label: 'Verified Exact', count: counts.verifiedExact },
                 { id: 'adapted_with_notes', label: 'Adapted', count: counts.adapted },
                 { id: 'needs_review', label: 'Needs Review', count: counts.needsReview },
-                { id: 'failed_gates', label: 'Failed Gates', count: counts.failedGates },
+                { id: 'failed_gates', label: 'Failed Checks', count: counts.failedGates },
               ] as const
             ).map((btn) => (
               <Button
@@ -331,10 +291,11 @@ export function ConversionResultsTable({
                 size="sm"
                 variant={filter === btn.id ? 'secondary' : 'ghost'}
                 className="h-7 px-2 text-[11.5px]"
+                aria-pressed={filter === btn.id}
                 onClick={() => setFilter(btn.id)}
               >
                 {btn.label}
-                <span className="font-mono text-[10px] text-muted-foreground ml-1 tabular-nums">
+                <span className="font-mono text-[10.5px] text-muted-foreground ml-1 tabular-nums">
                   {btn.count}
                 </span>
               </Button>
@@ -355,12 +316,12 @@ export function ConversionResultsTable({
 
         <div className="overflow-x-auto">
           <table className="w-full min-w-[1060px] text-left border-collapse text-[12px]">
-            <thead className="bg-muted/30 font-mono text-[10px] uppercase tracking-wider text-muted-foreground">
+            <thead className="bg-muted/30 text-[11px] font-medium text-muted-foreground">
               <tr>
-                <th className="w-9 px-3 py-2">Import</th>
+                <th className="w-9 px-3 py-2 font-medium">Import</th>
                 <th className="px-2 py-2 font-medium">Converted rule</th>
                 <th className="px-2 py-2 font-medium">Fidelity</th>
-                <th className="px-2 py-2 font-medium">4-Gate Proof</th>
+                <th className="px-2 py-2 font-medium">Verification checks</th>
                 <th className="px-2 py-2 font-medium">Required log sources</th>
                 <th className="px-3 py-2 font-medium text-right">Inspect</th>
               </tr>
@@ -412,28 +373,17 @@ export function ConversionResultsTable({
                         <div className="font-medium text-foreground group-hover:text-primary transition-colors truncate">
                           {outcome.title}
                         </div>
-                        <div className="mt-0.5 flex items-center gap-1.5 flex-wrap font-mono text-[10px]">
-                          <span className="text-muted-foreground">{outcome.vendorRuleId}</span>
-                          <span
-                            className={cn(
-                              'border rounded-sm px-1 uppercase',
-                              severityBadgeClass(outcome.severity),
-                            )}
-                          >
-                            {outcome.severity}
-                          </span>
-                          <span className="border border-border rounded-sm px-1 text-muted-foreground bg-muted/30">
-                            {outcome.detectionMode}
-                          </span>
+                        <MetaRow className="mt-0.5 gap-x-2.5 text-[10.5px]">
+                          <span className="font-mono">{outcome.vendorRuleId}</span>
+                          <SeverityBadge severity={outcome.severity} />
+                          <span>{outcome.detectionMode}</span>
                           {hasNplOverride && (
-                            <span className="border border-primary/40 rounded-sm px-1 text-primary bg-primary/10">
-                              edited nPL
-                            </span>
+                            <span className="text-primary font-medium">Edited <Term id="npl">nPL</Term></span>
                           )}
-                        </div>
+                        </MetaRow>
                       </button>
                       {requiresAck && (
-                        <label className="mt-1.5 inline-flex items-center gap-1.5 text-[10.5px] text-amber-700 dark:text-amber-400 cursor-pointer">
+                        <label className="mt-1.5 inline-flex items-center gap-1.5 text-[11px] text-warning cursor-pointer">
                           <Checkbox
                             aria-label={`Acknowledge review for ${outcome.title}`}
                             checked={acknowledged}
@@ -445,55 +395,58 @@ export function ConversionResultsTable({
                     </td>
 
                     <td className="px-2 py-2 align-top">
-                      <span
+                      <StatusText
                         data-testid={`fidelity-badge-${outcome.vendorRuleId}`}
-                        className={cn(
-                          'inline-flex items-center rounded-sm border px-1.5 py-0.5 font-mono text-[10.5px]',
-                          fid.badgeClass,
-                        )}
+                        tone={fid.tone}
+                        dot={outcome.classification !== 'verified_exact'}
                       >
                         {fid.label}
-                      </span>
-                      <div className="font-mono text-[10px] text-muted-foreground mt-1 tabular-nums">
-                        {Math.round(outcome.confidence * 100)}% conf
-                        {outcome.adaptationNotes.length > 0 &&
-                          ` · ${outcome.adaptationNotes.length} ${outcome.adaptationNotes.length === 1 ? 'note' : 'notes'}`}
-                      </div>
+                      </StatusText>
+                      <MetaRow
+                        className="mt-0.5 gap-x-2 text-[10.5px] tabular-nums"
+                        items={[
+                          `${Math.round(outcome.confidence * 100)}% conf`,
+                          outcome.adaptationNotes.length > 0
+                            ? `${outcome.adaptationNotes.length} ${outcome.adaptationNotes.length === 1 ? 'note' : 'notes'}`
+                            : null,
+                        ]}
+                      />
                     </td>
 
                     <td className="px-2 py-2 align-top">
                       <div className="flex flex-wrap items-center gap-1">
                         <GateChip
-                          label="G1 Compile"
+                          label="Compile"
                           passed={proofBundle.gate1Compile.passed}
                           title={
                             proofBundle.gate1Compile.passed
-                              ? 'Gate 1: nPL compile & OCSF 1.10 schema passed'
-                              : `Gate 1 failed: ${g1Errors.join('; ')}`
+                              ? 'nPL syntax & OCSF 1.10 schema check passed'
+                              : `Compile check failed: ${g1Errors.join('; ')}`
                           }
                         />
                         <GateChip
-                          label={`G2 Atk ${pos.passed}/${pos.total}`}
+                          label={`Attack ${pos.passed}/${pos.total}`}
                           passed={proofBundle.gate2Positive.passed}
-                          title={`Gate 2: ${pos.passed}/${pos.total} synthetic attack fixtures fired`}
+                          title={`${pos.passed}/${pos.total} simulated attack test cases matched`}
                         />
                         <GateChip
-                          label={`G3 0FP ${neg.passed}/${neg.total}`}
+                          label={`Benign ${neg.passed}/${neg.total}`}
                           passed={proofBundle.gate3Negative.passed}
-                          title={`Gate 3: ${neg.passed}/${neg.total} near-miss benign fixtures stayed quiet`}
+                          title={`${neg.passed}/${neg.total} benign test cases stayed quiet`}
                         />
                         <span
-                          title={`Gate 4: ${proofBundle.gate4Cegis.roundsExecuted}/${proofBundle.gate4Cegis.maxRounds} CEGIS round(s)`}
-                          className="inline-flex items-center rounded-sm border border-border bg-muted/30 px-1 py-px font-mono text-[10px] text-muted-foreground tabular-nums"
+                          title={`${proofBundle.gate4Cegis.roundsExecuted}/${proofBundle.gate4Cegis.maxRounds} verification pass(es)`}
+                          className="font-mono text-[10.5px] text-muted-foreground tabular-nums ml-0.5"
                         >
-                          R:{proofBundle.gate4Cegis.roundsExecuted}
+                          {proofBundle.gate4Cegis.roundsExecuted}{' '}
+                          {proofBundle.gate4Cegis.roundsExecuted === 1 ? 'pass' : 'passes'}
                         </span>
                       </div>
                     </td>
 
                     <td className="px-2 py-2 align-top">
                       {outcome.requiredLogSources.length > 0 ? (
-                        <div className="flex flex-wrap gap-1 max-w-[240px]">
+                        <div className="flex flex-wrap gap-x-2.5 gap-y-1 max-w-[240px]">
                           {outcome.requiredLogSources.map((srcKey) => {
                             const state = resolveRequiredSourceState(srcKey, sourceTelemetryIndex);
                             const meta = telemetryStatusMeta(state);
@@ -501,17 +454,16 @@ export function ConversionResultsTable({
                               <span
                                 key={srcKey}
                                 title={`${srcKey}: ${meta.label}`}
-                                className={cn(
-                                  'inline-flex items-center gap-1 rounded-sm border px-1.5 py-0.5 font-mono text-[10px]',
-                                  meta.badgeClass,
-                                )}
+                                className="inline-flex items-center gap-1.5 text-[11px]"
                               >
-                                <span
-                                  className={cn('w-1.5 h-1.5 rounded-full', meta.dotClass)}
-                                  aria-hidden="true"
-                                />
-                                <span>{srcKey}</span>
-                                <span className="opacity-75">· {meta.shortLabel}</span>
+                                <span className="font-mono text-[10.5px] text-foreground">{srcKey}</span>
+                                <StatusText
+                                  tone={state === 'flowing' ? 'neutral' : meta.tone}
+                                  dot={state !== 'flowing'}
+                                  className="text-[10.5px]"
+                                >
+                                  {meta.shortLabel}
+                                </StatusText>
                               </span>
                             );
                           })}
@@ -550,11 +502,11 @@ export function ConversionResultsTable({
         {/* Bottom Import Action Bar */}
         <div className="border-t border-border bg-muted/20 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-[11.5px] text-muted-foreground">
-            <span className="font-mono text-[10.5px]">
-              Imports into staging · persists passing synthetic fixtures as permanent DaC tests · links missing sources into Onboarding Tracker
+            <span>
+              Imported rules start in staging with their passing test cases saved and missing log sources added to the Onboarding Tracker.
             </span>
             {missingSourcesAcrossSelection.length > 0 && (
-              <span className="inline-flex items-center gap-1 font-mono text-[10.5px] text-amber-700 dark:text-amber-400">
+              <span className="inline-flex items-center gap-1 text-[11px] font-medium text-warning">
                 <AlertTriangle className="w-3 h-3 shrink-0" strokeWidth={1.5} aria-hidden="true" />
                 {missingSourcesAcrossSelection.length} source
                 {missingSourcesAcrossSelection.length === 1 ? '' : 's'} not yet flowing
@@ -564,8 +516,8 @@ export function ConversionResultsTable({
 
           <div className="flex items-center gap-2">
             {!canImport && (
-              <span className="font-mono text-[10.5px] text-muted-foreground">
-                Requires detections:create
+              <span className="text-[11px] text-muted-foreground">
+                Requires <span className="font-mono">detections:create</span>
               </span>
             )}
             <Button

@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { useEffect, useRef, useState } from 'react';
-import { AlertTriangle, Bot, Check, ChevronDown, Cloud, Database, Package, Plug, RefreshCw, Search as SearchIcon, Shield, Star, Users, X as XIcon, Box, FileDown } from 'lucide-react';
+import { AlertTriangle, Bot, Check, ChevronDown, Cloud, Database, Plug, RefreshCw, Search as SearchIcon, Shield, Star, Users, X as XIcon, Box, FileDown } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
+import { MetaRow, PageHeader } from '@/components/ui/page-header';
 import type { CatalogStats, EnrichmentMarketplaceRepo } from '@/lib/api/marketplace';
 import { formatUTCCompact } from '@/lib/date-utils';
 import { cn } from '@/lib/utils';
@@ -146,44 +147,46 @@ export function MarketplacePageShell<Filter extends string>({
   return (
     <div className="flex flex-col px-6 pt-5 pb-6">
       {/* Header */}
-      <div className="flex items-end gap-3">
-        <div className="min-w-0">
-          <div className="flex items-center gap-1.5 font-mono text-[10px] font-semibold uppercase tracking-[0.12em] text-muted-foreground/80">
-            <Package className="h-[11px] w-[11px]" />
-            SIEM
-          </div>
-          <h1 className="mt-1 text-[20px] font-semibold tracking-[-0.015em] text-foreground">
-            Marketplace
-          </h1>
-          <p className="mt-0.5 text-[12px] text-muted-foreground">
-            <span className="tabular-nums text-foreground">{totalCount}</span> integrations from{' '}
-            <span className="tabular-nums text-foreground">{repoCount}</span>{' '}
-            {repoCount === 1 ? 'repository' : 'repositories'}
-            {repoCount > 0 && <> · {repoCadenceLabel(repos)}</>}
-            {lastSyncedAt && (
-              <>
-                {' · '}last sync <span className="font-mono text-foreground">{formatUTCCompact(lastSyncedAt)}</span>
-              </>
+      <PageHeader
+        title="Marketplace"
+        description="Install and manage enrichment providers, threat feeds, identity lookups, and pull collectors."
+        meta={
+          <MetaRow>
+            <p className="inline-flex items-center whitespace-nowrap">
+              <span className="font-mono tabular-nums text-foreground">{totalCount}</span>{' '}integrations
+            </p>
+            <span className="inline-flex items-center whitespace-nowrap">
+              <span className="font-mono tabular-nums text-foreground">{repoCount}</span>{' '}
+              {repoCount === 1 ? 'repository' : 'repositories'}
+            </span>
+            {repoCount > 0 && (
+              <span className="inline-flex items-center whitespace-nowrap">{repoCadenceLabel(repos)}</span>
             )}
-          </p>
-        </div>
-        <span className="flex-1" />
-        <div className="flex items-center gap-2">
-          {/* Air-gap: threat-intel/data comes in via signed bundles, so make
-              import a single direct CTA that opens Platform feeds Import file (UI-009). */}
-          {airGap && (
-            <Button
-              size="sm"
-              className="h-8 rounded-md text-[12px]"
-              onClick={() => (onImportBundle ? onImportBundle() : openPlatformFeedsImport())}
-              data-testid="marketplace-airgap-import"
-            >
-              <FileDown className="w-3.5 h-3.5" /> Import feed bundle
-            </Button>
-          )}
-          {headerActions}
-        </div>
-      </div>
+            {lastSyncedAt && (
+              <span className="inline-flex items-center whitespace-nowrap">
+                last sync{' '}<span className="font-mono text-foreground">{formatUTCCompact(lastSyncedAt)}</span>
+              </span>
+            )}
+          </MetaRow>
+        }
+        actions={
+          <>
+            {/* Air-gap: threat-intel/data comes in via signed bundles, so make
+                import a single direct CTA that opens Platform feeds Import file (UI-009). */}
+            {airGap && (
+              <Button
+                size="sm"
+                className="h-8 rounded-md text-[12px]"
+                onClick={() => (onImportBundle ? onImportBundle() : openPlatformFeedsImport())}
+                data-testid="marketplace-airgap-import"
+              >
+                <FileDown className="w-3.5 h-3.5" /> Import feed bundle
+              </Button>
+            )}
+            {headerActions}
+          </>
+        }
+      />
 
       {/* Stats strip */}
       {statsStrip}

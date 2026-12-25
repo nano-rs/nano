@@ -518,13 +518,23 @@ impl AnonymizationService {
         };
 
         // Also anonymize the user_registry directory feed if applicable
-        // (NAN-1117: moved PG -> ClickHouse).
+        // (NAN-1117: moved PG -> ClickHouse) and erase any Postgres baseline
+        // episodes/rulings/trips belonging to this erased subject.
         if result.is_ok() {
             if let Err(e) = self
                 .anonymize_user_registry(ch, &salt, &request, &mut mutation_ids)
                 .await
             {
                 warn!(error = %e, "Failed to anonymize user_registry (non-fatal)");
+            }
+            match erase_pg_baselines_on_pool(&self.pool, &tenant, "", &salt, anon_value).await {
+                Ok(erased) if erased > 0 => {
+                    mutation_ids.push(format!("pg_baseline_episodes:{erased}"));
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    warn!(error = %e, "Failed to erase Postgres baseline tables for GDPR subject (non-fatal in ClickHouse mode)");
+                }
             }
         }
 
@@ -996,6 +1006,9 @@ impl AnonymizationService {
             let pg_user_registry_updated = store
                 .anonymize_pg_user_registry(salt, request)
                 .await?;
+            let pg_baselines_erased = store
+                .erase_pg_baselines(&tenant, &subject_identifier, salt, &subject_hash)
+                .await?;
 
             let tombstone = GdprTombstone {
                 tenant_id: tenant.clone(),
@@ -1018,6 +1031,11 @@ impl AnonymizationService {
             if pg_user_registry_updated > 0 {
                 mutation_entries.push(serde_json::Value::String(format!(
                     "pg_user_registry:{pg_user_registry_updated}"
+                )));
+            }
+            if pg_baselines_erased > 0 {
+                mutation_entries.push(serde_json::Value::String(format!(
+                    "pg_baseline_episodes:{pg_baselines_erased}"
                 )));
             }
             let mutation_ids = serde_json::Value::Array(mutation_entries);
@@ -1771,6 +1789,15 @@ trait NanostoreErasureStore: Send + Sync {
     ) -> Result<u64, AnonymizationError> {
         Ok(0)
     }
+    async fn erase_pg_baselines(
+        &self,
+        _tenant_id: &str,
+        _subject_identifier: &str,
+        _salt: &str,
+        _subject_hash: &str,
+    ) -> Result<u64, AnonymizationError> {
+        Ok(0)
+    }
     async fn persist_and_complete_erasure(
         &self,
         request: &AnonymizationRequest,
@@ -1822,6 +1849,17 @@ impl NanostoreErasureStore for PgNanostoreErasureStore<'_> {
             .execute(self.pool)
             .await?;
         Ok(res.rows_affected())
+    }
+
+    async fn erase_pg_baselines(
+        &self,
+        tenant_id: &str,
+        subject_identifier: &str,
+        salt: &str,
+        subject_hash: &str,
+    ) -> Result<u64, AnonymizationError> {
+        erase_pg_baselines_on_pool(self.pool, tenant_id, subject_identifier, salt, subject_hash)
+            .await
     }
 
     async fn find_staged_tombstone_any_tenant(
@@ -1962,6 +2000,660 @@ impl NanostoreErasureStore for PgNanostoreErasureStore<'_> {
         .await?;
         Ok(())
     }
+}
+
+/// Build a PostgreSQL POSIX ERE token-boundary regex matching `subject_lower` as an
+/// exact identifier token rather than an unconstrained substring (so erasing `"al"`
+/// does NOT scrub `"alert"` / `"global"`, and erasing `"10.0.0.1"` does NOT scrub
+/// `"10.0.0.100"`).
+///
+/// Returns `""` when `subject_lower` is blank.
+pub(crate) fn build_gdpr_token_boundary_regex(subject_lower: &str) -> String {
+    let trimmed = subject_lower.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let mut escaped = String::with_capacity(trimmed.len() + 8);
+    for ch in trimmed.chars() {
+        if matches!(
+            ch,
+            '\\' | '.' | '^' | '$' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|'
+        ) {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    // IPv6 literals contain `:`, so keep `:` inside the non-delimiter boundary class for IPv6
+    // (`2001:db8::1` will not match `2001:db8::10` or `2001:db8::1:2`). For all other
+    // identifiers (usernames, emails, IPv4), `:` acts as a token delimiter (`slug::v1::alice`,
+    // `10.0.0.1:443`).
+    let boundary_class = if trimmed.contains(':') {
+        "[^a-z0-9_.:-]"
+    } else {
+        "[^a-z0-9_.-]"
+    };
+    format!("(^|{boundary_class}){escaped}($|{boundary_class})")
+}
+
+/// SQL statements for GDPR Art. 17 erasure of PostgreSQL continuous-baseline
+/// tables (`baseline_episodes`, `baseline_episode_rulings`, `baseline_triage_trips`,
+/// `baseline_definitions`, `baseline_entity_tags`, `baseline_change_windows`,
+/// `hunt_suppressions`, and `cases.baseline_packet_json`), strictly scoped to
+/// `tenant_id` (or tenant-namespaced `fingerprint` on `hunt_suppressions`) and
+/// using token-boundary matching to avoid false-positive substring scrubs.
+const PG_GDPR_DELETE_BASELINE_EPISODES_SQL: &str = "\
+    DELETE FROM public.baseline_episodes \
+     WHERE lower(btrim(tenant_id)) = $1 \
+       AND ( \
+           ($2 <> '' AND lower(btrim(primary_subject)) = $2) \
+           OR ($4 <> '' AND encode(sha256(convert_to($3 || lower(btrim(primary_subject)), 'UTF8')), 'hex') = $4) \
+           OR ($2 <> '' AND jsonb_typeof(measurements_json) = 'array' AND EXISTS ( \
+               SELECT 1 FROM jsonb_array_elements(measurements_json) AS elem \
+                WHERE lower(btrim(COALESCE(elem->>'subject', ''))) = $2 \
+                   OR lower(btrim(COALESCE(elem->>'object', ''))) = $2 \
+           )) \
+           OR ($2 <> '' AND front_door_attribution_json IS NOT NULL AND EXISTS ( \
+               SELECT 1 FROM jsonb_array_elements_text( \
+                   COALESCE(front_door_attribution_json->'attackerIps', '[]'::jsonb) \
+               ) AS ip \
+                WHERE lower(btrim(ip)) = $2 \
+           )) \
+       )";
+
+const PG_GDPR_SCRUB_REMAINING_BASELINE_EPISODES_SQL: &str = "\
+    UPDATE public.baseline_episodes \
+       SET title = CASE \
+               WHEN lower(COALESCE(title, '')) ~ $2 THEN '[REDACTED:GDPR]' \
+               ELSE title \
+           END, \
+           triage_summary = CASE \
+               WHEN lower(COALESCE(triage_summary, '')) ~ $2 THEN NULL \
+               ELSE triage_summary \
+           END, \
+           triage_packet_json = CASE \
+               WHEN triage_packet_json IS NOT NULL AND lower(triage_packet_json::text) ~ $2 THEN NULL \
+               ELSE triage_packet_json \
+           END, \
+           front_door_attribution_json = CASE \
+               WHEN front_door_attribution_json IS NOT NULL AND lower(front_door_attribution_json::text) ~ $2 THEN NULL \
+               ELSE front_door_attribution_json \
+           END, \
+           benign_checks_json = CASE \
+               WHEN lower(benign_checks_json::text) ~ $2 THEN '[]'::jsonb \
+               ELSE benign_checks_json \
+           END, \
+           measurements_json = CASE \
+               WHEN jsonb_typeof(measurements_json) = 'array' AND lower(measurements_json::text) ~ $2 THEN COALESCE( \
+                   (SELECT jsonb_agg(elem) FROM jsonb_array_elements(measurements_json) AS elem \
+                     WHERE NOT (lower(elem::text) ~ $2)), \
+                   '[]'::jsonb \
+               ) \
+               ELSE measurements_json \
+           END, \
+           updated_at = NOW() \
+     WHERE lower(btrim(tenant_id)) = $1 \
+       AND $2 <> '' \
+       AND ( \
+           lower(COALESCE(title, '')) ~ $2 \
+           OR lower(COALESCE(triage_summary, '')) ~ $2 \
+           OR (triage_packet_json IS NOT NULL AND lower(triage_packet_json::text) ~ $2) \
+           OR (front_door_attribution_json IS NOT NULL AND lower(front_door_attribution_json::text) ~ $2) \
+           OR lower(benign_checks_json::text) ~ $2 \
+           OR lower(measurements_json::text) ~ $2 \
+       )";
+
+const PG_GDPR_DELETE_BASELINE_RULINGS_SQL: &str = "\
+    DELETE FROM public.baseline_episode_rulings \
+     WHERE lower(btrim(tenant_id)) = $1 \
+       AND ( \
+           ($2 <> '' AND lower(btrim(primary_subject)) = $2) \
+           OR ($4 <> '' AND encode(sha256(convert_to($3 || lower(btrim(primary_subject)), 'UTF8')), 'hex') = $4) \
+           OR ($5 <> '' AND reason IS NOT NULL AND lower(reason) ~ $5) \
+       )";
+
+const PG_GDPR_DELETE_BASELINE_RULINGS_SNAPSHOT_SQL: &str = "\
+    DELETE FROM public.baseline_episode_rulings \
+     WHERE lower(btrim(tenant_id)) = $1 \
+       AND $2 <> '' \
+       AND ruled_behaviors_json IS NOT NULL \
+       AND lower(ruled_behaviors_json::text) ~ $2";
+
+const PG_GDPR_DELETE_BASELINE_TRIPS_SQL: &str = "\
+    DELETE FROM public.baseline_triage_trips \
+     WHERE lower(btrim(tenant_id)) = $1 \
+       AND ( \
+           ($2 <> '' AND last_error IS NOT NULL AND lower(last_error) ~ $2) \
+           OR NOT EXISTS ( \
+               SELECT 1 FROM public.baseline_episodes e WHERE e.id = baseline_triage_trips.episode_id \
+           ) \
+       )";
+
+#[cfg(feature = "enterprise")]
+const PG_GDPR_SCRUB_CASES_BASELINE_PACKET_SQL: &str = "\
+    UPDATE public.cases \
+       SET baseline_packet_json = NULL, \
+           updated_at = NOW() \
+     WHERE baseline_packet_json IS NOT NULL \
+       AND NOT EXISTS ( \
+           SELECT 1 FROM public.baseline_episodes other_ep \
+            WHERE other_ep.id::text = COALESCE(baseline_packet_json->>'episode_id', '') \
+              AND lower(btrim(other_ep.tenant_id)) <> $1 \
+       ) \
+       AND ( \
+           ($2 <> '' AND lower(btrim(COALESCE(baseline_packet_json->'packet'->>'subject', ''))) = $2) \
+           OR ($4 <> '' AND COALESCE(baseline_packet_json->'packet'->>'subject', '') <> '' \
+               AND encode(sha256(convert_to($3 || lower(btrim(baseline_packet_json->'packet'->>'subject')), 'UTF8')), 'hex') = $4) \
+           OR ($2 <> '' AND jsonb_typeof(baseline_packet_json->'packet'->'measurements') = 'array' AND EXISTS ( \
+               SELECT 1 FROM jsonb_array_elements(baseline_packet_json->'packet'->'measurements') AS m \
+                WHERE lower(btrim(COALESCE(m->>'object', ''))) = $2 \
+           )) \
+           OR ($5 <> '' AND lower(baseline_packet_json::text) ~ $5) \
+       )";
+
+#[cfg(feature = "enterprise")]
+async fn cases_baseline_packet_col_exists(pool: &PgPool) -> Result<bool, AnonymizationError> {
+    let exists: (bool,) = sqlx::query_as(
+        "SELECT EXISTS ( \
+             SELECT 1 FROM information_schema.columns \
+              WHERE table_schema = 'public' \
+                AND table_name = 'cases' \
+                AND column_name = 'baseline_packet_json' \
+         )",
+    )
+    .fetch_one(pool)
+    .await?;
+    Ok(exists.0)
+}
+
+#[cfg(not(feature = "enterprise"))]
+async fn cases_baseline_packet_col_exists(_pool: &PgPool) -> Result<bool, AnonymizationError> {
+    Ok(false)
+}
+
+#[cfg(feature = "enterprise")]
+async fn scrub_cases_baseline_packet_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tenant: &str,
+    subject_lower: &str,
+    salt: &str,
+    hash_lower: &str,
+    token_regex: &str,
+) -> Result<u64, AnonymizationError> {
+    let scrubbed = sqlx::query(PG_GDPR_SCRUB_CASES_BASELINE_PACKET_SQL)
+        .bind(tenant)
+        .bind(subject_lower)
+        .bind(salt)
+        .bind(hash_lower)
+        .bind(token_regex)
+        .execute(&mut **tx)
+        .await?
+        .rows_affected();
+    Ok(scrubbed)
+}
+
+#[cfg(not(feature = "enterprise"))]
+async fn scrub_cases_baseline_packet_in_tx(
+    _tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    _tenant: &str,
+    _subject_lower: &str,
+    _salt: &str,
+    _hash_lower: &str,
+    _token_regex: &str,
+) -> Result<u64, AnonymizationError> {
+    Ok(0)
+}
+
+const PG_GDPR_SCRUB_BASELINE_DEFINITIONS_SQL: &str = "\
+    UPDATE public.baseline_definitions \
+       SET name = CASE \
+               WHEN origin = 'custom' AND lower(COALESCE(name, '')) ~ $2 THEN '[REDACTED:GDPR]' \
+               ELSE name \
+           END, \
+           description = CASE \
+               WHEN origin = 'custom' AND lower(COALESCE(description, '')) ~ $2 THEN '[REDACTED:GDPR]' \
+               ELSE description \
+           END, \
+           updated_by = CASE \
+               WHEN updated_by IS NOT NULL AND lower(updated_by) ~ $2 THEN '[REDACTED:GDPR]' \
+               ELSE updated_by \
+           END, \
+           enabled = CASE \
+               WHEN origin = 'custom' AND spec_json IS NOT NULL AND lower(spec_json::text) ~ $2 THEN FALSE \
+               ELSE enabled \
+           END, \
+           spec_json = CASE \
+               WHEN origin = 'custom' AND spec_json IS NOT NULL AND lower(spec_json::text) ~ $2 THEN NULL \
+               ELSE spec_json \
+           END, \
+           updated_at = NOW() \
+     WHERE lower(btrim(tenant_id)) = $1 \
+       AND $2 <> '' \
+       AND ( \
+           (origin = 'custom' AND ( \
+               lower(COALESCE(name, '')) ~ $2 \
+               OR lower(COALESCE(description, '')) ~ $2 \
+               OR (spec_json IS NOT NULL AND lower(spec_json::text) ~ $2) \
+           )) \
+           OR (updated_by IS NOT NULL AND lower(updated_by) ~ $2) \
+       )";
+
+const PG_GDPR_DELETE_BASELINE_ENTITY_TAGS_SQL: &str = "\
+    DELETE FROM public.baseline_entity_tags \
+     WHERE lower(btrim(tenant_id)) = $1 \
+       AND ( \
+           ($2 <> '' AND lower(btrim(entity_value)) = $2) \
+           OR ($4 <> '' AND encode(sha256(convert_to($3 || lower(btrim(entity_value)), 'UTF8')), 'hex') = $4) \
+       )";
+
+const PG_GDPR_SCRUB_BASELINE_ENTITY_TAGS_NOTES_SQL: &str = "\
+    UPDATE public.baseline_entity_tags \
+       SET notes = '[REDACTED:GDPR]', \
+           updated_at = NOW() \
+     WHERE lower(btrim(tenant_id)) = $1 \
+       AND $2 <> '' \
+       AND notes IS NOT NULL \
+       AND lower(notes) ~ $2";
+
+const PG_GDPR_DELETE_BASELINE_CHANGE_WINDOWS_SQL: &str = "\
+    DELETE FROM public.baseline_change_windows \
+     WHERE lower(btrim(tenant_id)) = $1 \
+       AND scope_kind = 'entity' \
+       AND ( \
+           ($2 <> '' AND lower(btrim(scope_value)) = $2) \
+           OR ($4 <> '' AND encode(sha256(convert_to($3 || lower(btrim(scope_value)), 'UTF8')), 'hex') = $4) \
+       )";
+
+const PG_GDPR_SCRUB_BASELINE_CHANGE_WINDOWS_SQL: &str = "\
+    UPDATE public.baseline_change_windows \
+       SET title = CASE \
+               WHEN lower(COALESCE(title, '')) ~ $2 THEN '[REDACTED:GDPR]' \
+               ELSE title \
+           END, \
+           reason = CASE \
+               WHEN reason IS NOT NULL AND lower(reason) ~ $2 THEN '[REDACTED:GDPR]' \
+               ELSE reason \
+           END, \
+           scope_value = CASE \
+               WHEN scope_kind = 'relation' AND lower(COALESCE(scope_value, '')) ~ $2 THEN '[REDACTED:GDPR]' \
+               ELSE scope_value \
+           END, \
+           cancelled_at = CASE \
+               WHEN scope_kind = 'relation' AND lower(COALESCE(scope_value, '')) ~ $2 AND cancelled_at IS NULL THEN NOW() \
+               ELSE cancelled_at \
+           END \
+     WHERE lower(btrim(tenant_id)) = $1 \
+       AND $2 <> '' \
+       AND ( \
+           lower(COALESCE(title, '')) ~ $2 \
+           OR (reason IS NOT NULL AND lower(reason) ~ $2) \
+           OR (scope_kind = 'relation' AND lower(COALESCE(scope_value, '')) ~ $2) \
+       )";
+
+#[cfg(feature = "enterprise")]
+const PG_GDPR_DELETE_HUNT_SUPPRESSIONS_SQL: &str = "\
+    DELETE FROM public.hunt_suppressions \
+     WHERE ( \
+           starts_with(lower(COALESCE(fingerprint, '')), 'baseline_noise:t:' || $1 || ':') \
+           OR ($1 = 'default' AND NOT starts_with(lower(COALESCE(fingerprint, '')), 'baseline_noise:t:')) \
+       ) \
+       AND ( \
+           ($2 <> '' AND lower(btrim(COALESCE(entity_value, ''))) = $2) \
+           OR ($4 <> '' AND COALESCE(entity_value, '') <> '' \
+               AND encode(sha256(convert_to($3 || lower(btrim(entity_value)), 'UTF8')), 'hex') = $4) \
+           OR ($5 <> '' AND starts_with(lower(COALESCE(fingerprint, '')), 'baseline_noise:') \
+               AND lower(fingerprint) ~ $5) \
+       )";
+
+#[cfg(feature = "enterprise")]
+const PG_GDPR_DELETE_HUNT_SUPPRESSIONS_BEHAVIORS_SQL: &str = "\
+    DELETE FROM public.hunt_suppressions \
+     WHERE ( \
+           starts_with(lower(COALESCE(fingerprint, '')), 'baseline_noise:t:' || $1 || ':') \
+           OR ($1 = 'default' AND NOT starts_with(lower(COALESCE(fingerprint, '')), 'baseline_noise:t:')) \
+       ) \
+       AND $2 <> '' \
+       AND suppressed_behaviors_json IS NOT NULL \
+       AND lower(suppressed_behaviors_json::text) ~ $2";
+
+#[cfg(feature = "enterprise")]
+const PG_GDPR_SCRUB_HUNT_SUPPRESSIONS_REASON_SQL: &str = "\
+    UPDATE public.hunt_suppressions \
+       SET reason = '[REDACTED:GDPR]' \
+     WHERE ( \
+           starts_with(lower(COALESCE(fingerprint, '')), 'baseline_noise:t:' || $1 || ':') \
+           OR ($1 = 'default' AND NOT starts_with(lower(COALESCE(fingerprint, '')), 'baseline_noise:t:')) \
+       ) \
+       AND $2 <> '' \
+       AND reason IS NOT NULL \
+       AND lower(reason) ~ $2";
+
+#[cfg(feature = "enterprise")]
+async fn hunt_suppressions_probe(pool: &PgPool) -> Result<(bool, bool), AnonymizationError> {
+    let table_exists: (Option<String>,) =
+        sqlx::query_as("SELECT to_regclass('public.hunt_suppressions')::text")
+            .fetch_one(pool)
+            .await?;
+    if table_exists.0.is_none() {
+        return Ok((false, false));
+    }
+    let behaviors_col_exists: (bool,) = sqlx::query_as(
+        "SELECT EXISTS ( \
+             SELECT 1 FROM information_schema.columns \
+              WHERE table_schema = 'public' \
+                AND table_name = 'hunt_suppressions' \
+                AND column_name = 'suppressed_behaviors_json' \
+         )",
+    )
+    .fetch_one(pool)
+    .await?;
+    Ok((true, behaviors_col_exists.0))
+}
+
+#[cfg(not(feature = "enterprise"))]
+async fn hunt_suppressions_probe(_pool: &PgPool) -> Result<(bool, bool), AnonymizationError> {
+    Ok((false, false))
+}
+
+#[cfg(feature = "enterprise")]
+async fn scrub_hunt_suppressions_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    behaviors_col_exists: bool,
+    tenant: &str,
+    subject_lower: &str,
+    salt: &str,
+    hash_lower: &str,
+    token_regex: &str,
+) -> Result<u64, AnonymizationError> {
+    let mut affected = sqlx::query(PG_GDPR_DELETE_HUNT_SUPPRESSIONS_SQL)
+        .bind(tenant)
+        .bind(subject_lower)
+        .bind(salt)
+        .bind(hash_lower)
+        .bind(token_regex)
+        .execute(&mut **tx)
+        .await?
+        .rows_affected();
+
+    if behaviors_col_exists && !token_regex.is_empty() {
+        let deleted_behavior_supps =
+            sqlx::query(PG_GDPR_DELETE_HUNT_SUPPRESSIONS_BEHAVIORS_SQL)
+                .bind(tenant)
+                .bind(token_regex)
+                .execute(&mut **tx)
+                .await?
+                .rows_affected();
+        affected = affected.saturating_add(deleted_behavior_supps);
+    }
+
+    if !token_regex.is_empty() {
+        let scrubbed_supp_reasons = sqlx::query(PG_GDPR_SCRUB_HUNT_SUPPRESSIONS_REASON_SQL)
+            .bind(tenant)
+            .bind(token_regex)
+            .execute(&mut **tx)
+            .await?
+            .rows_affected();
+        affected = affected.saturating_add(scrubbed_supp_reasons);
+    }
+
+    Ok(affected)
+}
+
+#[cfg(not(feature = "enterprise"))]
+async fn scrub_hunt_suppressions_in_tx(
+    _tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    _behaviors_col_exists: bool,
+    _tenant: &str,
+    _subject_lower: &str,
+    _salt: &str,
+    _hash_lower: &str,
+    _token_regex: &str,
+) -> Result<u64, AnonymizationError> {
+    Ok(0)
+}
+
+const PG_GDPR_DELETE_RISK_SIGNAL_OUTBOX_SQL: &str = "\
+    DELETE FROM public.risk_signal_outbox \
+     WHERE lower(btrim(tenant_id)) = $1 \
+       AND ( \
+           ($2 <> '' AND lower(btrim(entity)) = $2) \
+           OR ($4 <> '' AND encode(sha256(convert_to($3 || lower(btrim(entity)), 'UTF8')), 'hex') = $4) \
+           OR ($5 <> '' AND lower(payload_json::text) ~ $5) \
+       )";
+
+/// Erase / scrub all PostgreSQL continuous-baseline records (`baseline_episodes`,
+/// `baseline_episode_rulings`, `baseline_triage_trips`, `baseline_definitions`,
+/// `baseline_entity_tags`, `baseline_change_windows`, `hunt_suppressions`,
+/// `risk_signal_outbox`, and `cases.baseline_packet_json`) matching the erased
+/// `(tenant_id, subject_identifier / subject_hash)` inside a single transaction.
+/// Uses lock-free `to_regclass` / `information_schema` probes so older or open-core
+/// databases without migrations 436/439/440/441/9000200/9000203 remain clean no-ops.
+async fn erase_pg_baselines_on_pool(
+    pool: &PgPool,
+    tenant_id: &str,
+    subject_identifier: &str,
+    salt: &str,
+    subject_hash: &str,
+) -> Result<u64, AnonymizationError> {
+    let episodes_exists: (Option<String>,) =
+        sqlx::query_as("SELECT to_regclass('public.baseline_episodes')::text")
+            .fetch_one(pool)
+            .await?;
+    let rulings_exists: (Option<String>,) =
+        sqlx::query_as("SELECT to_regclass('public.baseline_episode_rulings')::text")
+            .fetch_one(pool)
+            .await?;
+    let trips_exists: (Option<String>,) =
+        sqlx::query_as("SELECT to_regclass('public.baseline_triage_trips')::text")
+            .fetch_one(pool)
+            .await?;
+    let definitions_exists: (Option<String>,) =
+        sqlx::query_as("SELECT to_regclass('public.baseline_definitions')::text")
+            .fetch_one(pool)
+            .await?;
+    let entity_tags_exists: (Option<String>,) =
+        sqlx::query_as("SELECT to_regclass('public.baseline_entity_tags')::text")
+            .fetch_one(pool)
+            .await?;
+    let change_windows_exists: (Option<String>,) =
+        sqlx::query_as("SELECT to_regclass('public.baseline_change_windows')::text")
+            .fetch_one(pool)
+            .await?;
+    let (hunt_suppressions_exists, hunt_supp_behaviors_col_exists) =
+        hunt_suppressions_probe(pool).await?;
+    let risk_outbox_exists: (Option<String>,) =
+        sqlx::query_as("SELECT to_regclass('public.risk_signal_outbox')::text")
+            .fetch_one(pool)
+            .await?;
+    let cases_packet_col_exists = cases_baseline_packet_col_exists(pool).await?;
+    let rulings_snapshot_col_exists: (bool,) = if rulings_exists.0.is_some() {
+        sqlx::query_as(
+            "SELECT EXISTS ( \
+                 SELECT 1 FROM information_schema.columns \
+                  WHERE table_schema = 'public' \
+                    AND table_name = 'baseline_episode_rulings' \
+                    AND column_name = 'ruled_behaviors_json' \
+             )",
+        )
+        .fetch_one(pool)
+        .await?
+    } else {
+        (false,)
+    };
+
+    if episodes_exists.0.is_none()
+        && rulings_exists.0.is_none()
+        && trips_exists.0.is_none()
+        && definitions_exists.0.is_none()
+        && entity_tags_exists.0.is_none()
+        && change_windows_exists.0.is_none()
+        && !hunt_suppressions_exists
+        && risk_outbox_exists.0.is_none()
+        && !cases_packet_col_exists
+    {
+        return Ok(0);
+    }
+
+    let tenant = normalize_gdpr_tenant_id(tenant_id);
+    let subject_lower = subject_identifier.trim().to_ascii_lowercase();
+    let hash_lower = subject_hash.trim().to_ascii_lowercase();
+    let token_regex = build_gdpr_token_boundary_regex(&subject_lower);
+    let mut total_affected = 0u64;
+
+    let mut tx = pool.begin().await?;
+
+    if episodes_exists.0.is_some() {
+        // ON DELETE CASCADE on `baseline_episode_rulings` and `baseline_triage_trips`
+        // deletes child rows for every deleted episode in the same transaction.
+        let deleted = sqlx::query(PG_GDPR_DELETE_BASELINE_EPISODES_SQL)
+            .bind(&tenant)
+            .bind(&subject_lower)
+            .bind(salt)
+            .bind(&hash_lower)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        total_affected = total_affected.saturating_add(deleted);
+
+        if !token_regex.is_empty() {
+            let scrubbed = sqlx::query(PG_GDPR_SCRUB_REMAINING_BASELINE_EPISODES_SQL)
+                .bind(&tenant)
+                .bind(&token_regex)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+            total_affected = total_affected.saturating_add(scrubbed);
+        }
+    }
+
+    if rulings_exists.0.is_some() {
+        let deleted_rulings = sqlx::query(PG_GDPR_DELETE_BASELINE_RULINGS_SQL)
+            .bind(&tenant)
+            .bind(&subject_lower)
+            .bind(salt)
+            .bind(&hash_lower)
+            .bind(&token_regex)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        total_affected = total_affected.saturating_add(deleted_rulings);
+
+        if rulings_snapshot_col_exists.0 && !token_regex.is_empty() {
+            let deleted_snapshot_rulings = sqlx::query(PG_GDPR_DELETE_BASELINE_RULINGS_SNAPSHOT_SQL)
+                .bind(&tenant)
+                .bind(&token_regex)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+            total_affected = total_affected.saturating_add(deleted_snapshot_rulings);
+        }
+    }
+
+    if trips_exists.0.is_some() {
+        let deleted_trips = sqlx::query(PG_GDPR_DELETE_BASELINE_TRIPS_SQL)
+            .bind(&tenant)
+            .bind(&token_regex)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        total_affected = total_affected.saturating_add(deleted_trips);
+    }
+
+    if cases_packet_col_exists && episodes_exists.0.is_some() {
+        let scrubbed_cases = scrub_cases_baseline_packet_in_tx(
+            &mut tx,
+            &tenant,
+            &subject_lower,
+            salt,
+            &hash_lower,
+            &token_regex,
+        )
+        .await?;
+        total_affected = total_affected.saturating_add(scrubbed_cases);
+    }
+
+    if definitions_exists.0.is_some() && !token_regex.is_empty() {
+        let scrubbed_defs = sqlx::query(PG_GDPR_SCRUB_BASELINE_DEFINITIONS_SQL)
+            .bind(&tenant)
+            .bind(&token_regex)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        total_affected = total_affected.saturating_add(scrubbed_defs);
+    }
+
+    if entity_tags_exists.0.is_some() {
+        let deleted_tags = sqlx::query(PG_GDPR_DELETE_BASELINE_ENTITY_TAGS_SQL)
+            .bind(&tenant)
+            .bind(&subject_lower)
+            .bind(salt)
+            .bind(&hash_lower)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        total_affected = total_affected.saturating_add(deleted_tags);
+
+        if !token_regex.is_empty() {
+            let scrubbed_tag_notes = sqlx::query(PG_GDPR_SCRUB_BASELINE_ENTITY_TAGS_NOTES_SQL)
+                .bind(&tenant)
+                .bind(&token_regex)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+            total_affected = total_affected.saturating_add(scrubbed_tag_notes);
+        }
+    }
+
+    if change_windows_exists.0.is_some() {
+        let deleted_windows = sqlx::query(PG_GDPR_DELETE_BASELINE_CHANGE_WINDOWS_SQL)
+            .bind(&tenant)
+            .bind(&subject_lower)
+            .bind(salt)
+            .bind(&hash_lower)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        total_affected = total_affected.saturating_add(deleted_windows);
+
+        if !token_regex.is_empty() {
+            let scrubbed_windows = sqlx::query(PG_GDPR_SCRUB_BASELINE_CHANGE_WINDOWS_SQL)
+                .bind(&tenant)
+                .bind(&token_regex)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+            total_affected = total_affected.saturating_add(scrubbed_windows);
+        }
+    }
+
+    if hunt_suppressions_exists {
+        let hunt_supp_affected = scrub_hunt_suppressions_in_tx(
+            &mut tx,
+            hunt_supp_behaviors_col_exists,
+            &tenant,
+            &subject_lower,
+            salt,
+            &hash_lower,
+            &token_regex,
+        )
+        .await?;
+        total_affected = total_affected.saturating_add(hunt_supp_affected);
+    }
+
+    if risk_outbox_exists.0.is_some() {
+        let deleted_outbox = sqlx::query(PG_GDPR_DELETE_RISK_SIGNAL_OUTBOX_SQL)
+            .bind(&tenant)
+            .bind(&subject_lower)
+            .bind(salt)
+            .bind(&hash_lower)
+            .bind(&token_regex)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        total_affected = total_affected.saturating_add(deleted_outbox);
+    }
+
+    tx.commit().await?;
+    Ok(total_affected)
 }
 
 // =========================================================================
@@ -2969,5 +3661,90 @@ mod ocsf_anonymization_tests {
                 "literal subject `{payload}` must be replaced case-insensitively: {rewritten}"
             );
         }
+    }
+
+    #[test]
+    fn gdpr_pg_baseline_erasure_sql_covers_all_tables_and_token_boundary_matching() {
+        assert!(super::PG_GDPR_DELETE_BASELINE_EPISODES_SQL.contains("DELETE FROM public.baseline_episodes"));
+        assert!(super::PG_GDPR_DELETE_BASELINE_EPISODES_SQL.contains("lower(btrim(tenant_id)) = $1"));
+        assert!(super::PG_GDPR_DELETE_BASELINE_EPISODES_SQL.contains("measurements_json"));
+        assert!(super::PG_GDPR_DELETE_BASELINE_EPISODES_SQL.contains("attackerIps"));
+        assert!(super::PG_GDPR_DELETE_BASELINE_EPISODES_SQL.contains("sha256("));
+
+        assert!(super::PG_GDPR_SCRUB_REMAINING_BASELINE_EPISODES_SQL.contains("UPDATE public.baseline_episodes"));
+        assert!(super::PG_GDPR_SCRUB_REMAINING_BASELINE_EPISODES_SQL.contains("triage_packet_json"));
+        assert!(super::PG_GDPR_SCRUB_REMAINING_BASELINE_EPISODES_SQL.contains("front_door_attribution_json"));
+        assert!(
+            !super::PG_GDPR_SCRUB_REMAINING_BASELINE_EPISODES_SQL.contains("strpos("),
+            "must use token-boundary regex instead of overly broad strpos()"
+        );
+
+        assert!(super::PG_GDPR_DELETE_BASELINE_RULINGS_SQL.contains("DELETE FROM public.baseline_episode_rulings"));
+        assert!(super::PG_GDPR_DELETE_BASELINE_RULINGS_SQL.contains("lower(btrim(tenant_id)) = $1"));
+        assert!(super::PG_GDPR_DELETE_BASELINE_RULINGS_SNAPSHOT_SQL.contains("ruled_behaviors_json"));
+
+        assert!(super::PG_GDPR_DELETE_BASELINE_TRIPS_SQL.contains("DELETE FROM public.baseline_triage_trips"));
+        assert!(super::PG_GDPR_DELETE_BASELINE_TRIPS_SQL.contains("lower(btrim(tenant_id)) = $1"));
+
+        #[cfg(feature = "enterprise")]
+        {
+            assert!(super::PG_GDPR_SCRUB_CASES_BASELINE_PACKET_SQL.contains("UPDATE public.cases"));
+            assert!(super::PG_GDPR_SCRUB_CASES_BASELINE_PACKET_SQL.contains("baseline_packet_json = NULL"));
+            assert!(super::PG_GDPR_SCRUB_CASES_BASELINE_PACKET_SQL.contains("other_ep.tenant_id"));
+        }
+
+        assert!(super::PG_GDPR_SCRUB_BASELINE_DEFINITIONS_SQL.contains("UPDATE public.baseline_definitions"));
+        assert!(super::PG_GDPR_SCRUB_BASELINE_DEFINITIONS_SQL.contains("origin = 'custom'"));
+        assert!(super::PG_GDPR_SCRUB_BASELINE_DEFINITIONS_SQL.contains("spec_json"));
+
+        // Migration 441 + 9000203 tables: baseline_entity_tags, baseline_change_windows, hunt_suppressions.
+        assert!(super::PG_GDPR_DELETE_BASELINE_ENTITY_TAGS_SQL.contains("DELETE FROM public.baseline_entity_tags"));
+        assert!(super::PG_GDPR_DELETE_BASELINE_ENTITY_TAGS_SQL.contains("lower(btrim(tenant_id)) = $1"));
+        assert!(super::PG_GDPR_DELETE_BASELINE_ENTITY_TAGS_SQL.contains("lower(btrim(entity_value)) = $2"));
+        assert!(super::PG_GDPR_DELETE_BASELINE_ENTITY_TAGS_SQL.contains("sha256("));
+        assert!(super::PG_GDPR_SCRUB_BASELINE_ENTITY_TAGS_NOTES_SQL.contains("UPDATE public.baseline_entity_tags"));
+        assert!(super::PG_GDPR_SCRUB_BASELINE_ENTITY_TAGS_NOTES_SQL.contains("notes = '[REDACTED:GDPR]'"));
+
+        assert!(super::PG_GDPR_DELETE_BASELINE_CHANGE_WINDOWS_SQL.contains("DELETE FROM public.baseline_change_windows"));
+        assert!(super::PG_GDPR_DELETE_BASELINE_CHANGE_WINDOWS_SQL.contains("lower(btrim(tenant_id)) = $1"));
+        assert!(super::PG_GDPR_DELETE_BASELINE_CHANGE_WINDOWS_SQL.contains("scope_kind = 'entity'"));
+        assert!(super::PG_GDPR_DELETE_BASELINE_CHANGE_WINDOWS_SQL.contains("lower(btrim(scope_value)) = $2"));
+        assert!(super::PG_GDPR_SCRUB_BASELINE_CHANGE_WINDOWS_SQL.contains("UPDATE public.baseline_change_windows"));
+        assert!(super::PG_GDPR_SCRUB_BASELINE_CHANGE_WINDOWS_SQL.contains("WHEN lower(COALESCE(title, '')) ~ $2"));
+        assert!(super::PG_GDPR_SCRUB_BASELINE_CHANGE_WINDOWS_SQL.contains("WHEN reason IS NOT NULL AND lower(reason) ~ $2"));
+
+        #[cfg(feature = "enterprise")]
+        {
+            assert!(super::PG_GDPR_DELETE_HUNT_SUPPRESSIONS_SQL.contains("DELETE FROM public.hunt_suppressions"));
+            assert!(super::PG_GDPR_DELETE_HUNT_SUPPRESSIONS_SQL.contains("baseline_noise:t:"));
+            assert!(super::PG_GDPR_DELETE_HUNT_SUPPRESSIONS_SQL.contains("lower(btrim(COALESCE(entity_value, ''))) = $2"));
+            assert!(super::PG_GDPR_DELETE_HUNT_SUPPRESSIONS_SQL.contains("sha256("));
+            assert!(
+                !super::PG_GDPR_DELETE_HUNT_SUPPRESSIONS_SQL.contains("tenant_id"),
+                "hunt_suppressions has no tenant_id column; tenant isolation must use fingerprint namespace"
+            );
+            assert!(super::PG_GDPR_DELETE_HUNT_SUPPRESSIONS_BEHAVIORS_SQL.contains("DELETE FROM public.hunt_suppressions"));
+            assert!(super::PG_GDPR_DELETE_HUNT_SUPPRESSIONS_BEHAVIORS_SQL.contains("suppressed_behaviors_json::text"));
+            assert!(super::PG_GDPR_SCRUB_HUNT_SUPPRESSIONS_REASON_SQL.contains("UPDATE public.hunt_suppressions"));
+            assert!(super::PG_GDPR_SCRUB_HUNT_SUPPRESSIONS_REASON_SQL.contains("reason = '[REDACTED:GDPR]'"));
+        }
+
+        // Verify token-boundary regex avoids false-positive substring scrubs while catching exact tokens.
+        let al_re = regex::Regex::new(&super::build_gdpr_token_boundary_regex("al")).unwrap();
+        assert!(!al_re.is_match("alert on global escalated episode for alice"));
+        assert!(al_re.is_match(r#"{"subject":"al","reason":"approved"}"#));
+        assert!(al_re.is_match("custom_slug::v1::al"));
+        assert!(al_re.is_match("user al@corp.example signed in"));
+
+        let ip_re = regex::Regex::new(&super::build_gdpr_token_boundary_regex("10.0.0.1")).unwrap();
+        assert!(!ip_re.is_match(r#"{"ip":"10.0.0.100"}"#));
+        assert!(!ip_re.is_match(r#"{"ip":"110.0.0.1"}"#));
+        assert!(ip_re.is_match(r#"{"ip":"10.0.0.1"}"#));
+        assert!(ip_re.is_match("egress 10.0.0.1:443"));
+
+        let v6_re = regex::Regex::new(&super::build_gdpr_token_boundary_regex("2001:db8::1")).unwrap();
+        assert!(!v6_re.is_match(r#"{"ip":"2001:db8::10"}"#));
+        assert!(!v6_re.is_match(r#"{"ip":"2001:db8::1:2"}"#));
+        assert!(v6_re.is_match(r#"{"ip":"2001:db8::1"}"#));
     }
 }

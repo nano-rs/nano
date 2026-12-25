@@ -14,12 +14,12 @@
 
 import { useAuth } from '@/contexts/AuthContext';
 import { definePivtAction, usePivtPage } from '@/contexts/pivt-page';
-import { useState, useEffect, useCallback, useMemo, Fragment } from 'react';
+import { useState, useEffect, useCallback, useMemo, useRef, Fragment } from 'react';
 import { useSchemaFieldMap } from '@/hooks/useSchemaFieldMap';
 import { prevalenceDrilldownFragment } from '@/lib/prevalence/pivot';
 import { downloadPrevalenceExport } from '@/lib/prevalence/export';
 import { useToast } from '@/hooks/use-toast';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useDocumentTitle } from '@/hooks/useDocumentTitle';
 import { useBreadcrumbTitle } from '@/hooks/useBreadcrumbTitle';
 import {
@@ -92,6 +92,8 @@ import type {
   ArtifactProcessEntry,
 } from '@/lib/api/types';
 import { cn } from '@/lib/utils';
+import { MetaRow, PageHeader } from '@/components/ui/page-header';
+import { SectionLabel } from '@/components/ui/section-label';
 import { Term } from '@/components/ui/term';
 
 type TimeWindow = '1h' | '24h' | '7d' | '30d';
@@ -106,6 +108,38 @@ type ArtifactTypeFilter =
   | 'process_name'
   | 'parent_child_process';
 type RiskFilter = 'all' | 'rare' | 'new';
+
+const VALID_TIME_WINDOWS: ReadonlySet<string> = new Set<TimeWindow>(['1h', '24h', '7d', '30d']);
+const VALID_ARTIFACT_TYPES: ReadonlySet<string> = new Set<ArtifactTypeFilter>([
+  'all',
+  'hash',
+  'domain',
+  'registered_domain',
+  'ip',
+  'src_ip',
+  'web_src_ip',
+  'process_name',
+  'parent_child_process',
+]);
+const VALID_RISK_FILTERS: ReadonlySet<string> = new Set<RiskFilter>(['all', 'rare', 'new']);
+
+function parseTimeWindow(raw: string | null): TimeWindow {
+  return raw && VALID_TIME_WINDOWS.has(raw) ? (raw as TimeWindow) : '1h';
+}
+
+function parseArtifactType(raw: string | null): ArtifactTypeFilter {
+  return raw && VALID_ARTIFACT_TYPES.has(raw) ? (raw as ArtifactTypeFilter) : 'all';
+}
+
+function parseRiskFilter(raw: string | null): RiskFilter {
+  return raw && VALID_RISK_FILTERS.has(raw) ? (raw as RiskFilter) : 'all';
+}
+
+function parsePageIndex(raw: string | null): number {
+  if (!raw) return 0;
+  const n = Number.parseInt(raw, 10);
+  return Number.isFinite(n) && n >= 1 ? n - 1 : 0;
+}
 
 const PAGE_SIZE = 50;
 const NEW_ARTIFACT_WINDOW_MS = 24 * 60 * 60 * 1000;
@@ -149,35 +183,35 @@ function getArtifactTypeDisplay(type: string): { label: string; icon: typeof Has
     case 'hash_sha256':
     case 'hash_unknown':
     case 'hash':
-      return { label: 'HASH', icon: Hash };
+      return { label: 'Hash', icon: Hash };
     case 'domain':
     case 'subdomain':
-      return { label: 'DOMAIN', icon: Globe };
+      return { label: 'Domain', icon: Globe };
     case 'registered_domain':
       return { label: 'eTLD+1', icon: Layers };
     case 'ip_address':
     case 'ip_address_private':
     case 'ip':
-      return { label: 'DST IP', icon: ArrowUpRight };
+      return { label: 'Dest IP', icon: ArrowUpRight };
     case 'src_ip':
-      return { label: 'SRC IP', icon: ArrowDownLeft };
+      return { label: 'Source IP', icon: ArrowDownLeft };
     case 'web_src_ip':
-      return { label: 'WEB IP', icon: Wifi };
+      return { label: 'Web IP', icon: Wifi };
     case 'process_name':
-      return { label: 'PROC', icon: Terminal };
+      return { label: 'Process', icon: Terminal };
     case 'parent_child_process':
-      return { label: 'PARENT→CHILD', icon: GitBranch };
+      return { label: 'Parent → Child', icon: GitBranch };
     default:
-      return { label: 'HOST', icon: Server };
+      return { label: 'Host', icon: Server };
   }
 }
 
 function Eyebrow({ icon: Icon, children }: { icon: typeof GridIcon; children: React.ReactNode }) {
   return (
-    <div className="flex items-center gap-1.5 font-mono text-[10px] font-semibold uppercase tracking-[0.12em] text-muted-foreground/80">
-      <Icon className="h-[11px] w-[11px]" />
+    <SectionLabel as="div" className="flex items-center gap-1.5">
+      <Icon className="h-3 w-3 shrink-0" strokeWidth={1.5} aria-hidden="true" />
       {children}
-    </div>
+    </SectionLabel>
   );
 }
 
@@ -203,17 +237,15 @@ function KpiTile({
 }) {
   const toneClasses =
     tone === 'danger'
-      ? { fg: 'text-red-700 dark:text-red-400', bg: 'bg-red-500/10', border: 'border-red-500/30' }
+      ? { fg: 'text-destructive', bg: 'bg-destructive/10', border: 'border-destructive/30' }
       : tone === 'warn'
-        ? { fg: 'text-amber-700 dark:text-amber-400', bg: 'bg-amber-500/10', border: 'border-amber-500/30' }
+        ? { fg: 'text-warning', bg: 'bg-warning/10', border: 'border-warning/30' }
         : { fg: 'text-primary', bg: 'bg-primary/10', border: 'border-primary/30' };
 
   return (
     <div className="flex items-start gap-3 rounded-md border border-border bg-card px-4 py-3.5 transition-colors hover:border-border/80">
       <div className="min-w-0 flex-1">
-        <div className="font-mono text-[10px] font-semibold uppercase tracking-[0.12em] text-muted-foreground/80">
-          {label}
-        </div>
+        <SectionLabel as="div">{label}</SectionLabel>
         <div
           className={cn('mt-1.5 font-semibold tabular-nums tracking-tight', toneClasses.fg)}
           style={{ fontSize: '32px', lineHeight: '1.05' }}
@@ -241,7 +273,7 @@ function KpiTile({
           toneClasses.bg,
         )}
       >
-        <Icon className={cn('h-4 w-4', toneClasses.fg)} />
+        <Icon className={cn('h-4 w-4', toneClasses.fg)} strokeWidth={1.5} aria-hidden="true" />
       </div>
     </div>
   );
@@ -289,16 +321,16 @@ function FilterPill({
 function TagChip({ kind }: { kind: 'rare' | 'new' }) {
   const tone =
     kind === 'rare'
-      ? 'border-red-500/30 bg-red-500/10 text-red-700 dark:text-red-400'
+      ? 'border-destructive/30 bg-destructive/10 text-destructive'
       : 'border-primary/30 bg-primary/10 text-primary';
   return (
     <span
       className={cn(
-        'inline-flex items-center rounded border px-1.5 py-0.5 font-mono text-[9.5px] font-semibold uppercase tracking-[0.08em]',
+        'inline-flex items-center rounded-sm border px-1.5 py-0.5 text-[10.5px] font-medium leading-none',
         tone,
       )}
     >
-      {kind}
+      {kind === 'rare' ? 'Rare' : 'New'}
     </span>
   );
 }
@@ -307,8 +339,8 @@ function TypePill({ artifactType }: { artifactType: string }) {
   const info = getArtifactTypeDisplay(artifactType);
   const Icon = info.icon;
   return (
-    <span className="inline-flex items-center gap-1 whitespace-nowrap font-mono text-[10.5px] tracking-[0.04em] text-muted-foreground">
-      <Icon className="h-3 w-3 shrink-0 text-muted-foreground/70" strokeWidth={1.5} />
+    <span className="inline-flex items-center gap-1 whitespace-nowrap text-[11px] text-muted-foreground">
+      <Icon className="h-3 w-3 shrink-0 text-muted-foreground/70" strokeWidth={1.5} aria-hidden="true" />
       {info.label}
     </span>
   );
@@ -329,19 +361,19 @@ function truncate(s: string, max = 80): string {
   return s.slice(0, max - 1) + '…';
 }
 
-function formatHostsUsersSummary(
+function formatHostsUsersParts(
   hosts: number,
   users: number | undefined,
-): string {
+): string[] {
   const hostStr = `${hosts.toLocaleString()} ${hosts === 1 ? 'host' : 'hosts'}`;
-  if (users == null || users === 0) return hostStr;
-  return `${hostStr} · ${users.toLocaleString()} ${users === 1 ? 'user' : 'users'}`;
+  if (users == null || users === 0) return [hostStr];
+  return [hostStr, `${users.toLocaleString()} ${users === 1 ? 'user' : 'users'}`];
 }
 
-/** Build the inline subtitle for a prevalence row. Returns null when there
- *  is no meaningful context to surface — the row renders without a subtitle
- *  rather than reserving empty vertical space. */
-function buildSubtitle(artifact: ArtifactExplorerItem): string | null {
+/** Build the inline subtitle parts for a prevalence row. Returns an empty list
+ *  when there is no meaningful context to surface — the row renders without a
+ *  subtitle rather than reserving empty vertical space. */
+function buildSubtitleParts(artifact: ArtifactExplorerItem): string[] {
   const ctx: ArtifactInlineContext | undefined = artifact.context;
   const hostCount = artifact.host_count;
 
@@ -352,12 +384,12 @@ function buildSubtitle(artifact: ArtifactExplorerItem): string | null {
   if (artifact.artifact_type.startsWith('hash')) {
     if (ctx?.top_process_is_wrapper && ctx.top_process_name) {
       const cmd = ctx.top_command_line ? ` (${truncate(ctx.top_command_line, 48)})` : '';
-      return `${ctx.top_process_name}${cmd} · ${formatHostsUsersSummary(hostCount, ctx.user_count)}`;
+      return [`${ctx.top_process_name}${cmd}`, ...formatHostsUsersParts(hostCount, ctx.user_count)];
     }
     if (ctx?.top_file_name) {
-      return `${ctx.top_file_name} · ${formatHostsUsersSummary(hostCount, ctx.user_count)}`;
+      return [ctx.top_file_name, ...formatHostsUsersParts(hostCount, ctx.user_count)];
     }
-    return null;
+    return [];
   }
 
   // Process / parent->child artifacts: top command line or file name + host/user counts.
@@ -365,14 +397,14 @@ function buildSubtitle(artifact: ArtifactExplorerItem): string | null {
     artifact.artifact_type === 'process_name' ||
     artifact.artifact_type === 'parent_child_process'
   ) {
-    const summary = formatHostsUsersSummary(hostCount, ctx?.user_count);
+    const summary = formatHostsUsersParts(hostCount, ctx?.user_count);
     if (ctx?.top_command_line) {
-      return `${truncate(ctx.top_command_line, 56)} · ${summary}`;
+      return [truncate(ctx.top_command_line, 56), ...summary];
     }
     if (ctx?.top_file_name) {
-      return `${ctx.top_file_name} · ${summary}`;
+      return [ctx.top_file_name, ...summary];
     }
-    return ctx?.top_source_type ? `${summary} · ${ctx.top_source_type}` : summary;
+    return ctx?.top_source_type ? [...summary, ctx.top_source_type] : summary;
   }
 
   // IP artifacts (dst IP, src IP, web src IP): country + ASN org. Fall back gracefully when partial.
@@ -390,10 +422,10 @@ function buildSubtitle(artifact: ArtifactExplorerItem): string | null {
     }
     if (parts.length === 0) {
       // Private or un-geolocated IPs — surface host/user counts + source type.
-      const left = formatHostsUsersSummary(hostCount, ctx?.user_count);
-      return ctx?.top_source_type ? `${left} · ${ctx.top_source_type}` : left;
+      const left = formatHostsUsersParts(hostCount, ctx?.user_count);
+      return ctx?.top_source_type ? [...left, ctx.top_source_type] : left;
     }
-    return parts.join(' · ');
+    return parts;
   }
 
   // Domain / subdomain / registered domain (eTLD+1).
@@ -402,33 +434,54 @@ function buildSubtitle(artifact: ArtifactExplorerItem): string | null {
     artifact.artifact_type === 'subdomain' ||
     artifact.artifact_type === 'registered_domain'
   ) {
-    const left = formatHostsUsersSummary(hostCount, ctx?.user_count);
-    return ctx?.top_source_type ? `${left} · ${ctx.top_source_type}` : left;
+    const left = formatHostsUsersParts(hostCount, ctx?.user_count);
+    return ctx?.top_source_type ? [...left, ctx.top_source_type] : left;
   }
 
   // User / host / asset (fallthrough) — count + top source_type.
-  return ctx?.top_source_type
-    ? `${formatHostsUsersSummary(hostCount, ctx?.user_count)} · ${ctx.top_source_type}`
-    : formatHostsUsersSummary(hostCount, ctx?.user_count);
+  const base = formatHostsUsersParts(hostCount, ctx?.user_count);
+  return ctx?.top_source_type ? [...base, ctx.top_source_type] : base;
 }
 
-export function Prevalence() {
+function StandalonePrevalenceChrome() {
   useDocumentTitle('Prevalence');
   useBreadcrumbTitle('Prevalence');
+  return null;
+}
 
+export function Prevalence({ embedded = false }: { embedded?: boolean } = {}) {
+  return (
+    <>
+      {!embedded && <StandalonePrevalenceChrome />}
+      <PrevalenceContent embedded={embedded} />
+    </>
+  );
+}
+
+export function PrevalenceContent({ embedded = false }: { embedded?: boolean } = {}) {
   const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
   // NAN-6140: the export endpoint needs prevalence:export; hide the button
   // rather than offering a download that only ever 403s.
   const { hasPermission } = useAuth();
   const canExport = hasPermission('prevalence:export');
   // Default to 1h — narrows the per-load aggregate scan to the most useful
   // triage window. 24h / 7d / 30d are still selectable from the dropdown.
-  const [timeWindow, setTimeWindow] = useState<TimeWindow>('1h');
-  const [artifactTypeFilter, setArtifactTypeFilter] = useState<ArtifactTypeFilter>('all');
-  const [riskFilter, setRiskFilter] = useState<RiskFilter>('all');
-  const [searchQuery, setSearchQuery] = useState('');
-  const [debouncedSearch, setDebouncedSearch] = useState('');
-  const [page, setPage] = useState(0);
+  const [timeWindow, setTimeWindow] = useState<TimeWindow>(() =>
+    embedded ? '1h' : parseTimeWindow(searchParams.get('window')),
+  );
+  const [artifactTypeFilter, setArtifactTypeFilter] = useState<ArtifactTypeFilter>(() =>
+    embedded ? 'all' : parseArtifactType(searchParams.get('type')),
+  );
+  const [riskFilter, setRiskFilter] = useState<RiskFilter>(() =>
+    embedded ? 'all' : parseRiskFilter(searchParams.get('risk')),
+  );
+  const initialQuery = embedded ? '' : (searchParams.get('q') ?? '');
+  const [searchQuery, setSearchQuery] = useState(initialQuery);
+  const [debouncedSearch, setDebouncedSearch] = useState(initialQuery);
+  const [page, setPage] = useState(() =>
+    embedded ? 0 : parsePageIndex(searchParams.get('page')),
+  );
   const [expandedRows, setExpandedRows] = useState<Set<string>>(new Set());
 
   useEffect(() => {
@@ -436,9 +489,43 @@ export function Prevalence() {
     return () => clearTimeout(timer);
   }, [searchQuery]);
 
+  const didMountFilters = useRef(false);
   useEffect(() => {
+    if (!didMountFilters.current) {
+      didMountFilters.current = true;
+      return;
+    }
     setPage(0);
   }, [timeWindow, artifactTypeFilter, riskFilter, debouncedSearch]);
+
+  // Sync active filters to URL searchParams (`replace: true`) so views survive
+  // refresh and link sharing. Disabled in embedded mode so host pages own URL.
+  // Keep `searchParams` in a ref so external URL updates aren't overwritten by stale state.
+  const searchParamsRef = useRef(searchParams);
+  searchParamsRef.current = searchParams;
+  useEffect(() => {
+    if (embedded) return;
+    const current = searchParamsRef.current;
+    const next = new URLSearchParams(current);
+    if (timeWindow !== '1h') next.set('window', timeWindow);
+    else next.delete('window');
+    if (artifactTypeFilter !== 'all') next.set('type', artifactTypeFilter);
+    else next.delete('type');
+    if (riskFilter !== 'all') next.set('risk', riskFilter);
+    else next.delete('risk');
+    const trimmed = debouncedSearch.trim();
+    if (trimmed && !trimmed.includes('\n') && trimmed.length <= 512) {
+      next.set('q', trimmed);
+    } else {
+      next.delete('q');
+    }
+    if (page > 0) next.set('page', String(page + 1));
+    else next.delete('page');
+
+    if (next.toString() !== current.toString()) {
+      setSearchParams(next, { replace: true });
+    }
+  }, [embedded, timeWindow, artifactTypeFilter, riskFilter, debouncedSearch, page, setSearchParams]);
 
   // NAN-871: derive page mode from the debounced input so the same bar serves
   // browse / single-artifact lookup / bulk-paste lookup. `bulkDetected` only
@@ -584,7 +671,7 @@ export function Prevalence() {
         { label: 'window', value: TIME_LABELS[timeWindow] },
         { label: 'kind', value: TYPE_LABELS[artifactTypeFilter] },
         { label: 'risk', value: RISK_LABELS[riskFilter] },
-        { label: 'artifacts', value: `${total.toLocaleString()} total · ${rareCount.toLocaleString()} rare · ${newCount.toLocaleString()} new` },
+        { label: 'artifacts', value: `${total.toLocaleString()} total, ${rareCount.toLocaleString()} rare, ${newCount.toLocaleString()} new` },
         ...(debouncedSearch ? [{ label: 'search', value: `${mode}: ${debouncedSearch}` }] : []),
       ],
       data: {
@@ -621,7 +708,7 @@ export function Prevalence() {
           first_seen: a.first_seen,
           last_seen: a.last_seen,
           is_rare: a.is_rare,
-          context: buildSubtitle(a),
+          context: buildSubtitleParts(a).join(', ') || null,
         })),
         lookup_results:
           lookupData && mode !== 'browse'
@@ -667,34 +754,65 @@ export function Prevalence() {
 
   return (
     <TooltipProvider delayDuration={300}>
-    <div className="flex flex-col px-6 pt-5 pb-6">
+    <div className={cn('flex flex-col', embedded ? 'pt-3 pb-4' : 'px-6 pt-5 pb-6')}>
       {/* Header */}
-      <div className="flex items-end gap-3">
-        <div className="min-w-0">
-          <Eyebrow icon={GridIcon}><Term id="prevalence">Prevalence</Term> index</Eyebrow>
-          <h1 className="mt-1 text-[20px] font-semibold tracking-[-0.015em] text-foreground">
-            What's running across your fleet
-          </h1>
-        </div>
-        <span className="flex-1" />
-        {data && (
-          <div className="flex items-center gap-2 font-mono text-[10.5px] text-muted-foreground">
-            <span
-              title={
-                countsApproximate
-                  ? 'At least this many. There are more than nano can count here, so this is a lower bound.'
-                  : undefined
-              }
-            >
-              <span className="tabular-nums text-foreground">
-                {total.toLocaleString()}
-                {countsApproximate && '+'}
-              </span>{' '}
-              indicators
-            </span>
+      {embedded ? (
+        <div className="flex items-center justify-between gap-3">
+          <div className="font-mono text-[10.5px] text-muted-foreground">
+            Fleet-wide artifact rarity across hashes, domains, IPs, and processes
           </div>
-        )}
-      </div>
+          {data && (
+            <MetaRow
+              className="tabular-nums"
+              items={[
+                <span
+                  key="indicators"
+                  title={
+                    countsApproximate
+                      ? 'At least this many. There are more than nano can count here, so this is a lower bound.'
+                      : undefined
+                  }
+                >
+                  <span className="font-medium text-foreground">
+                    {total.toLocaleString()}
+                    {countsApproximate && '+'}
+                  </span>{' '}
+                  indicators
+                </span>,
+              ]}
+            />
+          )}
+        </div>
+      ) : (
+        <PageHeader
+          breadcrumb={<><Term id="prevalence">Prevalence</Term> index</>}
+          title="What's running across your fleet"
+          description="Spot rare processes, domains, hashes, and network artifacts across your environment."
+          meta={
+            data ? (
+              <MetaRow
+                className="tabular-nums"
+                items={[
+                  <span
+                    key="indicators"
+                    title={
+                      countsApproximate
+                        ? 'At least this many. There are more than nano can count here, so this is a lower bound.'
+                        : undefined
+                    }
+                  >
+                    <span className="font-medium text-foreground">
+                      {total.toLocaleString()}
+                      {countsApproximate && '+'}
+                    </span>{' '}
+                    indicators
+                  </span>,
+                ]}
+              />
+            ) : undefined
+          }
+        />
+      )}
 
       {/* KPI strip */}
       <div className="mt-4 grid grid-cols-1 gap-3 md:grid-cols-3">
@@ -885,16 +1003,25 @@ export function Prevalence() {
 
       {/* Heatmap card */}
       {mode === 'browse' && heatmapArtifacts.length > 0 && (
-        <div className="mt-4 overflow-hidden rounded-lg border border-border bg-card">
-          <div className="flex items-center gap-3 border-b border-border px-4 py-3">
-            <Eyebrow icon={GridIcon}>Artifact prevalence · per host</Eyebrow>
+        <div className="mt-4 overflow-hidden rounded-md border border-border bg-card">
+          <div className="flex flex-wrap items-center gap-3 border-b border-border px-4 py-3">
+            <Eyebrow icon={GridIcon}>Artifact prevalence (per host)</Eyebrow>
             <span className="flex-1" />
-            <div className="font-mono text-[10.5px] text-muted-foreground">
-              <span className="tabular-nums text-foreground">{heatmapArtifacts.length}</span> artifacts ·{' '}
-              <span className="tabular-nums text-foreground">30</span> days · bucket{' '}
-              <span className="text-foreground">1d</span>
-            </div>
-            <div className="ml-2 flex items-center gap-1.5 font-mono text-[10px] text-muted-foreground">
+            <MetaRow
+              className="gap-x-3 text-[11px] tabular-nums"
+              items={[
+                <span key="count">
+                  <span className="text-foreground">{heatmapArtifacts.length}</span> artifacts
+                </span>,
+                <span key="days">
+                  <span className="text-foreground">30</span> days
+                </span>,
+                <span key="bucket">
+                  Bucket <span className="font-mono text-foreground">1d</span>
+                </span>,
+              ]}
+            />
+            <div className="ml-2 flex items-center gap-1.5 text-[10.5px] text-muted-foreground">
               <span>Less</span>
               {[0.05, 0.25, 0.5, 0.75, 1].map((v, i) => (
                 <span
@@ -918,9 +1045,9 @@ export function Prevalence() {
               onArtifactClick={handleDrilldown}
             />
           </div>
-          <div className="flex items-center gap-4 border-t border-border bg-card/40 px-4 py-2 font-mono text-[10.5px] text-muted-foreground">
+          <div className="flex items-center gap-4 border-t border-border bg-card/40 px-4 py-2 text-[11px] text-muted-foreground">
             <span className="inline-flex items-center gap-1.5">
-              <span className="h-2 w-2 rounded-full bg-red-400" />
+              <span className="h-2 w-2 rounded-full bg-destructive" />
               Rare
             </span>
             <span className="inline-flex items-center gap-1.5">
@@ -935,22 +1062,25 @@ export function Prevalence() {
               No activity
             </span>
             <span className="flex-1" />
-            <span>scale · log · per-host normalized</span>
+            <MetaRow className="gap-x-3 text-[10.5px]" items={['Log scale', 'Per-host normalized']} />
           </div>
         </div>
       )}
 
       {/* Artifacts table */}
       {mode === 'browse' && (
-      <div className="mt-4 overflow-hidden rounded-lg border border-border bg-card">
+      <div className="mt-4 overflow-hidden rounded-md border border-border bg-card">
         <div className="flex items-center gap-3 border-b border-border px-4 py-3">
-          <Eyebrow icon={Hash}>Artifacts · <span className="text-foreground tabular-nums">{total.toLocaleString()}</span></Eyebrow>
+          <div className="flex items-center gap-2">
+            <Eyebrow icon={Hash}>Artifacts</Eyebrow>
+            <span className="text-[11px] tabular-nums text-muted-foreground">{total.toLocaleString()}</span>
+          </div>
           <span className="flex-1" />
-          <div className="flex items-center gap-1 font-mono text-[11px] text-muted-foreground">
+          <div className="flex items-center gap-1 text-[11px] text-muted-foreground tabular-nums">
             <span>Page</span>
-            <span className="tabular-nums text-foreground">{page + 1}</span>
+            <span className="text-foreground">{page + 1}</span>
             <span>/</span>
-            <span className="tabular-nums">{totalPages}</span>
+            <span>{totalPages}</span>
             <button
               type="button"
               onClick={() => setPage(Math.max(0, page - 1))}
@@ -974,7 +1104,7 @@ export function Prevalence() {
 
         {/* Column header strip */}
         <div
-          className="grid items-center border-b border-border bg-card/40 font-mono text-[9.5px] font-semibold uppercase tracking-[0.1em] text-muted-foreground/80"
+          className="grid items-center border-b border-border bg-card/40 text-[11px] font-medium text-muted-foreground"
           style={{ gridTemplateColumns: '20px minmax(0,1fr) 124px 80px 80px 130px 130px 200px' }}
         >
           <div className="px-2 py-2" />
@@ -989,8 +1119,8 @@ export function Prevalence() {
 
         {/* Body */}
         {error ? (
-          <div className="px-4 py-12 text-center text-[12px] text-red-700 dark:text-red-400">
-            <AlertOctagon className="mx-auto mb-2 h-5 w-5" />
+          <div className="px-4 py-12 text-center text-[12px] text-destructive">
+            <AlertOctagon className="mx-auto mb-2 h-5 w-5" strokeWidth={1.5} />
             <p>{error.message}</p>
           </div>
         ) : loading && !data ? (
@@ -1006,7 +1136,7 @@ export function Prevalence() {
         ) : (
           <div className="divide-y divide-border">
             {snapshotStatus && (
-              <p role="status" className="px-3 py-2 font-mono text-[11px] text-muted-foreground">
+              <p role="status" className="px-3 py-2 text-[11px] text-muted-foreground">
                 {snapshotStatus}
               </p>
             )}
@@ -1063,7 +1193,8 @@ function ArtifactRow({
   }, [artifact.first_seen]);
   // NAN-849: single-line scannable subtitle. Built from the bulk `context`
   // shipped with each list row — no per-row fetch.
-  const subtitle = useMemo(() => buildSubtitle(artifact), [artifact]);
+  const subtitleParts = useMemo(() => buildSubtitleParts(artifact), [artifact]);
+  const subtitleTitle = subtitleParts.join(', ');
 
   return (
     <div
@@ -1106,9 +1237,16 @@ function ArtifactRow({
             <Search className="h-3 w-3 text-muted-foreground hover:text-foreground" />
           </button>
         </div>
-        {subtitle && (
-          <div className="truncate text-[10.5px] text-muted-foreground/80" title={subtitle}>
-            {subtitle}
+        {subtitleParts.length > 0 && (
+          <div
+            className="flex min-w-0 items-center gap-3 overflow-hidden text-[10.5px] text-muted-foreground/80"
+            title={subtitleTitle}
+          >
+            {subtitleParts.map((part, idx) => (
+              <span key={idx} className={idx === 0 ? 'truncate' : 'shrink-0 whitespace-nowrap tabular-nums'}>
+                {part}
+              </span>
+            ))}
           </div>
         )}
       </div>
@@ -1161,9 +1299,9 @@ function FacetCard({
 }) {
   return (
     <div className="rounded-md border border-border bg-card">
-      <div className="flex items-center gap-1.5 border-b border-border px-2.5 py-1.5 font-mono text-[10px] font-semibold uppercase tracking-[0.1em] text-muted-foreground/80">
-        <Icon className="h-[11px] w-[11px]" />
-        {title}
+      <div className="flex items-center gap-1.5 border-b border-border px-2.5 py-1.5">
+        <Icon className="h-3 w-3 shrink-0 text-muted-foreground" strokeWidth={1.5} aria-hidden="true" />
+        <SectionLabel as="div">{title}</SectionLabel>
       </div>
       <div className="max-h-[200px] overflow-y-auto px-2 py-1.5">
         {rows.length === 0 ? (
@@ -1214,7 +1352,7 @@ function ExpandedArtifactDetail({
     return (
       <div className="flex items-center justify-center py-6">
         <LoadingIcon className="h-4 w-4 text-primary" />
-        <span className="ml-2 font-mono text-[11px] text-muted-foreground">Loading context…</span>
+        <span className="ml-2 text-[11px] text-muted-foreground">Loading context…</span>
       </div>
     );
   }
@@ -1322,7 +1460,7 @@ function ExpandedArtifactDetail({
       <FacetCard
         key="geo"
         icon={MapPin}
-        title={`Geo · ASN (${detail.geo.length})`}
+        title={`Geo / ASN (${detail.geo.length})`}
         rows={detail.geo.map((g) => ({
           name: g.country,
           meta: g.asn || 'Unknown ASN',
@@ -1344,7 +1482,7 @@ function ExpandedArtifactDetail({
         title={`Threat intelligence (${detail.threat_intel!.length})`}
         rows={detail.threat_intel!.map((t) => ({
           name: t.verdict,
-          meta: t.source + (t.score != null ? ` · confidence ${t.score}` : ''),
+          meta: t.source + (t.score != null ? ` (confidence ${t.score})` : ''),
           value: 1,
         }))}
         mono
@@ -1431,9 +1569,9 @@ function ProcessContextCard({ processes }: { processes: ArtifactProcessEntry[] }
 
   return (
     <div className="rounded-md border border-border bg-card">
-      <div className="flex items-center gap-1.5 border-b border-border px-2.5 py-1.5 font-mono text-[10px] font-semibold uppercase tracking-[0.1em] text-muted-foreground/80">
-        <Cpu className="h-[11px] w-[11px]" />
-        Process context ({processes.length})
+      <div className="flex items-center gap-1.5 border-b border-border px-2.5 py-1.5">
+        <Cpu className="h-3 w-3 shrink-0 text-muted-foreground" strokeWidth={1.5} aria-hidden="true" />
+        <SectionLabel as="div">Process context ({processes.length})</SectionLabel>
       </div>
       <div className="max-h-[260px] overflow-y-auto px-2 py-1.5">
         {groups.map((g, i) =>
@@ -1441,8 +1579,8 @@ function ProcessContextCard({ processes }: { processes: ArtifactProcessEntry[] }
             <ProcessRow key={`flat-${i}`} row={g.row} />
           ) : (
             <div key={`wrap-${i}`} className="my-1 first:mt-0">
-              <div className="px-1 pb-0.5 font-mono text-[10px] uppercase tracking-[0.08em] text-muted-foreground/60">
-                {g.processName}: split by command line ({g.rows.length})
+              <div className="px-1 pb-0.5 text-[10.5px] font-medium text-muted-foreground">
+                <span className="font-mono">{g.processName}</span>: split by command line ({g.rows.length})
               </div>
               <div className="border-l border-border/60 pl-2">
                 {g.rows.map((r, j) => (
@@ -1503,7 +1641,7 @@ function explorerItemFromLookup(
 
 function TypeChip({ kind }: { kind: PrevalenceArtifactType }) {
   return (
-    <span className="inline-flex h-5 items-center rounded-sm border border-border bg-card/40 px-1.5 font-mono text-[10px] uppercase tracking-[0.08em] text-muted-foreground">
+    <span className="inline-flex h-5 items-center text-[11px] font-medium text-muted-foreground">
       {artifactKindLabel(kind)}
     </span>
   );
@@ -1552,36 +1690,45 @@ function ArtifactLookupCard({
   const unknown = lookupData != null && lookupData.host_count == null;
 
   return (
-    <div className="mt-4 overflow-hidden rounded-lg border border-border bg-card">
+    <div className="mt-4 overflow-hidden rounded-md border border-border bg-card">
       {/* Header strip */}
       <div className="flex flex-wrap items-center gap-3 border-b border-border px-4 py-3">
         <TypeChip kind={lookupData?.artifact_type ?? detected.kind} />
         <div className="min-w-0 flex-1">
           <div className="truncate font-mono text-[13px] text-foreground">{detected.value}</div>
-          <div className="mt-0.5 font-mono text-[10.5px] text-muted-foreground">
+          <div className="mt-0.5 text-[11px] text-muted-foreground">
             {lookupLoading ? (
               'Looking up…'
             ) : lookupError ? (
               <span className="text-destructive">Lookup failed</span>
             ) : seen ? (
-              <>
-                <span className="tabular-nums text-foreground" title={HOST_COUNT_BASELINE_LABEL}>{(lookupData?.host_count ?? 0).toLocaleString()}</span>{' '}
-                {lookupData?.host_count === 1 ? 'host' : 'hosts'} ·{' '}
-                <span className="tabular-nums text-foreground">{(lookupData?.total_occurrences ?? 0).toLocaleString()}</span>{' '}
-                {lookupData?.total_occurrences === 1 ? 'event' : 'events'}
-                {lookupData?.first_seen && (
-                  <>
-                    {' · first '}
-                    <span className="text-foreground">{formatUTCCompact(lookupData.first_seen)}</span>
-                  </>
-                )}
-                {lookupData?.last_seen && (
-                  <>
-                    {' · last '}
-                    <span className="text-foreground">{formatRelativeCompact(lookupData.last_seen)}</span>
-                  </>
-                )}
-              </>
+              <MetaRow
+                className="gap-x-3 text-[11px] tabular-nums"
+                items={[
+                  <span key="hosts">
+                    <span className="text-foreground" title={HOST_COUNT_BASELINE_LABEL}>
+                      {(lookupData?.host_count ?? 0).toLocaleString()}
+                    </span>{' '}
+                    {lookupData?.host_count === 1 ? 'host' : 'hosts'}
+                  </span>,
+                  <span key="events">
+                    <span className="text-foreground">
+                      {(lookupData?.total_occurrences ?? 0).toLocaleString()}
+                    </span>{' '}
+                    {lookupData?.total_occurrences === 1 ? 'event' : 'events'}
+                  </span>,
+                  lookupData?.first_seen && (
+                    <span key="first">
+                      First <span className="font-mono text-foreground">{formatUTCCompact(lookupData.first_seen)}</span>
+                    </span>
+                  ),
+                  lookupData?.last_seen && (
+                    <span key="last">
+                      Last <span className="font-mono text-foreground">{formatRelativeCompact(lookupData.last_seen)}</span>
+                    </span>
+                  ),
+                ]}
+              />
             ) : unknown ? (
               <span className="text-muted-foreground/70" title={lookupStatus ?? undefined}>
                 {UNKNOWN_HOSTS_LABEL}
@@ -1591,12 +1738,7 @@ function ArtifactLookupCard({
             )}
           </div>
         </div>
-        {lookupData?.is_rare && (
-          <span className="inline-flex h-5 items-center gap-1 rounded-sm border border-red-400/30 bg-red-400/10 px-1.5 font-mono text-[10px] uppercase tracking-[0.08em] text-red-700 dark:text-red-300">
-            <AlertOctagon className="h-2.5 w-2.5" />
-            Rare
-          </span>
-        )}
+        {lookupData?.is_rare && <TagChip kind="rare" />}
         <button
           type="button"
           onClick={() => onDrilldown(item)}
@@ -1613,7 +1755,7 @@ function ArtifactLookupCard({
         {lookupLoading ? (
           <div className="flex items-center justify-center py-6">
             <LoadingIcon className="h-4 w-4 text-primary" />
-            <span className="ml-2 font-mono text-[11px] text-muted-foreground">Looking up artifact…</span>
+            <span className="ml-2 text-[11px] text-muted-foreground">Looking up artifact…</span>
           </div>
         ) : lookupError ? (
           <PrevalenceErrorState title="Could not look up this artifact" error={lookupError} />
@@ -1669,18 +1811,17 @@ function BulkLookupTable({
   }, [lookupData]);
 
   return (
-    <div className="mt-4 overflow-hidden rounded-lg border border-border bg-card">
-      <div className="flex items-center gap-3 border-b border-border px-4 py-3">
-        <Eyebrow icon={Hash}>
-          Bulk lookup ·{' '}
-          <span className="tabular-nums text-foreground">{detected.length.toLocaleString()}</span>{' '}
-          artifacts
-        </Eyebrow>
+    <div className="mt-4 overflow-hidden rounded-md border border-border bg-card">
+      <div className="flex items-center gap-2 border-b border-border px-4 py-3">
+        <Eyebrow icon={Hash}>Bulk lookup</Eyebrow>
+        <span className="text-[11px] tabular-nums text-muted-foreground">
+          {detected.length.toLocaleString()} artifacts
+        </span>
       </div>
 
       {/* Column header strip — mirrors the rare-artifacts table grid */}
       <div
-        className="grid items-center border-b border-border bg-card/40 font-mono text-[9.5px] font-semibold uppercase tracking-[0.1em] text-muted-foreground/80"
+        className="grid items-center border-b border-border bg-card/40 text-[11px] font-medium text-muted-foreground"
         style={{ gridTemplateColumns: 'minmax(0,1fr) 110px 80px 80px 140px 140px 80px' }}
       >
         <div className="px-3 py-2"><Term id="artifact">Artifact</Term></div>
@@ -1742,12 +1883,9 @@ function BulkLookupTable({
                 </div>
                 <div className="px-2 py-2 text-right">
                   {row?.is_rare ? (
-                    <span className="inline-flex h-5 items-center gap-1 rounded-sm border border-red-400/30 bg-red-400/10 px-1.5 font-mono text-[10px] uppercase tracking-[0.08em] text-red-700 dark:text-red-300">
-                      <AlertOctagon className="h-2.5 w-2.5" />
-                      Rare
-                    </span>
+                    <TagChip kind="rare" />
                   ) : (
-                    <span className="font-mono text-[10px] text-muted-foreground/60">—</span>
+                    <span className="text-[11px] text-muted-foreground/60">—</span>
                   )}
                 </div>
               </button>

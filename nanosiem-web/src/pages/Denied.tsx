@@ -1,3 +1,4 @@
+import { useDocumentTitle } from '@/hooks/useDocumentTitle';
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 /**
@@ -11,6 +12,7 @@
  * stylesheet IS present, and still degrades to the same literals when it isn't.
  */
 export default function Denied() {
+  useDocumentTitle('Access Denied');
   return (
     <div style={{
       minHeight: '100vh',

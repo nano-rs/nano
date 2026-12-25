@@ -25,6 +25,7 @@
 pub mod clickhouse_sql;
 pub mod config_provider;
 pub mod score_weights;
+pub mod signal_emit;
 pub mod types;
 
 pub use types::*;

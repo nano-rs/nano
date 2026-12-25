@@ -4253,6 +4253,24 @@ impl ParserRegistry {
                 set_metadata_log_source(&mut payload, &src_slug);
                 self.enforce_raw_data_truncation(&mut payload, &policy);
                 rec.class_uid = extract_class_uid(&payload);
+                if rec.class_uid == crate::storage::behavior_ledger::DEVIATION_CLASS_UID {
+                    rec.class_uid = 0;
+                    if let Some(obj) = payload.as_object_mut() {
+                        obj.insert("class_uid".to_string(), JsonValue::Number(0.into()));
+                        if !matches!(obj.get("unmapped"), Some(JsonValue::Object(_))) {
+                            obj.insert("unmapped".to_string(), JsonValue::Object(Map::new()));
+                        }
+                        if let Some(JsonValue::Object(unmapped)) = obj.get_mut("unmapped") {
+                            unmapped.insert(
+                                "_reserved_class_uid_rejected".to_string(),
+                                JsonValue::Number(
+                                    crate::storage::behavior_ledger::DEVIATION_CLASS_UID.into(),
+                                ),
+                            );
+                        }
+                    }
+                }
+                Self::relocate_reserved_deviation_key(&mut payload);
                 // P2-2: the pipeline may rewrite `.time`. Re-derive `event_time_ms` from it
                 // (normalized and skew-guarded like first-pass ingest) so the row is stored,
                 // partitioned and id-routed at the time the payload actually carries. An
@@ -4455,6 +4473,7 @@ impl ParserRegistry {
 
         // 2. Route via direct-OCSF pipeline override, explicit source_hint (tenant-isolated),
         //    or 3. Auto-fingerprint / promoted binding (checking tenant pipelines FIRST!).
+        let mut fallback_reason: Option<&'static str> = None;
         let (direct_ocsf_seed, parser): (Option<Map<String, JsonValue>>, Option<&Arc<CompiledParser>>) =
             if let Some((pipe, seed_obj)) = direct_ocsf_override {
                 (Some(seed_obj), Some(pipe))
@@ -4462,6 +4481,7 @@ impl ParserRegistry {
                 let p = clean_hint
                     .and_then(|hint| snap.resolve_hint_for_tenant(tenant_id, hint, &effective_raw))
                     .or_else(|| {
+                        let explicit_hint = clean_hint.filter(|h| !is_generic_source_hint(h));
                         if let Some(cls) = classify_raw(&effective_raw) {
                             let cls_key = cls.parser_name.to_ascii_lowercase();
                             let st_key = cls.source_type.to_ascii_lowercase();
@@ -4484,6 +4504,9 @@ impl ParserRegistry {
                                 })
                                 .or_else(|| snap.by_name.get(&cls_key))
                             {
+                                if explicit_hint.is_some() {
+                                    fallback_reason = Some("hint_unresolved_fallback");
+                                }
                                 return Some(p);
                             }
                         }
@@ -4498,11 +4521,10 @@ impl ParserRegistry {
                         //   (never routed by HashMap iteration order!).
                         if !snap.by_tenant_fingerprint.is_empty() || !snap.by_fingerprint.is_empty() {
                             let fp = structural_fingerprint(&effective_raw);
-                            let explicit_hint = clean_hint.filter(|h| !is_generic_source_hint(h));
                             let matches_explicit_hint =
-                                |binding: &FingerprintBinding, p: &Arc<CompiledParser>| -> bool {
+                                |binding: &FingerprintBinding, p: &Arc<CompiledParser>| -> (bool, bool) {
                                     let Some(h) = explicit_hint else {
-                                        return true;
+                                        return (true, false);
                                     };
                                     let h_lc = h.to_ascii_lowercase();
                                     let h_base = h_lc.strip_suffix("_ocsf").unwrap_or(&h_lc);
@@ -4512,51 +4534,53 @@ impl ParserRegistry {
                                             .strip_suffix("_ocsf")
                                             .unwrap_or(&binding.normalized_source_hint);
                                         if binding.normalized_source_hint == h_lc || b_base == h_base {
-                                            return true;
+                                            return (true, false);
                                         }
                                     }
                                     let name_lc = p.info.name.to_ascii_lowercase();
                                     let name_base = name_lc.strip_suffix("_ocsf").unwrap_or(&name_lc);
                                     if name_lc == h_lc || name_base == h_base {
-                                        return true;
+                                        return (true, false);
                                     }
                                     if p.info.match_values.is_empty() {
-                                        return binding.normalized_source_hint.is_empty();
+                                        let generic_fb = binding.normalized_source_hint.is_empty();
+                                        return (generic_fb, generic_fb);
                                     }
-                                    p.info.match_values.iter().any(|mv| {
+                                    let mv_match = p.info.match_values.iter().any(|mv| {
                                         let mv_lc = mv.trim().to_ascii_lowercase();
                                         let mv_base = mv_lc.strip_suffix("_ocsf").unwrap_or(&mv_lc);
                                         mv_lc == h_lc || mv_base == h_base
-                                    })
+                                    });
+                                    (mv_match, false)
                                 };
 
-                            let resolve_bindings = |bindings: &BTreeSet<FingerprintBinding>| -> Option<&Arc<CompiledParser>> {
-                                let mut matched: Vec<(&str, &Arc<CompiledParser>)> = Vec::new();
-                                for binding in bindings {
-                                    let pname = binding.parser_name.as_str();
-                                    let cand = snap
-                                        .resolve_tenant_pipeline(tenant_id, pname, &effective_raw)
-                                        .or_else(|| {
-                                            snap.by_tenant_name.get(&(
-                                                tenant_id.trim().to_ascii_lowercase(),
-                                                pname.to_string(),
-                                            ))
-                                        })
-                                        .or_else(|| snap.by_name.get(pname));
-                                    if let Some(p) = cand {
-                                        if matches_explicit_hint(binding, p)
-                                            && !matched.iter().any(|(n, _)| *n == pname)
-                                        {
-                                            matched.push((pname, p));
+                            let resolve_bindings =
+                                |bindings: &BTreeSet<FingerprintBinding>| -> Option<(&Arc<CompiledParser>, bool)> {
+                                    let mut matched: Vec<(&str, &Arc<CompiledParser>, bool)> = Vec::new();
+                                    for binding in bindings {
+                                        let pname = binding.parser_name.as_str();
+                                        let cand = snap
+                                            .resolve_tenant_pipeline(tenant_id, pname, &effective_raw)
+                                            .or_else(|| {
+                                                snap.by_tenant_name.get(&(
+                                                    tenant_id.trim().to_ascii_lowercase(),
+                                                    pname.to_string(),
+                                                ))
+                                            })
+                                            .or_else(|| snap.by_name.get(pname));
+                                        if let Some(p) = cand {
+                                            let (ok, is_generic_fb) = matches_explicit_hint(binding, p);
+                                            if ok && !matched.iter().any(|(n, _, _)| *n == pname) {
+                                                matched.push((pname, p, is_generic_fb));
+                                            }
                                         }
                                     }
-                                }
-                                if matched.len() == 1 {
-                                    Some(matched[0].1)
-                                } else {
-                                    None
-                                }
-                            };
+                                    if matched.len() == 1 {
+                                        Some((matched[0].1, matched[0].2))
+                                    } else {
+                                        None
+                                    }
+                                };
 
                             if let Some(bindings) = snap
                                 .by_tenant_fingerprint
@@ -4565,13 +4589,19 @@ impl ParserRegistry {
                                 // If tenant has active bindings for this fingerprint, resolve
                                 // strictly within the tenant scope (do NOT fall through to global
                                 // when tenant bindings are ambiguous or mismatch explicit hint).
-                                if let Some(p) = resolve_bindings(bindings) {
+                                if let Some((p, is_generic_fb)) = resolve_bindings(bindings) {
+                                    if is_generic_fb {
+                                        fallback_reason = Some("hint_unresolved_fallback");
+                                    }
                                     return Some(p);
                                 }
                                 return None;
                             }
                             if let Some(bindings) = snap.by_fingerprint.get(&fp) {
-                                if let Some(p) = resolve_bindings(bindings) {
+                                if let Some((p, is_generic_fb)) = resolve_bindings(bindings) {
+                                    if is_generic_fb {
+                                        fallback_reason = Some("hint_unresolved_fallback");
+                                    }
                                     return Some(p);
                                 }
                             }
@@ -4759,7 +4789,27 @@ impl ParserRegistry {
                     );
                 }
 
-                let class_uid = extract_class_uid(&payload);
+                let mut class_uid = extract_class_uid(&payload);
+                // Security invariant (B2): external ingest parsers/pipelines MUST NEVER emit
+                // internal `DEVIATION_CLASS_UID` (2099) rows or spoof top-level `deviation` objects.
+                if class_uid == crate::storage::behavior_ledger::DEVIATION_CLASS_UID {
+                    class_uid = 0;
+                    if let Some(obj) = payload.as_object_mut() {
+                        obj.insert("class_uid".to_string(), JsonValue::Number(0.into()));
+                        if !matches!(obj.get("unmapped"), Some(JsonValue::Object(_))) {
+                            obj.insert("unmapped".to_string(), JsonValue::Object(Map::new()));
+                        }
+                        if let Some(JsonValue::Object(unmapped)) = obj.get_mut("unmapped") {
+                            unmapped.insert(
+                                "_reserved_class_uid_rejected".to_string(),
+                                JsonValue::Number(
+                                    crate::storage::behavior_ledger::DEVIATION_CLASS_UID.into(),
+                                ),
+                            );
+                        }
+                    }
+                }
+                Self::relocate_reserved_deviation_key(&mut payload);
                 // Never push raw unredacted inputs into drift sample buffers for tenant pipelines
                 // (user-authored pipelines are not auto-repaired by Forge and may redact secrets).
                 if !compiled.info.is_pipeline {
@@ -4810,6 +4860,30 @@ impl ParserRegistry {
                     vrl_log_source.as_deref(),
                 );
                 set_metadata_log_source(&mut payload, &record_source_type);
+
+                if let Some(reason) = fallback_reason {
+                    if let Some(obj) = payload.as_object_mut() {
+                        let unmapped = ensure_unmapped_object(obj);
+                        unmapped.insert(
+                            "nano_parser_fallback_reason".to_string(),
+                            JsonValue::String(reason.to_string()),
+                        );
+                        unmapped.insert(
+                            "nano_parser_used".to_string(),
+                            JsonValue::String(compiled.info.name.clone()),
+                        );
+                        let raw_missing_or_empty = match obj.get("raw_data") {
+                            Some(JsonValue::String(s)) => s.trim().is_empty(),
+                            _ => true,
+                        };
+                        if raw_missing_or_empty {
+                            obj.insert(
+                                "raw_data".to_string(),
+                                JsonValue::String(effective_raw.as_ref().to_owned()),
+                            );
+                        }
+                    }
+                }
 
                 let id = mint_uuidv8(event_time_ms, class_uid, shard_id, next_rand62());
                 unify_metadata_uid(&mut payload, &id, &effective_raw, direct_ocsf_seed.is_none());
@@ -4874,6 +4948,33 @@ impl ParserRegistry {
     }
 
     #[allow(clippy::too_many_arguments)]
+    /// Security invariant (B2): move any externally supplied top-level `deviation` key
+    /// (case-insensitive) under `unmapped` so external ingest paths (direct-OCSF, HTTP/VRL,
+    /// HEC, OTLP, WAL) can NEVER forge internal `nano-spool` behavioral deviation payloads.
+    fn relocate_reserved_deviation_key(payload: &mut JsonValue) {
+        let Some(obj) = payload.as_object_mut() else {
+            return;
+        };
+        let keys: Vec<String> = obj
+            .keys()
+            .filter(|k| k.eq_ignore_ascii_case("deviation"))
+            .cloned()
+            .collect();
+        if keys.is_empty() {
+            return;
+        }
+        if !matches!(obj.get("unmapped"), Some(JsonValue::Object(_))) {
+            obj.insert("unmapped".to_string(), JsonValue::Object(Map::new()));
+        }
+        for key in keys {
+            if let Some(val) = obj.remove(&key) {
+                if let Some(JsonValue::Object(unmapped)) = obj.get_mut("unmapped") {
+                    unmapped.entry(key).or_insert(val);
+                }
+            }
+        }
+    }
+
     fn try_direct_ocsf(
         &self,
         tenant_id: &str,
@@ -4887,6 +4988,9 @@ impl ParserRegistry {
         let payload: JsonValue = serde_json::from_str(raw.trim()).ok()?;
         let obj = payload.as_object()?;
         let class_uid = obj.get("class_uid")?.as_u64()? as u32;
+        if class_uid == crate::storage::behavior_ledger::DEVIATION_CLASS_UID {
+            return None;
+        }
         let version_str = obj
             .get("metadata")?
             .as_object()?
@@ -4968,6 +5072,26 @@ impl ParserRegistry {
         shard_id: u16,
         policy: &DirtyDataPolicy,
     ) -> OcsfRecord {
+        let class_uid = if class_uid == crate::storage::behavior_ledger::DEVIATION_CLASS_UID {
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("class_uid".to_string(), JsonValue::Number(0.into()));
+                if !matches!(obj.get("unmapped"), Some(JsonValue::Object(_))) {
+                    obj.insert("unmapped".to_string(), JsonValue::Object(Map::new()));
+                }
+                if let Some(JsonValue::Object(unmapped)) = obj.get_mut("unmapped") {
+                    unmapped.insert(
+                        "_reserved_class_uid_rejected".to_string(),
+                        JsonValue::Number(
+                            crate::storage::behavior_ledger::DEVIATION_CLASS_UID.into(),
+                        ),
+                    );
+                }
+            }
+            0
+        } else {
+            class_uid
+        };
+        Self::relocate_reserved_deviation_key(&mut payload);
         let raw_event_time_ms = extract_and_repair_time(&mut payload, fallback_time_ms);
         let event_time_ms =
             self.enforce_clock_skew(&mut payload, raw_event_time_ms, ingest_time_ms, policy);
@@ -8308,5 +8432,151 @@ parser_vrl: |
         assert_eq!(rec_okta_legacy.source_type, "okta");
         assert_eq!(rec_okta_legacy.payload["metadata"]["log_source"].as_str(), Some("okta"));
         assert_eq!(rec_okta_legacy.source_type_id, okta_info.source_type_id);
+    }
+
+    #[test]
+    fn parser_fallthrough_records_provenance_and_preserves_raw_data_without_touching_happy_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sysmon_dir = tmp.path().join("windows_sysmon");
+        let syslog_dir = tmp.path().join("syslog");
+        std::fs::create_dir_all(&sysmon_dir).unwrap();
+        std::fs::create_dir_all(&syslog_dir).unwrap();
+
+        // Fallback parser #1: preserves an existing `unmapped` field and returns empty `raw_data: ""`.
+        std::fs::write(
+            sysmon_dir.join("parser.yaml"),
+            r#"
+name: windows_sysmon_ocsf
+ocsf_version: "1.10.0"
+match_values:
+  - windows_sysmon
+parser_vrl: |
+  p = parse_json!(.message)
+  . = {
+    "class_uid": 1007,
+    "category_uid": 1,
+    "activity_id": 1,
+    "type_uid": 100701,
+    "time": 1797900000000,
+    "raw_data": "",
+    "unmapped": { "existing_key": "keep_me" },
+    "message": to_string(p.event_id) ?? "sysmon",
+    "metadata": { "version": "1.10.0", "log_source": "windows_sysmon" }
+  }
+"#,
+        )
+        .unwrap();
+
+        // Fallback parser #2: omits both `unmapped` and `raw_data` completely.
+        std::fs::write(
+            syslog_dir.join("parser.yaml"),
+            r#"
+name: syslog_ocsf
+ocsf_version: "1.10.0"
+match_values:
+  - syslog
+parser_vrl: |
+  . = {
+    "class_uid": 6003,
+    "category_uid": 6,
+    "activity_id": 1,
+    "type_uid": 600301,
+    "time": 1797900000000,
+    "message": to_string(.message) ?? "",
+    "metadata": { "version": "1.10.0", "log_source": "syslog" }
+  }
+"#,
+        )
+        .unwrap();
+
+        let (reg, rep) = ParserRegistry::load_from_dir(tmp.path()).unwrap();
+        assert_eq!(rep.compiled_ok, 2);
+        let now_ms = 1_797_900_000_000i64;
+
+        let sysmon_raw = r#"{"channel":"Microsoft-Windows-Sysmon/Operational","provider_name":"Microsoft-Windows-Sysmon","event_id":1,"event_data":{"Image":"C:\\Windows\\System32\\cmd.exe","ProcessGuid":"{1234}"}}"#;
+
+        // 1. Explicit non-generic hint misses `resolve_hint_for_tenant`, falls back to `classify_raw`:
+        //    - records `unmapped.nano_parser_fallback_reason` and `unmapped.nano_parser_used`
+        //    - preserves existing `unmapped.existing_key`
+        //    - backfills empty `raw_data` with `effective_raw`
+        let rec_fb_existing = reg.parse_raw(Some("custom_edr_feed"), sysmon_raw, now_ms, 0);
+        assert_eq!(rec_fb_existing.class_uid, 1007);
+        assert_eq!(rec_fb_existing.source_type, "custom_edr_feed");
+        assert_eq!(
+            rec_fb_existing.payload["unmapped"]["nano_parser_fallback_reason"].as_str(),
+            Some("hint_unresolved_fallback")
+        );
+        assert_eq!(
+            rec_fb_existing.payload["unmapped"]["nano_parser_used"].as_str(),
+            Some("windows_sysmon_ocsf")
+        );
+        assert_eq!(
+            rec_fb_existing.payload["unmapped"]["existing_key"].as_str(),
+            Some("keep_me"),
+            "existing unmapped fields must not be clobbered on fallback"
+        );
+        assert_eq!(
+            rec_fb_existing.payload["raw_data"].as_str(),
+            Some(sysmon_raw),
+            "empty raw_data must be populated with effective_raw on fallback"
+        );
+
+        // 2. Explicit non-generic hint falling back to a parser that omits BOTH `unmapped` and `raw_data`:
+        let syslog_raw = "<134>Dec 22 10:15:00 fw-01 custom-edge: allow src=10.0.0.1 dst=10.0.0.2";
+        let rec_fb_absent = reg.parse_raw(Some("custom_edge_fw"), syslog_raw, now_ms, 0);
+        assert_eq!(rec_fb_absent.class_uid, 6003);
+        assert_eq!(rec_fb_absent.source_type, "custom_edge_fw");
+        assert_eq!(
+            rec_fb_absent.payload["unmapped"]["nano_parser_fallback_reason"].as_str(),
+            Some("hint_unresolved_fallback")
+        );
+        assert_eq!(
+            rec_fb_absent.payload["unmapped"]["nano_parser_used"].as_str(),
+            Some("syslog_ocsf")
+        );
+        assert_eq!(
+            rec_fb_absent.payload["raw_data"].as_str(),
+            Some(syslog_raw),
+            "missing raw_data must be populated with effective_raw on fallback"
+        );
+
+        // 3. Normal happy path (hint resolves directly) MUST NOT add fallback fields or alter `raw_data`.
+        let rec_happy = reg.parse_raw(Some("windows_sysmon"), sysmon_raw, now_ms, 0);
+        assert_eq!(rec_happy.class_uid, 1007);
+        assert_eq!(rec_happy.source_type, "windows_sysmon");
+        assert!(
+            rec_happy.payload["unmapped"]
+                .get("nano_parser_fallback_reason")
+                .is_none(),
+            "hint-matched event must NOT stamp nano_parser_fallback_reason"
+        );
+        assert!(
+            rec_happy.payload["unmapped"]
+                .get("nano_parser_used")
+                .is_none(),
+            "hint-matched event must NOT stamp nano_parser_used"
+        );
+        assert_eq!(
+            rec_happy.payload["unmapped"]["existing_key"].as_str(),
+            Some("keep_me")
+        );
+        assert_eq!(
+            rec_happy.payload["raw_data"].as_str(),
+            Some(""),
+            "happy path must not modify parser-emitted raw_data"
+        );
+
+        // 4. Generic hint (`None` or `"generic"`) auto-classifying via `classify_raw` is NOT a
+        //    hint-unresolved fallback and MUST NOT stamp fallback provenance fields.
+        let rec_generic = reg.parse_raw(Some("generic"), syslog_raw, now_ms, 0);
+        assert_eq!(rec_generic.class_uid, 6003);
+        assert!(
+            rec_generic
+                .payload
+                .get("unmapped")
+                .and_then(|u| u.get("nano_parser_fallback_reason"))
+                .is_none(),
+            "generic hint auto-classification must NOT stamp nano_parser_fallback_reason"
+        );
     }
 }

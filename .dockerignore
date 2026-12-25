@@ -59,6 +59,10 @@ deploy/
 !deploy/parsers-ocsf/
 !deploy/parsers-ocsf/**
 deploy/parsers-ocsf/**/samples/
+# v2.7.3: nanosiem-core embeds the 8 signed baselines.main starter pack YAMLs
+# at compile time via include_str! (nanosiem-core/src/behavior/definitions.rs).
+!deploy/baselines-pack/
+!deploy/baselines-pack/**
 
 # Database
 *.db

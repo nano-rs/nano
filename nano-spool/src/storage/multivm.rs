@@ -408,6 +408,56 @@ pub fn build_ingest_object_key(
 /// Validate that a raw tenant directory segment extracted from an existing object key is safe to
 /// preserve verbatim as a single Hive `tenant=<raw>` component (no path traversal, separators, or
 /// control characters; P1-14).
+/// Persist one `OCSFBHD1` segment behavioral delta to ObjectStore fail-closed BEFORE segment
+/// registration and WAL acknowledgment (shared by both primary flush and retry paths so retries
+/// can NEVER drop `pending.behavior_delta`!).
+async fn persist_behavior_delta_before_wal_ack(
+    catalog: &dyn SegmentCatalog,
+    store: &Arc<dyn ObjectStore>,
+    key_prefix: &str,
+    segment_id: &str,
+    bhd_ref: &mut crate::storage::behavior_ledger::SegmentBehaviorDelta,
+) -> Result<()> {
+    let bhl_ns = crate::storage::catalog::normalize_prevalence_namespace(
+        &crate::storage::behavior_ledger::behavior_ledger_manifest_object_key(key_prefix),
+    );
+    let bhl_gen = catalog
+        .prevalence_erasure_generation(&bhl_ns)
+        .await
+        .context("query behavior ledger erasure generation before WAL ack")?;
+    bhd_ref.erasure_generation = bhl_gen;
+    let bhd_clone = bhd_ref.clone();
+    let store_bhd = Arc::clone(store);
+    let prefix_owned = key_prefix.to_string();
+    let seg_id_owned = segment_id.to_string();
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let encoded_chunks =
+            crate::storage::behavior_ledger::encode_behavior_delta_chunks_zstd(
+                &bhd_clone,
+                crate::storage::behavior_ledger::MAX_ENCODED_DELTA_RAW_BYTES,
+            )
+            .with_context(|| format!("encode chunked OCSFBHD1 behavior delta {seg_id_owned}"))?;
+        for (chunk_seg_id, zst) in encoded_chunks {
+            let chunk_key = crate::storage::behavior_ledger::behavior_delta_object_key(
+                &prefix_owned,
+                bhl_gen,
+                &chunk_seg_id,
+            );
+            match store_bhd.put_if_match(&chunk_key, &zst, None) {
+                Ok(_) | Err(crate::storage::StorageError::CasConflict { .. }) => {}
+                Err(err) => {
+                    return Err(err).with_context(|| {
+                        format!("put_if_match OCSFBHD1 behavior delta {chunk_key}")
+                    });
+                }
+            }
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|join_err| anyhow!("join OCSFBHD1 behavior delta upload: {join_err}"))?
+}
+
 fn is_safe_verbatim_tenant_component(raw: &str) -> bool {
     !raw.is_empty()
         && raw != "."
@@ -1533,6 +1583,9 @@ struct PendingUpload {
     /// `entity_directory/delta/g{gen}_{seg_id}.idl` after L1 registration so fresh DHCP leases
     /// propagate within 1 compactor cycle (~60s).
     dhcp_identity_sidecar: Option<SegmentIdentitySidecar>,
+    /// Optional single-pass `OCSFBHD1` segment-local behavioral delta persisted BEFORE WAL ack
+    /// so 5s Cloudflare `SIGKILL` can never lose behavioral memory on wake/sleep cycles.
+    behavior_delta: Option<crate::storage::behavior_ledger::SegmentBehaviorDelta>,
 }
 
 #[derive(Default)]
@@ -1569,6 +1622,7 @@ pub struct MultiVmIngestFlusher {
     wal: Option<Arc<WalWriter>>,
     disk_pressure_status: Arc<DiskPressureStatus>,
     otel_store: Mutex<Option<Arc<OtelStore>>>,
+    behavior_ledger: Mutex<Option<Arc<crate::storage::behavior_ledger::BehaviorLedgerHandle>>>,
     state: Mutex<FlusherState>,
     /// Read/write barrier separating concurrent non-forced `flush_ready(false)` pipelines (`read`)
     /// from exclusive linearizable barriers (`flush_ready(true)` for GDPR/reparse/shutdown and
@@ -1938,6 +1992,7 @@ fn seal_bucket_with_cfg(
         utc_day,
         uploaded_awaiting_registration: false,
         dhcp_identity_sidecar: None,
+        behavior_delta: None,
     })
 }
 
@@ -2201,6 +2256,7 @@ impl MultiVmIngestFlusher {
             wal,
             disk_pressure_status,
             otel_store: Mutex::new(None),
+            behavior_ledger: Mutex::new(None),
             state: Mutex::new(FlusherState::default()),
             in_flight_barrier: Arc::new(tokio::sync::RwLock::new(())),
             take_lock: tokio::sync::Mutex::new(()),
@@ -2459,6 +2515,33 @@ impl MultiVmIngestFlusher {
         if let Ok(mut g) = self.otel_store.lock() {
             *g = Some(store);
         }
+    }
+
+    /// Attach this node's live [`crate::storage::behavior_ledger::BehaviorLedgerHandle`] so
+    /// GDPR Art. 17 erasure immediately scrubs live RAM and any locally synced `.bhl` SSTable
+    /// in addition to scrubbing shared ObjectStore artifacts.
+    pub fn attach_behavior_ledger(
+        &self,
+        handle: Arc<crate::storage::behavior_ledger::BehaviorLedgerHandle>,
+    ) {
+        if let Ok(mut g) = self.behavior_ledger.lock() {
+            *g = Some(handle);
+        }
+    }
+
+    /// Return the currently attached [`crate::storage::behavior_ledger::BehaviorLedgerHandle`], if any.
+    pub fn behavior_ledger(
+        &self,
+    ) -> Option<Arc<crate::storage::behavior_ledger::BehaviorLedgerHandle>> {
+        self.behavior_ledger.lock().ok().and_then(|g| g.clone())
+    }
+
+    /// Snapshot the active compiled dynamic baseline definitions from the attached behavior ledger.
+    pub fn baseline_definitions_snapshot(
+        &self,
+    ) -> Option<Arc<crate::storage::behavior_definitions::CompiledBaselineDefinitions>> {
+        self.behavior_ledger()
+            .map(|h| h.baseline_definitions_snapshot())
     }
 
     /// Return a readiness error if the attached [`OtelStore`] has quarantined corrupt WAL files
@@ -3285,6 +3368,40 @@ impl MultiVmIngestFlusher {
                     continue;
                 }
             };
+            // P1-1: If a prior attempt failed before persisting the `OCSFBHD1` behavior delta,
+            // upload it BEFORE segment upload & WAL ack (updating `segment_id` if reminted!).
+            if let Some(bhd_ref) = item.behavior_delta.as_mut() {
+                bhd_ref.segment_id = item.record.segment_id.clone();
+                if let Err(err) = persist_behavior_delta_before_wal_ack(
+                    self.catalog.as_ref(),
+                    &self.store,
+                    &self.cfg.key_prefix,
+                    &item.record.segment_id,
+                    bhd_ref,
+                )
+                .await
+                {
+                    if let PendingPayload::SpilledToDisk { ref path, .. } = item.payload {
+                        self.write_retry_spill_meta(
+                            path,
+                            &item.record,
+                            item.utc_day,
+                            &item.wal_seqs,
+                            &item.wal_refs,
+                            item.uploaded_awaiting_registration,
+                        );
+                    }
+                    tracing::warn!(
+                        node_id = %self.cfg.node_id,
+                        segment_id = %item.record.segment_id,
+                        error = %err,
+                        "retrying OCSFBHD1 behavior delta upload failed before WAL ack; keeping in retry queue"
+                    );
+                    still_failed.push(item);
+                    continue;
+                }
+                item.behavior_delta = None;
+            }
             // P1-04: preserve original `wal_refs` + `bucket_key` through EVERY retry registration
             // so a crash after retry catalog commit and before local WAL receipt sync NEVER causes
             // boot recovery to remint and double-publish!
@@ -3424,6 +3541,7 @@ impl MultiVmIngestFlusher {
             preserved_slot: &Arc<Mutex<Option<(BufferedBucket, BucketAccountingGuard)>>>,
             deterministic_tag: Option<&str>,
             fault_mode: &Arc<std::sync::atomic::AtomicU8>,
+            bhl_defs: Option<Arc<crate::storage::behavior_definitions::CompiledBaselineDefinitions>>,
         ) -> Result<PendingUpload> {
             let injected = fault_mode.swap(0, Ordering::AcqRel);
             if injected == 1 {
@@ -3533,16 +3651,40 @@ impl MultiVmIngestFlusher {
                 None
             };
 
-            let bytes = match cfg.format {
+            let all_explicit_replay = !records_for_encode.is_empty()
+                && records_for_encode
+                    .iter()
+                    .all(|r| {
+                        r.payload
+                            .get("unmapped")
+                            .and_then(|u| u.get(crate::storage::live_store::NANO_REPLAY_FIELD))
+                            .and_then(Value::as_bool)
+                            == Some(true)
+                    });
+            let (bytes, behavior_delta) = match cfg.format {
                 SegmentFormat::Parquet => {
                     let scratch_dir = cfg.local_dir.join(".parquet_scratch");
                     let cols = collect_promoted_parquet_columns(&records_for_encode);
-                    crate::query::gear2_duckdb::export_records_to_parquet_bytes(
+                    let delta = (!crate::storage::writer::is_prevalence_excluded_class(class_uid))
+                        .then(|| {
+                            crate::storage::behavior_ledger::build_behavior_delta_from_records_with_defs(
+                                &segment_id,
+                                &bucket_tenant,
+                                &records_for_encode,
+                                crate::sizing::resolved_behavior_ledger_budget(),
+                                0,
+                                all_explicit_replay,
+                                bhl_defs.clone(),
+                            )
+                        })
+                        .filter(|d| !d.is_empty());
+                    let b = crate::query::gear2_duckdb::export_records_to_parquet_bytes(
                         &records_for_encode,
                         &bucket_tenant,
                         &cols,
                         &scratch_dir,
-                    )?
+                    )?;
+                    (b, delta)
                 }
                 SegmentFormat::Seg => {
                     let mut wcfg = WriterConfig {
@@ -3553,8 +3695,24 @@ impl MultiVmIngestFlusher {
                     }
                     .with_fast_l1(cfg.fast_l1_flush);
                     wcfg.zstd_level = cfg.l1_zstd_level.clamp(1, 19);
-                    let (b, _meta) = SegmentWriter::write_to_vec(records_for_encode, wcfg)?;
-                    b
+                    if crate::storage::writer::is_prevalence_excluded_class(class_uid) {
+                        let (b, _meta) = SegmentWriter::write_to_vec(records_for_encode, wcfg)?;
+                        (b, None)
+                    } else {
+                        // Single-pass extraction: prevalence + behavior delta in ONE JSON walk!
+                        let (b, _meta, _prev, mut delta) =
+                            SegmentWriter::write_to_vec_with_sidecars_and_defs(
+                                records_for_encode,
+                                wcfg,
+                                crate::sizing::resolved_behavior_ledger_budget(),
+                                0,
+                                bhl_defs,
+                            )?;
+                        if all_explicit_replay {
+                            delta.learn_only = true;
+                        }
+                        (b, (!delta.is_empty()).then_some(delta))
+                    }
                 }
             };
 
@@ -3606,6 +3764,7 @@ impl MultiVmIngestFlusher {
                 utc_day,
                 uploaded_awaiting_registration: false,
                 dhcp_identity_sidecar,
+                behavior_delta,
             })
         }
 
@@ -3801,6 +3960,7 @@ impl MultiVmIngestFlusher {
             let commit_gen_cl = Arc::clone(&self.commit_generation);
             let last_receipt_cl = Arc::clone(&self.last_committed_receipt);
             let fault_mode_cl = Arc::clone(&self.test_seal_fault_mode);
+            let bhl_defs_cl = self.baseline_definitions_snapshot();
             let preserved_slot: Arc<Mutex<Option<(BufferedBucket, BucketAccountingGuard)>>> =
                 Arc::new(Mutex::new(Some((bucket, accounting_guard))));
             active_seal_slots.push((bkey_for_commit.clone(), Arc::clone(&preserved_slot)));
@@ -3832,6 +3992,7 @@ impl MultiVmIngestFlusher {
                         &slot_for_blocking,
                         None,
                         &fault_mode_cl,
+                        bhl_defs_cl,
                     )
                 })
                 .await;
@@ -3879,6 +4040,35 @@ impl MultiVmIngestFlusher {
                         return BucketFlushOutcome::UploadFailed { pending, err };
                     }
                 };
+                // 5s Cloudflare SIGKILL immunity: persist compact `OCSFBHD1` behavioral delta
+                // to ObjectStore BEFORE registering the segment / acknowledging WAL!
+                // Fail closed on ANY transient catalog, encode, or ObjectStore error so WAL is
+                // NEVER acked while dropping a behavioral delta (retaining `pending.behavior_delta`
+                // intact for automatic retry!).
+                if let Some(bhd_ref) = pending.behavior_delta.as_mut() {
+                    bhd_ref.segment_id = pending.record.segment_id.clone();
+                    match persist_behavior_delta_before_wal_ack(
+                        catalog_cl.as_ref(),
+                        &store_cl,
+                        &cfg_cl.key_prefix,
+                        &pending.record.segment_id,
+                        bhd_ref,
+                    )
+                    .await
+                    {
+                        Ok(()) => {
+                            pending.behavior_delta = None;
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                segment_id = %pending.record.segment_id,
+                                error = %err,
+                                "Failed to persist OCSFBHD1 behavior delta before WAL ack; failing flush for retry"
+                            );
+                            return BucketFlushOutcome::UploadFailed { pending, err };
+                        }
+                    }
+                }
                 match upload_verify_and_register_with_wal_receipts_detached(
                     &cfg_cl,
                     &store_cl,
@@ -7463,6 +7653,16 @@ impl MultiVmIngestFlusher {
                 ));
                 let _out_guard = ScratchFileGuard(out_tmp.clone());
                 let mut writer_opt: Option<StreamingSegmentWriter> = None;
+                let mut bhd_acc_opt: Option<
+                    crate::storage::behavior_ledger::BehaviorDeltaAccumulator,
+                > = None;
+                let orig_bhd_meta: Option<(u64, bool)> = item
+                    .behavior_delta
+                    .as_ref()
+                    .filter(|_| {
+                        !crate::storage::writer::is_prevalence_excluded_class(item.record.class_uid)
+                    })
+                    .map(|d| (d.erasure_generation, d.learn_only));
                 let mut total_dropped = 0u64;
                 let mut total_redacted = 0u64;
                 let mut kept_rows = 0u64;
@@ -7487,6 +7687,20 @@ impl MultiVmIngestFlusher {
                             shredded_unmapped.clone(),
                             false,
                         )?;
+                        let bhl_defs_retry = self.baseline_definitions_snapshot();
+                        let mut acc_opt = orig_bhd_meta.map(|(egen, lo)| {
+                            let acc = crate::storage::behavior_ledger::BehaviorDeltaAccumulator::new(
+                                tenant.clone(),
+                                crate::sizing::resolved_behavior_ledger_budget(),
+                                egen,
+                            )
+                            .with_learn_only(lo);
+                            if let Some(d) = bhl_defs_retry {
+                                acc.with_baseline_definitions(d)
+                            } else {
+                                acc
+                            }
+                        });
                         for prev_s in 0..s_idx {
                             for pr in read_stripe_records(&reader, prev_s)? {
                                 kept_rows = kept_rows.saturating_add(1);
@@ -7496,9 +7710,15 @@ impl MultiVmIngestFlusher {
                                 max_t = Some(
                                     max_t.map_or(pr.event_time_ms, |m| m.max(pr.event_time_ms)),
                                 );
+                                if let Some(ref mut acc) = acc_opt {
+                                    if let Some(root) = pr.payload.as_object() {
+                                        acc.observe_record_root(&pr, root);
+                                    }
+                                }
                                 w.push(pr)?;
                             }
                         }
+                        bhd_acc_opt = acc_opt;
                         writer_opt = Some(w);
                     }
                     if let Some(ref mut w) = writer_opt {
@@ -7510,6 +7730,11 @@ impl MultiVmIngestFlusher {
                             max_t = Some(
                                 max_t.map_or(rec.event_time_ms, |m| m.max(rec.event_time_ms)),
                             );
+                            if let Some(ref mut acc) = bhd_acc_opt {
+                                if let Some(root) = rec.payload.as_object() {
+                                    acc.observe_record_root(&rec, root);
+                                }
+                            }
                             w.push(rec)?;
                         }
                     }
@@ -7532,6 +7757,12 @@ impl MultiVmIngestFlusher {
                         item.record.max_event_time_ms = hi;
                     }
                     item.uploaded_awaiting_registration = false;
+                    // Rebuild `item.behavior_delta` from surviving `kept_rows` instead of dropping
+                    // it so non-erased subjects never lose behavioral telemetry during GDPR scrubs!
+                    item.behavior_delta = bhd_acc_opt
+                        .map(|acc| acc.finish(&item.record.segment_id))
+                        .filter(|d| !d.is_empty());
+                    item.dhcp_identity_sidecar = None;
                     item.payload.remove_spill_file_checked()?;
                     item.payload = PendingPayload::InMemory(new_bytes);
                 }
@@ -7605,6 +7836,27 @@ impl MultiVmIngestFlusher {
                             .map(|r| r.event_time_ms)
                             .max()
                             .unwrap_or(item.record.max_event_time_ms);
+                        let bhl_defs_retry_pq = self.baseline_definitions_snapshot();
+                        let rebuilt_bhd = item
+                            .behavior_delta
+                            .as_ref()
+                            .filter(|_| {
+                                !crate::storage::writer::is_prevalence_excluded_class(
+                                    item.record.class_uid,
+                                )
+                            })
+                            .map(|orig| {
+                                crate::storage::behavior_ledger::build_behavior_delta_from_records_with_defs(
+                                    &item.record.segment_id,
+                                    &tenant,
+                                    &recs,
+                                    crate::sizing::resolved_behavior_ledger_budget(),
+                                    orig.erasure_generation,
+                                    orig.learn_only,
+                                    bhl_defs_retry_pq,
+                                )
+                            })
+                            .filter(|d| !d.is_empty());
                         let new_bytes = serialize_segment_payload(
                             recs,
                             &item.record.segment_id,
@@ -7619,6 +7871,8 @@ impl MultiVmIngestFlusher {
                         item.record.bytes = new_bytes.len() as u64;
                         item.record.sha256 = hex_encode(&sha256(&new_bytes));
                         item.uploaded_awaiting_registration = false;
+                        item.behavior_delta = rebuilt_bhd;
+                        item.dhcp_identity_sidecar = None;
                         item.payload.remove_spill_file_checked()?;
                         item.payload = PendingPayload::InMemory(new_bytes);
                     }
@@ -8562,6 +8816,184 @@ impl MultiVmIngestFlusher {
                 report.errors.push(format!(
                     "acquire entity directory namespace lock for {ed_ns}: {err:#}"
                 ));
+            }
+        }
+
+        // GDPR Art. 17 scrub of shared Continuous Behavior Ledger artifacts (`.bhl` manifest,
+        // checkpoint, prior `.bhl.zst` parts, and pending `.bhd` deltas), serialized under the
+        // catalog namespace lock, failing closed on any catalog/lock error (NEVER falling back to
+        // a hardcoded generation!), AND scrubbing this node's live `BehaviorLedgerHandle` RAM/mmap!
+        let bhl_ns = crate::storage::catalog::normalize_prevalence_namespace(
+            &crate::storage::behavior_ledger::behavior_ledger_manifest_object_key(
+                &self.cfg.key_prefix,
+            ),
+        );
+        let gdpr_bhl_holder = format!("gdpr_bhl_{}_{}", self.cfg.node_id, now_unix_ms());
+        let bhl_lock_res = crate::storage::catalog::acquire_prevalence_namespace_lock(
+            self.catalog.as_ref(),
+            &bhl_ns,
+            &gdpr_bhl_holder,
+            Duration::from_secs(10),
+        )
+        .await;
+        match bhl_lock_res {
+            Ok(true) => {
+                struct BehaviorLedgerLockDropGuard<'a> {
+                    catalog: &'a dyn SegmentCatalog,
+                    holder: String,
+                    armed: bool,
+                }
+                impl Drop for BehaviorLedgerLockDropGuard<'_> {
+                    fn drop(&mut self) {
+                        if self.armed {
+                            self.catalog.on_holder_dropped(&self.holder);
+                        }
+                    }
+                }
+                let mut bhl_lock_guard = BehaviorLedgerLockDropGuard {
+                    catalog: self.catalog.as_ref(),
+                    holder: gdpr_bhl_holder.clone(),
+                    armed: true,
+                };
+
+                // P1-9: Scrub & persist the remote behavior ledger FIRST at `cur_gen + 1`, and
+                // ONLY bump the authoritative catalog `erasure_generation` AFTER the scrub has
+                // succeeded so a transient scrub error NEVER leaves catalog ahead of the remote
+                // checkpoint and causes the compactor to wipe the entire fleet ledger!
+                match self
+                    .catalog
+                    .prevalence_erasure_generation(&bhl_ns)
+                    .await
+                {
+                    Ok(cur_bhl_gen) => {
+                        let target_bhl_gen = cur_bhl_gen.saturating_add(1);
+                        let store_bhl = Arc::clone(&self.store);
+                        let pfx_bhl = self.cfg.key_prefix.clone();
+                        let rule_for_bhl = rule.clone();
+                        let ts_bhl = now_unix_ms();
+                        let scrub_res = tokio::task::spawn_blocking(move || {
+                            let compiled_bhl =
+                                CompiledGdprRules::compile(std::slice::from_ref(&rule_for_bhl));
+                            crate::storage::behavior_ledger::scrub_gdpr_behavior_ledger_object_store(
+                                store_bhl.as_ref(),
+                                &pfx_bhl,
+                                &compiled_bhl,
+                                target_bhl_gen,
+                                ts_bhl,
+                            )
+                        })
+                        .await;
+                        match scrub_res {
+                            Ok(Ok(_)) => match self
+                                .catalog
+                                .bump_prevalence_erasure_generation(&bhl_ns)
+                                .await
+                            {
+                                Ok(bumped_gen) if bumped_gen > target_bhl_gen => {
+                                    // Defense-in-depth if another actor advanced catalog generation
+                                    // concurrently: re-stamp remote checkpoint & `.bhl` at `bumped_gen`
+                                    // so the compactor never sees remote_gen < catalog_gen!
+                                    let store_bhl2 = Arc::clone(&self.store);
+                                    let pfx_bhl2 = self.cfg.key_prefix.clone();
+                                    let rule_for_bhl2 = rule.clone();
+                                    let ts_bhl2 = now_unix_ms();
+                                    let catchup_res = tokio::task::spawn_blocking(move || {
+                                        let compiled_bhl = CompiledGdprRules::compile(
+                                            std::slice::from_ref(&rule_for_bhl2),
+                                        );
+                                        crate::storage::behavior_ledger::scrub_gdpr_behavior_ledger_object_store(
+                                            store_bhl2.as_ref(),
+                                            &pfx_bhl2,
+                                            &compiled_bhl,
+                                            bumped_gen,
+                                            ts_bhl2,
+                                        )
+                                    })
+                                    .await;
+                                    match catchup_res {
+                                        Ok(Ok(_)) => {}
+                                        Ok(Err(err)) => report.errors.push(format!(
+                                            "catch-up scrub shared behavior ledger for {bhl_ns} at gen {bumped_gen}: {err:#}"
+                                        )),
+                                        Err(err) => report.errors.push(format!(
+                                            "join catch-up behavior ledger scrub for {bhl_ns}: {err}"
+                                        )),
+                                    }
+                                }
+                                Ok(_) => {}
+                                Err(err) => {
+                                    report.errors.push(format!(
+                                        "bump behavior ledger erasure generation for {bhl_ns} after scrub: {err:#}"
+                                    ));
+                                }
+                            },
+                            Ok(Err(err)) => {
+                                report.errors.push(format!(
+                                    "scrub shared behavior ledger for {bhl_ns}: {err:#}"
+                                ));
+                            }
+                            Err(err) => {
+                                report.errors.push(format!(
+                                    "join shared behavior ledger scrub for {bhl_ns}: {err}"
+                                ));
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        report.errors.push(format!(
+                            "query behavior ledger erasure generation for {bhl_ns}: {err:#}"
+                        ));
+                    }
+                }
+
+                if let Err(err) = crate::storage::catalog::release_prevalence_namespace_lock(
+                    self.catalog.as_ref(),
+                    &bhl_ns,
+                    &gdpr_bhl_holder,
+                )
+                .await
+                {
+                    tracing::warn!(
+                        namespace = %bhl_ns,
+                        holder = %gdpr_bhl_holder,
+                        error = %err,
+                        "failed releasing GDPR behavior ledger namespace lock"
+                    );
+                } else {
+                    bhl_lock_guard.armed = false;
+                }
+            }
+            Ok(false) => {
+                report.errors.push(format!(
+                    "timed out acquiring behavior ledger namespace lock for {bhl_ns}; retry erasure"
+                ));
+            }
+            Err(err) => {
+                report.errors.push(format!(
+                    "acquire behavior ledger namespace lock for {bhl_ns}: {err:#}"
+                ));
+            }
+        }
+        // Scrub live local `BehaviorLedgerHandle` (RAM reducer + synced `.bhl` mmap) immediately!
+        if let Some(bhl_handle) = self.behavior_ledger.lock().ok().and_then(|g| g.clone()) {
+            let rule_for_live_bhl = rule.clone();
+            let ts_live_bhl = now_unix_ms();
+            let live_scrub_res = tokio::task::spawn_blocking(move || {
+                bhl_handle.scrub_gdpr_rules(std::slice::from_ref(&rule_for_live_bhl), ts_live_bhl)
+            })
+            .await;
+            match live_scrub_res {
+                Ok(Ok(_)) => {}
+                Ok(Err(err)) => {
+                    report
+                        .errors
+                        .push(format!("scrub live local behavior ledger: {err:#}"));
+                }
+                Err(err) => {
+                    report
+                        .errors
+                        .push(format!("join live local behavior ledger scrub: {err}"));
+                }
             }
         }
         // P0-09 Part B: physically scrub native OTel traces & metrics — BOTH this node's local
@@ -10174,6 +10606,66 @@ impl StatelessReaderLruCache {
     }
 }
 
+/// Injects a leading dataset class predicate (e.g., `class_uid!=2099` or `class_uid=2099`) into
+/// the search clause of an nPL query while preserving any top-level pipe stages (`| stats ...`).
+fn inject_dataset_filter_into_npl(npl: &str, predicate: &str) -> String {
+    let trimmed = npl.trim();
+    if trimmed.is_empty() || trimmed == "*" {
+        return predicate.to_string();
+    }
+    let bytes = trimmed.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut paren_depth: usize = 0;
+    let mut bracket_depth: usize = 0;
+    let mut pipe_idx: Option<usize> = None;
+    for (i, &b) in bytes.iter().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_single || in_double {
+            if b == b'\\' {
+                escaped = true;
+            } else if in_single && b == b'\'' {
+                in_single = false;
+            } else if in_double && b == b'"' {
+                in_double = false;
+            }
+            continue;
+        }
+        match b {
+            b'\'' => in_single = true,
+            b'"' => in_double = true,
+            b'(' => paren_depth += 1,
+            b')' => paren_depth = paren_depth.saturating_sub(1),
+            b'[' => bracket_depth += 1,
+            b']' => bracket_depth = bracket_depth.saturating_sub(1),
+            b'|' if paren_depth == 0 && bracket_depth == 0 => {
+                // Distinguish single pipe stage `|` from logical `||` if ever used.
+                if bytes.get(i + 1) != Some(&b'|') && (i == 0 || bytes[i - 1] != b'|') {
+                    pipe_idx = Some(i);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    match pipe_idx {
+        Some(idx) => {
+            let head = trimmed[..idx].trim();
+            let tail = &trimmed[idx..];
+            if head.is_empty() || head == "*" {
+                format!("{predicate} {tail}")
+            } else {
+                format!("{predicate} ({head}) {tail}")
+            }
+        }
+        None => format!("{predicate} ({trimmed})"),
+    }
+}
+
 /// Stateless search worker backed by [`SegmentCatalog`] (short-TTL incremental cache) +
 /// RustFS/S3/R2 [`ObjectStore`] + HTTP Range-cached [`CachedObjectSource`]/[`NvmeRangeCache`] +
 /// bounded local [`NvmeLruCache`] + bounded `SegmentReader` LRU cache + shared pooled Two-Gear [`QueryEngine`].
@@ -10390,6 +10882,52 @@ impl StatelessSearchNode {
         filter: &CatalogFilter,
         rbac: &RbacScope,
     ) -> Result<StatelessSearchResult> {
+        self.query_npl_with_dataset(npl, filter, rbac, None).await
+    }
+
+    /// Execute an nPL query scoped to an optional `dataset` (`logs` default excludes
+    /// `class_uid = 2099` deviations; `deviations` returns ONLY `class_uid = 2099`).
+    /// Unknown dataset names are rejected fail-closed.
+    pub async fn query_npl_with_dataset(
+        &self,
+        npl: &str,
+        filter: &CatalogFilter,
+        rbac: &RbacScope,
+        dataset: Option<&str>,
+    ) -> Result<StatelessSearchResult> {
+        let mut eff_filter = filter.clone();
+        let dev_class_uid = crate::storage::behavior_ledger::DEVIATION_CLASS_UID;
+        let normalized_ds = dataset
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+        let is_logs_ds = matches!(normalized_ds.as_deref(), None | Some("logs"));
+        let effective_npl = match normalized_ds.as_deref() {
+            None | Some("logs") => {
+                if eff_filter.class_uid == Some(dev_class_uid) {
+                    return Ok(StatelessSearchResult {
+                        segments_queried: 0,
+                        cache_hits: 0,
+                        cache_misses: 0,
+                        rows: Vec::new(),
+                    });
+                }
+                inject_dataset_filter_into_npl(npl, &format!("class_uid!={dev_class_uid}"))
+            }
+            Some("deviations") | Some("deviation") => {
+                eff_filter.class_uid = Some(dev_class_uid);
+                inject_dataset_filter_into_npl(npl, &format!("class_uid={dev_class_uid}"))
+            }
+            Some("signals") | Some("risk") => {
+                eff_filter.class_uid = Some(2004);
+                npl.to_string()
+            }
+            Some(other) => {
+                bail!("unknown dataset '{other}': expected logs, deviations, signals, or risk");
+            }
+        };
+        let filter = &eff_filter;
+        let npl = effective_npl.as_str();
         self.queries_executed.fetch_add(1, Ordering::Relaxed);
         for attempt in 0..2 {
             let force_refresh = attempt > 0;
@@ -10400,7 +10938,9 @@ impl StatelessSearchNode {
             self.drop_cached_copies_of_removed_segments().await;
             let permitted: Vec<CatalogSegmentRecord> = active
                 .into_iter()
-                .filter(|s| s.allows_rbac(rbac))
+                .filter(|s| {
+                    s.allows_rbac(rbac) && (!is_logs_ds || s.class_uid != dev_class_uid)
+                })
                 .collect();
 
             let npl_owned = npl.to_string();
@@ -10566,6 +11106,10 @@ struct SearchQueryRequest {
     /// explicitly, and only with the admin-scope token.
     #[serde(default)]
     all_tenants: bool,
+    /// Optional dataset selector (`logs` default excludes `class_uid = 2099`; `deviations` selects
+    /// ONLY `class_uid = 2099`; unknown datasets fail closed with 400).
+    #[serde(default)]
+    dataset: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -10959,7 +11503,7 @@ pub async fn serve_stateless_search_with_tls(
             }
         }
         st.node
-            .query_npl(&req.npl, &req.filter, &req.rbac)
+            .query_npl_with_dataset(&req.npl, &req.filter, &req.rbac, req.dataset.as_deref())
             .await
             .map(Json)
             .map_err(|e| {
@@ -18505,6 +19049,7 @@ mod tests {
                     utc_day: guard.retry_queue[0].utc_day,
                     uploaded_awaiting_registration: false,
                     dhcp_identity_sidecar: None,
+                    behavior_delta: None,
                 };
                 guard.retry_queue.insert(0, broken);
                 guard.retry_queue_spilled_count += 1;
@@ -20817,5 +21362,337 @@ mod tests {
             .unwrap();
         assert_eq!(active.len(), 1);
         assert_eq!(active[0].row_count, 1);
+    }
+
+    #[tokio::test]
+    async fn review_lane1_gdpr_retry_item_scrub_rebuilds_behavior_delta_for_kept_rows() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+        let catalog: Arc<dyn SegmentCatalog> = Arc::new(InMemorySegmentCatalog::new());
+        let local_dir = tempfile::tempdir().unwrap();
+        let scratch_dir = tempfile::tempdir().unwrap();
+        let mut fcfg = MultiVmFlusherConfig::new("ing-retry-bhd", local_dir.path());
+        fcfg.uri_base = "mem://".into();
+        let flusher = MultiVmIngestFlusher::open(fcfg, store, catalog).unwrap();
+
+        let base_ts = 1_776_000_000_000i64;
+        let erased = OcsfRecord {
+            id: crate::types::mint_uuidv8(base_ts, 3002, 1, 1),
+            event_time_ms: base_ts,
+            ingest_time_ms: base_ts,
+            class_uid: 3002,
+            ocsf_version: OcsfVersion::V1_10,
+            source_type_id: 1,
+            source_type: "okta".into(),
+            payload: serde_json::json!({
+                "class_uid": 3002,
+                "status_id": 1,
+                "user": {"name": "erased-retry@acme.test"},
+                "src_endpoint": {"ip": "198.51.100.1", "autonomous_system": {"number": 15169}}
+            }),
+            wire_bytes: 128,
+            matched_rule_ids: Vec::new(),
+        };
+        let kept = OcsfRecord {
+            id: crate::types::mint_uuidv8(base_ts + 1_000, 3002, 1, 2),
+            event_time_ms: base_ts + 1_000,
+            ingest_time_ms: base_ts + 1_000,
+            class_uid: 3002,
+            ocsf_version: OcsfVersion::V1_10,
+            source_type_id: 1,
+            source_type: "okta".into(),
+            payload: serde_json::json!({
+                "class_uid": 3002,
+                "status_id": 1,
+                "user": {"name": "survivor-retry@acme.test"},
+                "src_endpoint": {"ip": "198.51.100.2", "autonomous_system": {"number": 13335}}
+            }),
+            wire_bytes: 128,
+            matched_rule_ids: Vec::new(),
+        };
+        let wcfg = WriterConfig {
+            segment_id: "seg-retry-bhd".into(),
+            tenant_id: "acme".into(),
+            ..WriterConfig::default()
+        };
+        let (seg_bytes, meta) =
+            SegmentWriter::write_to_vec(vec![erased.clone(), kept.clone()], wcfg).unwrap();
+        let orig_bhd = crate::storage::behavior_ledger::build_behavior_delta_from_records(
+            "seg-retry-bhd",
+            "acme",
+            &[erased, kept],
+            crate::sizing::resolved_behavior_ledger_budget(),
+            3,
+            false,
+        );
+        let mut item = PendingUpload {
+            payload: PendingPayload::InMemory(seg_bytes.clone()),
+            record: CatalogSegmentRecord {
+                segment_id: "seg-retry-bhd".into(),
+                node_id: "ing-retry-bhd".into(),
+                object_key: "segments/seg-retry-bhd.seg".into(),
+                object_uri: "mem://segments/seg-retry-bhd.seg".into(),
+                format: SegmentFormat::Seg,
+                sha256: hex_encode(&sha256(&seg_bytes)),
+                class_uid: 3002,
+                ocsf_version: OcsfVersion::V1_10,
+                min_event_time_ms: meta.min_event_time_ms,
+                max_event_time_ms: meta.max_event_time_ms,
+                row_count: meta.row_count,
+                bytes: seg_bytes.len() as u64,
+                raw_wire_bytes: meta.raw_wire_bytes,
+                source_type_ids: vec![1],
+                source_type_names: BTreeMap::from([(1, "okta".into())]),
+                tenant_ids: vec!["acme".into()],
+                tier: CatalogTier::Hot,
+                compaction_level: 0,
+                created_at_ms: base_ts,
+                tombstoned_at_ms: None,
+            },
+            wal_seqs: Vec::new(),
+            wal_refs: Vec::new(),
+            bucket_key: (
+                "acme".into(),
+                3002,
+                OcsfVersion::V1_10,
+                base_ts.div_euclid(86_400_000),
+            ),
+            utc_day: base_ts.div_euclid(86_400_000),
+            uploaded_awaiting_registration: false,
+            dhcp_identity_sidecar: None,
+            behavior_delta: Some(orig_bhd),
+        };
+
+        let rule = GdprErasureRule {
+            rule_id: "gdpr-retry-bhd-1".into(),
+            tenant_id: "acme".into(),
+            subject_values: vec!["erased-retry@acme.test".into()],
+            subject_hashes: Vec::new(),
+            subject_lengths: Vec::new(),
+            created_at_ms: base_ts + 60_000,
+            mode: crate::storage::GdprErasureMode::DropMatchingRows,
+            subject_hash_alg: None,
+        };
+        let compiled = crate::storage::live_store::CompiledGdprRules::compile(&[rule]);
+        let keep = flusher
+            .scrub_retry_item_for_gdpr_in_place(&mut item, &compiled, scratch_dir.path())
+            .unwrap();
+        assert!(keep, "segment with surviving row must be kept");
+        assert_eq!(item.record.row_count, 1);
+        let rebuilt = item
+            .behavior_delta
+            .as_ref()
+            .expect("behavior_delta MUST be rebuilt for surviving kept_rows instead of set to None");
+        assert_eq!(rebuilt.erasure_generation, 3);
+        assert!(
+            rebuilt.edges.iter().any(|e| e.subject == "survivor-retry@acme.test"),
+            "rebuilt behavior_delta must retain surviving subject edges"
+        );
+        assert!(
+            !rebuilt.edges.iter().any(|e| e.subject == "erased-retry@acme.test"),
+            "rebuilt behavior_delta must contain ZERO erased subject edges"
+        );
+    }
+
+    #[tokio::test]
+    async fn fable_p1_9_gdpr_scrub_failure_does_not_bump_behavior_erasure_generation() {
+        use crate::storage::behavior_ledger::{
+            behavior_ledger_checkpoint_object_key, behavior_ledger_manifest_object_key,
+            build_behavior_delta_from_records, BehaviorLedgerConfig, BehaviorLedgerReducer,
+        };
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct FailBehaviorScrubStore {
+            inner: Arc<InMemoryObjectStore>,
+            fail_behavior_puts: AtomicBool,
+        }
+        impl ObjectStore for FailBehaviorScrubStore {
+            fn put(&self, key: &str, data: &[u8]) -> crate::storage::Result<ObjectMeta> {
+                if self.fail_behavior_puts.load(Ordering::Acquire)
+                    && key.contains("behavior_ledger/")
+                {
+                    return Err(StorageError::ObjectStore {
+                        backend: "fail-bhl-scrub",
+                        detail: "simulated transient S3 503 during behavior ledger GDPR scrub"
+                            .into(),
+                    });
+                }
+                self.inner.put(key, data)
+            }
+            fn put_if_match(
+                &self,
+                key: &str,
+                data: &[u8],
+                expected_etag: Option<&str>,
+            ) -> crate::storage::Result<ObjectMeta> {
+                if self.fail_behavior_puts.load(Ordering::Acquire)
+                    && key.contains("behavior_ledger/")
+                {
+                    return Err(StorageError::ObjectStore {
+                        backend: "fail-bhl-scrub",
+                        detail: "simulated transient S3 503 during behavior ledger GDPR CAS"
+                            .into(),
+                    });
+                }
+                self.inner.put_if_match(key, data, expected_etag)
+            }
+            fn get_range(
+                &self,
+                key: &str,
+                offset: u64,
+                len: usize,
+            ) -> crate::storage::Result<Vec<u8>> {
+                self.inner.get_range(key, offset, len)
+            }
+            fn get_all(&self, key: &str) -> crate::storage::Result<Vec<u8>> {
+                self.inner.get_all(key)
+            }
+            fn head(&self, key: &str) -> crate::storage::Result<ObjectMeta> {
+                self.inner.head(key)
+            }
+            fn delete(&self, key: &str) -> crate::storage::Result<()> {
+                self.inner.delete(key)
+            }
+            fn list_prefix(&self, prefix: &str) -> crate::storage::Result<Vec<ObjectMeta>> {
+                self.inner.list_prefix(prefix)
+            }
+        }
+
+        let inner = Arc::new(InMemoryObjectStore::new());
+        let flaky = Arc::new(FailBehaviorScrubStore {
+            inner: Arc::clone(&inner),
+            fail_behavior_puts: AtomicBool::new(true),
+        });
+        let store: Arc<dyn ObjectStore> = flaky.clone();
+        let catalog: Arc<dyn SegmentCatalog> = Arc::new(InMemorySegmentCatalog::new());
+        let local_dir = tempfile::tempdir().unwrap();
+        let mut fcfg = MultiVmFlusherConfig::new("ing-gdpr-p19", local_dir.path());
+        fcfg.uri_base = "mem://".into();
+        let prefix = fcfg.key_prefix.clone();
+        let flusher = MultiVmIngestFlusher::open(fcfg, store, Arc::clone(&catalog)).unwrap();
+
+        // Seed a valid remote behavior checkpoint at erasure_generation = 0 containing both
+        // a victim user and a fleet survivor user!
+        let base_ts = now_unix_ms();
+        let mut reducer = BehaviorLedgerReducer::new(BehaviorLedgerConfig::default());
+        let recs = vec![
+            OcsfRecord {
+                id: crate::types::mint_uuidv8(base_ts, 3002, 1, 1),
+                event_time_ms: base_ts,
+                ingest_time_ms: base_ts,
+                class_uid: 3002,
+                ocsf_version: OcsfVersion::V1_10,
+                source_type_id: 1,
+                source_type: "okta".into(),
+                payload: serde_json::json!({
+                    "class_uid": 3002,
+                    "status_id": 1,
+                    "user": {"name": "victim-p19@acme.test"},
+                    "src_endpoint": {"ip": "198.51.100.1", "autonomous_system": {"number": 15169}}
+                }),
+                wire_bytes: 128,
+                matched_rule_ids: Vec::new(),
+            },
+            OcsfRecord {
+                id: crate::types::mint_uuidv8(base_ts + 1_000, 3002, 1, 2),
+                event_time_ms: base_ts + 1_000,
+                ingest_time_ms: base_ts + 1_000,
+                class_uid: 3002,
+                ocsf_version: OcsfVersion::V1_10,
+                source_type_id: 1,
+                source_type: "okta".into(),
+                payload: serde_json::json!({
+                    "class_uid": 3002,
+                    "status_id": 1,
+                    "user": {"name": "fleet-survivor@acme.test"},
+                    "src_endpoint": {"ip": "198.51.100.2", "autonomous_system": {"number": 13335}}
+                }),
+                wire_bytes: 128,
+                matched_rule_ids: Vec::new(),
+            },
+        ];
+        let delta = build_behavior_delta_from_records(
+            "seg-p19-seed",
+            "acme",
+            &recs,
+            crate::sizing::resolved_behavior_ledger_budget(),
+            0,
+            true,
+        );
+        let _ = reducer.fold_delta(&delta);
+        let ckpt_key = behavior_ledger_checkpoint_object_key(&prefix);
+        inner
+            .put(&ckpt_key, &reducer.encode_checkpoint_zstd().unwrap())
+            .unwrap();
+
+        let bhl_ns = crate::storage::catalog::normalize_prevalence_namespace(
+            &behavior_ledger_manifest_object_key(&prefix),
+        );
+        assert_eq!(
+            catalog.prevalence_erasure_generation(&bhl_ns).await.unwrap(),
+            0
+        );
+
+        let rule = GdprErasureRule {
+            rule_id: "gdpr-p19-1".into(),
+            tenant_id: "acme".into(),
+            subject_values: vec!["victim-p19@acme.test".into()],
+            subject_hashes: Vec::new(),
+            subject_lengths: Vec::new(),
+            created_at_ms: base_ts + 60_000,
+            mode: crate::storage::GdprErasureMode::DropMatchingRows,
+            subject_hash_alg: None,
+        };
+
+        // 1. Transient failure during behavior ledger scrub -> MUST report error AND MUST NOT bump
+        //    catalog erasure_generation (otherwise compactor would wipe the entire fleet ledger!).
+        let rep1 = flusher.gdpr_erase(rule.clone()).await.unwrap();
+        let errs1 = rep1["errors"].as_array().cloned().unwrap_or_default();
+        assert!(
+            errs1
+                .iter()
+                .any(|e| e.as_str().unwrap_or("").contains("scrub shared behavior ledger")),
+            "transient behavior ledger scrub error must be reported: {errs1:?}"
+        );
+        assert_eq!(
+            catalog.prevalence_erasure_generation(&bhl_ns).await.unwrap(),
+            0,
+            "catalog erasure_generation MUST NOT be bumped when behavior ledger scrub fails!"
+        );
+
+        // 2. Clear transient fault and retry -> scrub succeeds AND bumps generation to 1 matching
+        //    the scrubbed remote checkpoint!
+        flaky.fail_behavior_puts.store(false, Ordering::Release);
+        let rep2 = flusher.gdpr_erase(rule).await.unwrap();
+        let errs2 = rep2["errors"].as_array().cloned().unwrap_or_default();
+        assert!(
+            errs2.is_empty(),
+            "retried GDPR erase must succeed with zero errors: {errs2:?}"
+        );
+        assert_eq!(
+            catalog.prevalence_erasure_generation(&bhl_ns).await.unwrap(),
+            1,
+            "catalog erasure_generation MUST advance to 1 once scrub succeeded"
+        );
+        let scrubbed_ckpt = inner.get_all(&ckpt_key).unwrap();
+        let restored = BehaviorLedgerReducer::from_checkpoint_zstd(
+            &scrubbed_ckpt,
+            BehaviorLedgerConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(restored.erasure_generation(), 1);
+        assert!(
+            restored
+                .query_entity_baseline_live("acme", "fleet-survivor@acme.test", &HashSet::new(), 10)
+                .total_events
+                > 0,
+            "fleet survivor baseline MUST be preserved"
+        );
+        assert_eq!(
+            restored
+                .query_entity_baseline_live("acme", "victim-p19@acme.test", &HashSet::new(), 10)
+                .total_events,
+            0,
+            "erased victim MUST be completely scrubbed"
+        );
     }
 }

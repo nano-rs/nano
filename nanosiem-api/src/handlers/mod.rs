@@ -31,6 +31,8 @@ mod audit_durability_callsites_tests;
 pub mod airgap;
 pub mod auth;
 pub mod backparse_jobs;
+pub mod baseline_definitions;
+pub mod baselines;
 pub mod capabilities;
 pub mod cloud_pull_leases;
 // Cases + queues + queue-routing-rules + case-grouping settings handlers —

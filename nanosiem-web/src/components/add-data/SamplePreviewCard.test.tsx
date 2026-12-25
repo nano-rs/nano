@@ -30,7 +30,8 @@ test('starts in Raw view and auto-switches to Parsed OCSF once parsed samples ar
   // Auto-switched to Parsed OCSF with Search-Results-style field table expanded
   expect(screen.getByTestId('sample-preview-parsed-list')).toBeTruthy();
   expect(screen.getByTestId('sample-preview-search-fields')).toBeTruthy();
-  expect(screen.getByText(/Detection Finding · 2004/)).toBeTruthy();
+  expect(screen.getAllByText('Detection Finding').length).toBeGreaterThanOrEqual(1);
+  expect(screen.getByText('(2004)')).toBeTruthy();
   expect(screen.getAllByText('Spyware.DarkComet').length).toBeGreaterThanOrEqual(1);
   // Summary chips must show real canonical OCSF paths (never invented shorthand like host= / ip=)
   expect(screen.getByTitle('finding_info.title=Spyware.DarkComet')).toBeTruthy();

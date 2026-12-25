@@ -659,6 +659,7 @@ impl RuleRepositoryService {
             source_path: None,
             source_repo_url: None,
             alert_cooldown_minutes: None,
+            baseline_version: None,
         };
 
         // Check if a detection rule with this name already exists from this repo.
@@ -1269,6 +1270,7 @@ mod version_sync_tests {
             source_repo_url: None,
             kind: "standard".into(),
             alert_cooldown_minutes: None,
+            baseline_version: None,
             consecutive_failures: 0,
             failing_since: None,
             last_error: None,

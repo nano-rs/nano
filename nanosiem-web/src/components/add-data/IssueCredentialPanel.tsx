@@ -311,8 +311,8 @@ export function IssueCredentialPanel({
       </div>
 
       {blocked && (
-        <div className="flex items-start gap-2 rounded-md border border-red-500/40 bg-red-500/[0.04] px-3 py-2" role="alert" data-testid="precheck-blocked">
-          <AlertTriangle className="w-3.5 h-3.5 mt-px text-red-500 shrink-0" strokeWidth={1.5} />
+        <div className="flex items-start gap-2 rounded-md border border-destructive/40 bg-destructive/[0.04] px-3 py-2" role="alert" data-testid="precheck-blocked">
+          <AlertTriangle className="w-3.5 h-3.5 mt-px text-destructive shrink-0" strokeWidth={1.5} />
           <div className="text-[11px] leading-relaxed text-muted-foreground">
             <span className="font-mono">{source.slug}</span> is nano&apos;s own lane and takes no <Term id="ingest-credential">ingest tokens</Term>.
           </div>
@@ -320,8 +320,8 @@ export function IssueCredentialPanel({
       )}
 
       {problem && (
-        <div className="flex items-start gap-2 rounded-md border border-red-500/40 bg-red-500/[0.04] px-3 py-2" role="alert">
-          <AlertTriangle className="w-3.5 h-3.5 mt-px text-red-500 shrink-0" strokeWidth={1.5} />
+        <div className="flex items-start gap-2 rounded-md border border-destructive/40 bg-destructive/[0.04] px-3 py-2" role="alert">
+          <AlertTriangle className="w-3.5 h-3.5 mt-px text-destructive shrink-0" strokeWidth={1.5} />
           <div className="text-[11px] leading-relaxed">
             <div className="text-foreground font-medium">{problem.title}</div>
             <div className="text-muted-foreground">{problem.detail}</div>
@@ -383,7 +383,7 @@ export function IssueCredentialPanel({
       className="flex items-center gap-2 rounded-md border border-border bg-background/60 px-3 h-8 text-[11px] text-muted-foreground"
       data-testid="hidden-token-recall"
     >
-      <KeyRound className="w-3 h-3 text-emerald-500 shrink-0" strokeWidth={1.5} />
+      <KeyRound className="w-3 h-3 text-success shrink-0" strokeWidth={1.5} />
       <span className="truncate">
         Token <span className="font-mono text-[10.5px] text-foreground/85">{cred.label}</span> ({cred.tokenPrefix}…) is ready.
       </span>

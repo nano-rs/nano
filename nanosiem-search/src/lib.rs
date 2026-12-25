@@ -303,7 +303,7 @@ pub use middleware::{
 pub use nano_ocsf::{
     AgentLaneExecutor, AgentLaneQuota, AgentLaneQuotaTier, LaneHeadroomSnapshot,
     LaneStatusSnapshot, NanoMetadataSnapshot, NanoOcsfBackend, NanoSegmentMetaSummary, QueryLane,
-    QueryLaneConfig, QueryLaneController,
+    QueryLaneConfig, QueryLaneController, SearchServiceDeviationsExt, DEVIATION_CLASS_UID,
 };
 
 /// Shared application state for the Search Service
@@ -631,6 +631,13 @@ impl SearchState {
         self
     }
 
+    /// Returns `true` when this search instance is backed by `nano/spool` and supports
+    /// `dataset="deviations"` (`false` on legacy ClickHouse-only installs).
+    #[inline]
+    pub fn supports_deviations_dataset(&self) -> bool {
+        self.nano_ocsf.is_some()
+    }
+
     /// Override the isolated [`AgentLaneExecutor`] (e.g., custom tier/quotas or unit tests).
     pub fn with_agentlane_executor(mut self, executor: Arc<AgentLaneExecutor>) -> Self {
         self.agentlane = executor;
@@ -713,7 +720,13 @@ impl SearchState {
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             nano_ocsf.set_runtime_handle(handle);
         }
-        nano_ocsf.set_rarity_threshold(prevalence.get_config().await.rarity_threshold);
+        let initial_prev_cfg = prevalence.get_config().await;
+        nano_ocsf.set_prevalence_settings(
+            initial_prev_cfg.rarity_threshold,
+            initial_prev_cfg.enable_hash_tracking,
+            initial_prev_cfg.enable_domain_tracking,
+            initial_prev_cfg.enable_ip_tracking,
+        );
         search_svc.set_external_executor(Arc::new(
             crate::nano_ocsf::backend::NanoOcsfCoreSearchExecutor::new(Arc::clone(&nano_ocsf)),
         ));
@@ -1024,7 +1037,12 @@ impl SearchState {
                         // even when nothing had changed.
                         if cfg != prevalence.get_config().await {
                             if let Some(ref nano) = nano_ocsf {
-                                nano.set_rarity_threshold(cfg.rarity_threshold);
+                                nano.set_prevalence_settings(
+                                    cfg.rarity_threshold,
+                                    cfg.enable_hash_tracking,
+                                    cfg.enable_domain_tracking,
+                                    cfg.enable_ip_tracking,
+                                );
                             }
                             prevalence.update_config(cfg).await;
                         }

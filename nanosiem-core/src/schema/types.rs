@@ -48,6 +48,9 @@ pub enum SchemaId {
     /// window-bound source: real-time `signals` rows plus scheduled findings,
     /// injected by the SQL generator's `with_dataset(Signals)`.
     Signals,
+    /// Continuous OCSF behavioral deviations (`dataset="deviations"`,
+    /// `class_uid = 2099`, `nano/spool`-only, `2.7.3-rc.1`).
+    Deviations,
 }
 
 impl SchemaId {

@@ -13,6 +13,7 @@
  */
 
 import { useState, useEffect, useMemo } from 'react';
+import { useDocumentTitle } from '@/hooks/useDocumentTitle';
 import { useSearchParams } from 'react-router-dom';
 import { definePivtAction, usePivtPage } from '@/contexts/pivt-page';
 import { auditFiltersFromSearch, auditFiltersToSearch, sameAuditUrlFilters } from '@/lib/audit-filters';
@@ -28,6 +29,7 @@ import {
   SelectValue,
 } from '@/components/ui/select';
 import { DetailSheet } from '@/components/ui/detail-sheet';
+import { PageHeader } from '@/components/ui/page-header';
 import { SqlAsNpl } from '@/components/search/SqlAsNpl';
 import {
   Popover,
@@ -87,6 +89,7 @@ function formatAction(action: string): string {
 
 // Content component for use in tabbed Access Control page
 export function AuditLogContent() {
+  useDocumentTitle('Audit Log');
   const { toast } = useToast();
   const [searchParams, setSearchParams] = useSearchParams();
 
@@ -302,7 +305,9 @@ export function AuditLogContent() {
       // The search box is debounced into `filters.q`; export what the box says
       // NOW, or a click inside the debounce window exports every row instead of
       // the searched ones (NAN-5333).
-      const { offset: _offset, q: _q, ...matchingFilters } = filters;
+      const matchingFilters = { ...filters };
+      delete matchingFilters.offset;
+      delete matchingFilters.q;
       const q = searchQuery.trim();
       const download = await api.exportAuditLogs({
         ...matchingFilters,
@@ -767,14 +772,11 @@ export function AuditLogContent() {
 export function AuditLogPage() {
   return (
     <div className="px-6 py-5">
-      <div className="flex items-center justify-between mb-5">
-        <div>
-          <h1 className="text-[18px] font-semibold tracking-tight text-foreground"><Term id="audit-log">Audit Log</Term></h1>
-          <p className="text-[11.5px] text-muted-foreground mt-0.5">
-            Who did what in nano: sign-ins, detections, configuration and admin changes
-          </p>
-        </div>
-      </div>
+      <PageHeader
+        className="mb-5"
+        title={<Term id="audit-log">Audit Log</Term>}
+        description="Who did what in nano: sign-ins, detections, configuration, and admin changes."
+      />
       <AuditLogContent />
     </div>
   );

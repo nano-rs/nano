@@ -955,6 +955,7 @@ impl OcsfProfile {
         if vendor_risk_attribute(&lower).is_some()
             || registry().promoted.contains(lower.as_str())
             || ocsf_registry::is_known(&lower)
+            || crate::schema::deviations::DEVIATIONS_COLUMNS.contains(&lower.as_str())
             || RBA_SPILL_FIELDS.contains(&lower.as_str())
             || class_split_column(&lower).is_some()
         {
@@ -1033,9 +1034,12 @@ impl OcsfProfile {
         let root_lower = lower_s.split('.').next().unwrap_or(lower_s);
 
         // Reserved namespace roots and prefixes (`metadata_` is stripped by ClickHouse
-        // JSON field filters on UDM/compat paths).
-        if matches!(root_lower, "event" | "unmapped" | "ext" | "metadata")
-            || lower_s.starts_with("metadata_")
+        // JSON field filters on UDM/compat paths; `deviation` is the native top-level
+        // namespace for `dataset="deviations"` / `class_uid = 2099` rows on `nano/spool`).
+        if matches!(
+            root_lower,
+            "event" | "unmapped" | "ext" | "metadata" | "deviation"
+        ) || lower_s.starts_with("metadata_")
         {
             return true;
         }
@@ -3011,8 +3015,10 @@ mod tests {
             let lower = bare.to_ascii_lowercase();
             let root = bare.split('.').next().unwrap_or(bare);
             let root_lower = lower.split('.').next().unwrap_or(lower.as_str());
-            if matches!(root_lower, "event" | "unmapped" | "ext" | "metadata")
-                || lower.starts_with("metadata_")
+            if matches!(
+                root_lower,
+                "event" | "unmapped" | "ext" | "metadata" | "deviation"
+            ) || lower.starts_with("metadata_")
             {
                 return true;
             }
@@ -3185,6 +3191,12 @@ mod tests {
             "metadata.custom",
             "metadata_channel",
             "METADATA_CHANNEL",
+            "deviation",
+            "deviation.relation",
+            "deviation.subject",
+            "deviation.origin_source_type",
+            "deviation.surprise_bits",
+            "DEVIATION.ORIGIN_SOURCE_TYPE",
             // Internal / operational / bookkeeping
             "timestamp",
             "TIMESTAMP",

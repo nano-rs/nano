@@ -11,6 +11,7 @@ import { getRegionalDoStub } from "./do-placement.js";
 import {
   HOSTED_INCLUDED_AI_RATE_LIMIT_WINDOW_MS,
   MAX_INCLUDED_AI_DAILY_LIMIT,
+  resolveBehaviorTriageDailyCap,
   resolveHostedIncludedAiConfig,
   resolveHostedIncludedAiDailyLimit,
 } from "./hosted-ai.js";
@@ -1043,6 +1044,7 @@ export class EnclaveContainerDO extends Container<CloudflareWorkerEnv> {
           enclave_id?: string;
           now_ms?: number;
           limit?: number;
+          agent?: string;
         } | null;
         if (!body || body.enclave_id !== cfg.enclave_id) {
           return Response.json({ code: "forbidden", message: "enclave_id mismatch" }, { status: 403 });
@@ -1058,6 +1060,36 @@ export class EnclaveContainerDO extends Container<CloudflareWorkerEnv> {
           body.limit <= MAX_INCLUDED_AI_DAILY_LIMIT
             ? body.limit
             : resolveHostedIncludedAiDailyLimit(this.env.HOSTED_INCLUDED_AI_DAILY_LIMIT);
+        const isBehaviorTriage = body.agent === "behavior_triage";
+        const recentTriage = isBehaviorTriage
+          ? this.loadRecentHostedAiTimestampsForKey(
+              "hosted_ai_behavior_triage_timestamps_json",
+              nowMs,
+            )
+          : [];
+        if (isBehaviorTriage) {
+          const triageCap = resolveBehaviorTriageDailyCap(dailyLimit);
+          if (recentTriage.length >= triageCap) {
+            const oldestMs = recentTriage[0]!;
+            const retryAfterSecs = Math.max(
+              1,
+              Math.ceil((oldestMs + HOSTED_INCLUDED_AI_RATE_LIMIT_WINDOW_MS - nowMs) / 1000),
+            );
+            return Response.json(
+              {
+                allowed: false,
+                code: "hosted_ai_behavior_triage_quota_exceeded",
+                count: recentTriage.length,
+                limit: triageCap,
+                retry_after_secs: retryAfterSecs,
+              },
+              {
+                status: 429,
+                headers: { "retry-after": String(retryAfterSecs) },
+              },
+            );
+          }
+        }
         const recent = this.loadRecentHostedAiTimestamps(nowMs);
         if (recent.length >= dailyLimit) {
           const oldestMs = recent[0]!;
@@ -1068,6 +1100,7 @@ export class EnclaveContainerDO extends Container<CloudflareWorkerEnv> {
           return Response.json(
             {
               allowed: false,
+              code: "hosted_ai_daily_limit_exceeded",
               count: recent.length,
               limit: dailyLimit,
               retry_after_secs: retryAfterSecs,
@@ -1080,6 +1113,10 @@ export class EnclaveContainerDO extends Container<CloudflareWorkerEnv> {
         }
         const updated = [...recent, nowMs];
         this.setMeta("hosted_ai_timestamps_json", JSON.stringify(updated));
+        if (isBehaviorTriage) {
+          const updatedTriage = [...recentTriage, nowMs];
+          this.setMeta("hosted_ai_behavior_triage_timestamps_json", JSON.stringify(updatedTriage));
+        }
         return Response.json({
           allowed: true,
           count: updated.length,
@@ -1386,7 +1423,11 @@ export class EnclaveContainerDO extends Container<CloudflareWorkerEnv> {
   }
 
   private loadRecentHostedAiTimestamps(nowMs: number): number[] {
-    const raw = this.getMeta("hosted_ai_timestamps_json");
+    return this.loadRecentHostedAiTimestampsForKey("hosted_ai_timestamps_json", nowMs);
+  }
+
+  private loadRecentHostedAiTimestampsForKey(metaKey: string, nowMs: number): number[] {
+    const raw = this.getMeta(metaKey);
     if (!raw) return [];
     try {
       const parsed = JSON.parse(raw) as unknown;

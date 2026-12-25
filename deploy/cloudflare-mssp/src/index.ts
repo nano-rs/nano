@@ -2140,7 +2140,7 @@ async function handleEnclaveIncludedAi(
     return jsonError(
       403,
       "hosted_ai_agent_not_included",
-      "Requested AI agent is not covered by included Nano AI. Add your own AI provider key in Settings -> AI Providers. Included Nano AI covers Search query building and nano/etch.",
+      "Requested AI agent is not covered by included Nano AI. Add your own AI provider key in Settings -> AI Providers. Included Nano AI covers Search query building, nano/etch, and behavior_triage.",
     );
   }
 
@@ -2185,7 +2185,9 @@ async function handleEnclaveIncludedAi(
     return jsonError(400, "invalid_payload", sanitized.error);
   }
 
-  // Enforce persistent per-enclave rolling 24h rate limit in EnclaveContainerDO SQLite.
+  // Enforce persistent per-enclave rolling 24h rate limit (plus the reserved
+  // `behavior_triage` slice so background triage can never starve interactive
+  // Search or nano/etch) in EnclaveContainerDO SQLite.
   const quotaResp = await containerStub(
     env,
     route.enclave_id,
@@ -2196,10 +2198,23 @@ async function handleEnclaveIncludedAi(
     body: JSON.stringify({
       enclave_id: route.enclave_id,
       limit: effectiveAiConfig.dailyLimit,
+      agent,
     }),
   });
   if (quotaResp.status === 429) {
     const retryAfter = quotaResp.headers.get("retry-after") ?? "60";
+    const quotaBody = (await quotaResp.json().catch(() => null)) as {
+      code?: string;
+      limit?: number;
+    } | null;
+    if (quotaBody?.code === "hosted_ai_behavior_triage_quota_exceeded") {
+      return jsonError(
+        429,
+        "hosted_ai_behavior_triage_quota_exceeded",
+        `Reserved daily behavior triage slice (${quotaBody.limit ?? 50}/day) reached; interactive Search and nano/etch included AI quota remains available.`,
+        { "retry-after": retryAfter },
+      );
+    }
     return jsonError(
       429,
       "hosted_ai_daily_limit_exceeded",

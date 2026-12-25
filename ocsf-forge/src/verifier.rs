@@ -169,7 +169,7 @@ pub struct CompiledVrl {
 }
 
 /// Maximum VRL source size (256 KiB) accepted by `compile_vrl_safe` to prevent compiler CPU/OOM DoS.
-const MAX_SAFE_VRL_SOURCE_BYTES: usize = 256 * 1024;
+pub const MAX_SAFE_VRL_SOURCE_BYTES: usize = 256 * 1024;
 /// Maximum bracket/paren/brace nesting depth in VRL source before calling `vrl::parser::parse`
 /// (blocks recursive-descent stack-overflow DoS on adversarial raw VRL, Carbon-10 P0-1).
 const MAX_SAFE_VRL_NESTING_DEPTH: usize = 64;
@@ -414,11 +414,40 @@ pub fn verify_parser_with_contract_and_auto_normalize(
     contract: &OcsfContract,
     ocsf_auto_normalize: bool,
 ) -> VerificationReport {
+    verify_parser_with_contract_and_compiled(
+        profile,
+        ir,
+        parser_vrl,
+        samples,
+        min_coverage,
+        contract,
+        ocsf_auto_normalize,
+    )
+    .0
+}
+
+/// Run Gates 1–5 and return both the [`VerificationReport`] and the Gate-1 [`CompiledVrl`] so
+/// callers that immediately evaluate embedded golden expectations can reuse the compiled VRL
+/// program instead of recompiling the exact same source a second time.
+pub fn verify_parser_with_contract_and_compiled(
+    profile: &FeedProfile,
+    ir: &OcsfParserIr,
+    parser_vrl: &str,
+    samples: &[String],
+    min_coverage: f64,
+    contract: &OcsfContract,
+    ocsf_auto_normalize: bool,
+) -> (VerificationReport, Option<CompiledVrl>) {
     let compiled = match compile_vrl_safe(parser_vrl) {
         Ok(c) => c,
-        Err(formatted) => return failed_compile_verification_report(samples.len(), &formatted),
+        Err(formatted) => {
+            return (
+                failed_compile_verification_report(samples.len(), &formatted),
+                None,
+            );
+        }
     };
-    verify_compiled_parser_with_contract_and_outputs_opts(
+    let report = verify_compiled_parser_with_contract_and_outputs_opts(
         &compiled,
         profile,
         ir,
@@ -427,7 +456,8 @@ pub fn verify_parser_with_contract_and_auto_normalize(
         contract,
         ocsf_auto_normalize,
     )
-    .0
+    .0;
+    (report, Some(compiled))
 }
 
 /// Internal variant returning both the [`VerificationReport`] and the evaluated per-sample JSON

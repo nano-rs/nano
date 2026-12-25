@@ -838,6 +838,11 @@ impl SearchService {
         // companion below (NAN-1429) and is reported in the response.
         let display_type = determine_display_type(&query);
 
+        // Validate the dataset selector up front: reject unknown dataset names
+        // instead of silently falling back to `Logs`.
+        let request_dataset = crate::query::Dataset::parse_optional(request.dataset.as_deref())
+            .map_err(|e| SearchError::SqlValidationError(e.to_string()))?;
+
         // Pre-execution guardrail against unbounded memory (OOM). NAN-5635:
         // cost-based — spillable shapes run, and eventstats/streamstats,
         // dedup, transaction and anomaly on an unfiltered search run when a
@@ -845,7 +850,7 @@ impl SearchService {
         self.admit_oom_risks(
             &query,
             &adjusted_time_range,
-            crate::query::Dataset::from_selector(request.dataset.as_deref().unwrap_or("logs")),
+            request_dataset,
             &query_id,
             scope,
         )
@@ -1109,8 +1114,7 @@ impl SearchService {
         // post-processing fallback would silently pass every entity through
         // the filter and decorate nothing — reject loudly instead.
         if !prevalence_commands.is_empty()
-            && crate::query::Dataset::from_selector(request.dataset.as_deref().unwrap_or("logs"))
-                == crate::query::Dataset::Signals
+            && request_dataset == crate::query::Dataset::Signals
         {
             // NAN-5612: the detections grain has no artifact columns either.
             return Err(SearchError::PrevalenceError(
@@ -1120,8 +1124,7 @@ impl SearchService {
             ));
         }
         if !prevalence_commands.is_empty()
-            && crate::query::Dataset::from_selector(request.dataset.as_deref().unwrap_or("logs"))
-                == crate::query::Dataset::Risk
+            && request_dataset == crate::query::Dataset::Risk
         {
             return Err(SearchError::PrevalenceError(
                 "prevalence operates on log artifacts (hashes, domains, IPs) and is not                  supported on dataset=risk. Query the findings stream instead, e.g.                  `source_type=findings | prevalence ...`"
@@ -1403,10 +1406,8 @@ impl SearchService {
             offset,
         );
 
-        // The dataset this request targets (NAN-1534). Shared by the SQL-gen
-        // block, the histogram spawn, and the field-stats gate below.
-        let request_dataset =
-            crate::query::Dataset::from_selector(request.dataset.as_deref().unwrap_or("logs"));
+        // `request_dataset` was validated up front (above). Shared by the
+        // SQL-gen block, the histogram spawn, and the field-stats gate below.
 
         // NAN-1798 P2: resolve the cached decay-factor + cleared-boundary config
         // whenever this request can reach the derived risk dataset — either
@@ -1563,9 +1564,7 @@ impl SearchService {
             let hist_qid = crate::search::companion_query_id::CompanionQuery::Hist.query_id(&query_id);
             let hist_deny = scope.deny_set().clone();
             // NAN-1557: the timeline reads the same dataset as the results.
-            let histogram_dataset = crate::query::Dataset::from_selector(
-                request.dataset.as_deref().unwrap_or("logs"),
-            );
+            let histogram_dataset = request_dataset;
             Some(tokio::spawn(super::super::request_actor::inherit(async move {
                 match search_service
                     .generate_histogram(

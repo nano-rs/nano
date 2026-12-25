@@ -1525,6 +1525,9 @@ pub async fn search(
         ));
     }
 
+    // ClickHouse guard: `dataset="deviations"` / `"deviation"` is strictly `nano/spool`-only.
+    reject_clickhouse_deviations_dataset(&request.query, request.dataset.as_deref())?;
+
     // NAN-4915: a hand-off must be able to KILL the interactive query it
     // replaces, which needs a known query id. Assign one when the client did
     // not (only for hand-off-eligible requests — other paths are unchanged).
@@ -2229,6 +2232,7 @@ pub async fn explain(
         record_search_query("explain", duration_ms, result.is_ok());
         return Ok(Json(result?));
     }
+    reject_clickhouse_deviations_dataset(&request.query, request.dataset.as_deref())?;
     let start = Instant::now();
     let result = state
         .search
@@ -2424,6 +2428,9 @@ pub async fn fetch_log(
         return Ok(Json(FetchLogResponse { event }));
     }
 
+    if matches!(dataset, nanosiem_core::query::Dataset::Deviations) {
+        return Err(clickhouse_deviations_unsupported_error());
+    }
     let start = Instant::now();
     let result = state
         .search
@@ -2478,6 +2485,9 @@ pub async fn prevalence_artifacts(
     require_search_execute(&auth)?;
     // Carbon-15 P1-6: enforce dataset=signals access gate consistently with /api/search.
     super::require_dataset_access(&auth, request.dataset.as_deref(), &request.query)?;
+    if state.nano_ocsf.is_none() {
+        reject_clickhouse_deviations_dataset(&request.query, request.dataset.as_deref())?;
+    }
     // NAN-1799: the service injects the composed deny-set into the nPL path
     // itself — no more pre-rewrite of request.query here.
     let scope = effective_scope(&auth);
@@ -2603,6 +2613,9 @@ pub async fn field_stats_for_query(
     let scope = effective_scope(&auth);
     let caller_tenant = auth.explicit_tenant_id();
     let query = request.query.clone();
+    if state.nano_ocsf.is_none() {
+        reject_clickhouse_deviations_dataset(&query, request.dataset.as_deref())?;
+    }
 
     let time_range = TimeRangeInput {
         start: request.start,
@@ -2771,6 +2784,9 @@ pub async fn field_values(
     require_search_execute(&auth)?;
     // NAN-5612: dataset=signals also needs detections:view.
     super::require_dataset_access(&auth, request.dataset.as_deref(), &request.query)?;
+    if state.nano_ocsf.is_none() {
+        reject_clickhouse_deviations_dataset(&request.query, request.dataset.as_deref())?;
+    }
     validate_field_values_limit(request.limit)?;
     // NAN-1799: the service injects the composed deny-set into the nPL path
     // itself — no more pre-rewrite of the query here.
@@ -3315,6 +3331,7 @@ pub async fn field_inventory(
         }
         return Ok(Json(inventory));
     }
+    reject_clickhouse_deviations_dataset(&request.query, request.dataset.as_deref())?;
     if let Some(rid) = request.request_id.clone() {
         // NAN-2100: reserve under the CREDENTIAL (see `reserve_query_owner`).
         reserve_query_owner(&state, rid, auth.credential_principal_id()).await?;
@@ -3339,6 +3356,22 @@ pub async fn field_inventory(
 // NAN-2030: the `require_search_execute` gate + its under-scoped-key regression
 // test now live in `handlers/mod.rs` and `handlers/authz_guard.rs` so every
 // handler shares one gate under one contract.
+
+fn clickhouse_deviations_unsupported_error() -> SearchError {
+    SearchError::QueryError(
+        "dataset=deviations is only supported on nano/spool storage (not ClickHouse)".to_string(),
+    )
+}
+
+fn reject_clickhouse_deviations_dataset(
+    query: &str,
+    explicit_dataset: Option<&str>,
+) -> Result<(), SearchError> {
+    if crate::nano_ocsf::adapter::is_deviations_dataset_request(query, explicit_dataset) {
+        return Err(clickhouse_deviations_unsupported_error());
+    }
+    Ok(())
+}
 
 #[cfg(test)]
 mod field_values_endpoint_tests {
@@ -3422,6 +3455,45 @@ mod field_values_endpoint_tests {
         assert!(super::validate_field_values_limit(1_000).is_ok());
         assert!(super::validate_field_values_limit(0).is_err());
         assert!(super::validate_field_values_limit(1_001).is_err());
+    }
+
+    #[test]
+    fn p0_9_all_clickhouse_search_handlers_reject_deviations_and_singular_deviation() {
+        // 1. Helper rejects both plural `deviations` and singular `deviation` (explicit & inline).
+        assert!(super::reject_clickhouse_deviations_dataset("*", Some("deviations")).is_err());
+        assert!(super::reject_clickhouse_deviations_dataset("*", Some("deviation")).is_err());
+        assert!(super::reject_clickhouse_deviations_dataset("dataset=deviations *", None).is_err());
+        assert!(super::reject_clickhouse_deviations_dataset("dataset=deviation *", None).is_err());
+        assert!(super::reject_clickhouse_deviations_dataset("*", Some("logs")).is_ok());
+        assert!(super::reject_clickhouse_deviations_dataset("*", None).is_ok());
+
+        // 2. Structural guard: EVERY ClickHouse-capable handler in `search.rs` MUST guard `deviations`!
+        let src = include_str!("search.rs");
+        let marker = concat!("pub ", "async fn ");
+        for handler in [
+            "search(",
+            "explain(",
+            "fetch_log(",
+            "prevalence_artifacts(",
+            "field_stats_for_query(",
+            "field_values(",
+            "field_inventory(",
+        ] {
+            let start = src
+                .find(&format!("{marker}{handler}"))
+                .unwrap_or_else(|| panic!("handler {handler} not found"));
+            let end = src
+                .match_indices(marker)
+                .map(|(i, _)| i)
+                .find(|&i| i > start)
+                .unwrap_or(src.len());
+            let body = &src[start..end];
+            assert!(
+                body.contains("reject_clickhouse_deviations_dataset")
+                    || body.contains("clickhouse_deviations_unsupported_error"),
+                "ClickHouse handler `{handler}` is missing the dataset=deviations rejection guard!"
+            );
+        }
     }
 }
 

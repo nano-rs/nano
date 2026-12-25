@@ -1045,14 +1045,22 @@ pub fn normalize_prevalence_domain(raw: &str) -> Option<String> {
     let trimmed = raw.trim().trim_end_matches('.');
     if trimmed.is_empty()
         || trimmed.len() > 255
-        || trimmed.bytes().any(|b| b.is_ascii_whitespace())
+        || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f || b.is_ascii_whitespace())
+        || !trimmed.bytes().any(|b| b.is_ascii_alphanumeric())
     {
         return None;
     }
     if trimmed.parse::<std::net::IpAddr>().is_ok() {
         return None;
     }
-    Some(trimmed.to_ascii_lowercase())
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "unknown" | "<unknown>" | "(unknown)" | "none" | "(none)" | "null" | "(null)" | "nil" | "n/a" | "na" | "undefined" | "localhost"
+    ) {
+        return None;
+    }
+    Some(lower)
 }
 
 /// Fold a normalized domain name to its eTLD+1 registered domain using the compiled Public Suffix
@@ -1345,6 +1353,112 @@ pub struct SegmentPrevalenceSidecar {
     pub observations: Vec<PrevalenceObservation>,
 }
 
+/// Default rarity threshold (`host_count < rarity_threshold`) used when no persisted
+/// admin setting has overridden the engine's runtime configuration.
+pub const DEFAULT_PREVALENCE_RARITY_THRESHOLD: u32 = 5;
+
+/// Runtime tracking toggles gating query-time prevalence lookups per entity family.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrevalenceTrackingFlags {
+    pub hash: bool,
+    pub domain: bool,
+    pub ip: bool,
+}
+
+impl Default for PrevalenceTrackingFlags {
+    fn default() -> Self {
+        Self::ALL
+    }
+}
+
+impl PrevalenceTrackingFlags {
+    pub const ALL: Self = Self {
+        hash: true,
+        domain: true,
+        ip: true,
+    };
+
+    #[inline]
+    pub const fn new(hash: bool, domain: bool, ip: bool) -> Self {
+        Self { hash, domain, ip }
+    }
+
+    #[inline]
+    pub const fn allows_kind(self, kind: PrevalenceEntityKind) -> bool {
+        match kind {
+            PrevalenceEntityKind::FileHash => self.hash,
+            PrevalenceEntityKind::Domain | PrevalenceEntityKind::RegisteredDomain => self.domain,
+            PrevalenceEntityKind::DestIp
+            | PrevalenceEntityKind::SrcIp
+            | PrevalenceEntityKind::WebSrcIp => self.ip,
+            PrevalenceEntityKind::ProcessName | PrevalenceEntityKind::ParentChildProcess => true,
+        }
+    }
+}
+
+/// Runtime query-time prevalence settings (`rarity_threshold` + per-family tracking toggles).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrevalenceRuntimeSettings {
+    /// Strict upper bound (`host_count < rarity_threshold`) classifying an artifact as rare.
+    pub rarity_threshold: u32,
+    /// Per-entity-family tracking toggles (`hash`, `domain`, `ip`).
+    pub tracking: PrevalenceTrackingFlags,
+}
+
+impl Default for PrevalenceRuntimeSettings {
+    fn default() -> Self {
+        Self {
+            rarity_threshold: DEFAULT_PREVALENCE_RARITY_THRESHOLD,
+            tracking: PrevalenceTrackingFlags::ALL,
+        }
+    }
+}
+
+impl PrevalenceRuntimeSettings {
+    #[inline]
+    pub const fn new(rarity_threshold: u32, tracking: PrevalenceTrackingFlags) -> Self {
+        let threshold = if rarity_threshold == 0 {
+            1
+        } else {
+            rarity_threshold
+        };
+        Self {
+            rarity_threshold: threshold,
+            tracking,
+        }
+    }
+
+    /// Pack into a single `u64` for wait-free atomic snapshots without torn reads between
+    /// `rarity_threshold` and the tracking toggle bits.
+    #[inline]
+    pub const fn pack(self) -> u64 {
+        let threshold = if self.rarity_threshold == 0 {
+            1
+        } else {
+            self.rarity_threshold
+        };
+        (threshold as u64)
+            | ((self.tracking.hash as u64) << 32)
+            | ((self.tracking.domain as u64) << 33)
+            | ((self.tracking.ip as u64) << 34)
+    }
+
+    /// Unpack from the compact atomic `u64` representation.
+    #[inline]
+    pub const fn unpack(bits: u64) -> Self {
+        let raw_threshold = (bits & 0xFFFF_FFFF) as u32;
+        let threshold = if raw_threshold == 0 { 1 } else { raw_threshold };
+        Self {
+            rarity_threshold: threshold,
+            tracking: PrevalenceTrackingFlags {
+                hash: (bits & (1u64 << 32)) != 0,
+                domain: (bits & (1u64 << 33)) != 0,
+                ip: (bits & (1u64 << 34)) != 0,
+            },
+        }
+    }
+}
+
 /// One entity's fleet-wide prevalence entry in an immutable `PrevalenceSnapshot`.
 /// Exact for rare entities (`host_count <= 16`, `is_exact = true`), HyperLogLog sketch above 16.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1357,13 +1471,32 @@ pub struct PrevalenceRecord {
 }
 
 impl PrevalenceRecord {
-    pub fn rarity_label(&self) -> &'static str {
-        match self.host_count {
-            0..=1 => "novel",
-            2..=5 => "rare",
-            6..=16 => "uncommon",
-            _ => "common",
+    /// Classify a host count against `rarity_threshold` using the strict `< rarity_threshold`
+    /// rarity bound shared across NanoSIEM (`is_rare == (host_count < rarity_threshold)`).
+    #[inline]
+    pub fn rarity_label_for_host_count(host_count: u32, rarity_threshold: u32) -> &'static str {
+        let threshold = rarity_threshold.max(1);
+        if host_count <= 1 {
+            "novel"
+        } else if host_count < threshold {
+            "rare"
+        } else if host_count <= threshold.saturating_mul(3).max(16) {
+            "uncommon"
+        } else {
+            "common"
         }
+    }
+
+    /// Classify this record's `host_count` against the configured `rarity_threshold`.
+    #[inline]
+    pub fn rarity_label_for_threshold(&self, rarity_threshold: u32) -> &'static str {
+        Self::rarity_label_for_host_count(self.host_count, rarity_threshold)
+    }
+
+    /// Backward-compatible classification using [`DEFAULT_PREVALENCE_RARITY_THRESHOLD`].
+    #[inline]
+    pub fn rarity_label(&self) -> &'static str {
+        self.rarity_label_for_threshold(DEFAULT_PREVALENCE_RARITY_THRESHOLD)
     }
 }
 
@@ -2469,6 +2602,63 @@ mod tests {
         assert_eq!(
             extract_web_src_ip(missing_src.as_object().unwrap()).as_deref(),
             Some("203.0.113.77")
+        );
+    }
+
+    #[test]
+    fn normalize_prevalence_domain_rejects_sysmon_dash_and_placeholders() {
+        for bad in ["", "-", "--", "unknown", "(none)", "null", "N/A", "localhost", "10.0.0.1", "bad\x00host"] {
+            assert_eq!(
+                normalize_prevalence_domain(bad),
+                None,
+                "expected None for placeholder/non-domain {bad:?}"
+            );
+        }
+        assert_eq!(
+            normalize_prevalence_domain("API.Example.COM.").as_deref(),
+            Some("api.example.com")
+        );
+    }
+
+    #[test]
+    fn prevalence_rarity_label_for_threshold_and_tracking_flags_roundtrip() {
+        let rec7 = PrevalenceRecord {
+            host_count: 7,
+            is_exact: true,
+            first_seen_ms: 1_000,
+            last_seen_ms: 2_000,
+            event_count: 14,
+        };
+        assert_eq!(rec7.rarity_label_for_threshold(3), "uncommon");
+        assert_eq!(rec7.rarity_label_for_threshold(7), "uncommon");
+        assert_eq!(rec7.rarity_label_for_threshold(8), "rare");
+        assert_eq!(rec7.rarity_label_for_threshold(10), "rare");
+
+        assert_eq!(PrevalenceRecord::rarity_label_for_host_count(0, 3), "novel");
+        assert_eq!(PrevalenceRecord::rarity_label_for_host_count(1, 3), "novel");
+        assert_eq!(PrevalenceRecord::rarity_label_for_host_count(2, 3), "rare");
+        assert_eq!(PrevalenceRecord::rarity_label_for_host_count(3, 3), "uncommon");
+        assert_eq!(PrevalenceRecord::rarity_label_for_host_count(16, 3), "uncommon");
+        assert_eq!(PrevalenceRecord::rarity_label_for_host_count(17, 3), "common");
+        assert_eq!(PrevalenceRecord::rarity_label_for_host_count(30, 10), "uncommon");
+        assert_eq!(PrevalenceRecord::rarity_label_for_host_count(31, 10), "common");
+
+        let flags = PrevalenceTrackingFlags::new(true, false, true);
+        assert!(flags.allows_kind(PrevalenceEntityKind::FileHash));
+        assert!(!flags.allows_kind(PrevalenceEntityKind::Domain));
+        assert!(!flags.allows_kind(PrevalenceEntityKind::RegisteredDomain));
+        assert!(flags.allows_kind(PrevalenceEntityKind::DestIp));
+        assert!(flags.allows_kind(PrevalenceEntityKind::SrcIp));
+        assert!(flags.allows_kind(PrevalenceEntityKind::WebSrcIp));
+        assert!(flags.allows_kind(PrevalenceEntityKind::ProcessName));
+        assert!(flags.allows_kind(PrevalenceEntityKind::ParentChildProcess));
+
+        let rt = PrevalenceRuntimeSettings::new(10, flags);
+        assert_eq!(PrevalenceRuntimeSettings::unpack(rt.pack()), rt);
+        // Zero threshold clamps safely to 1.
+        assert_eq!(
+            PrevalenceRuntimeSettings::new(0, PrevalenceTrackingFlags::ALL).rarity_threshold,
+            1
         );
     }
 }

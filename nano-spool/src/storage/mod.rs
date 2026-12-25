@@ -9,6 +9,8 @@
 //! - Dual `BinaryFuse8` + segment-level `BinaryFuse16` filters (field-agnostic raw tokens w/ 0% `>40B` drop + targeted trigrams)
 //! - Scale-ready Metadata/Filter Packfiles (`OCSFPK02`: separated raw-token/trigram regions + `(day/week, class_uid)` support)
 
+pub mod behavior_definitions;
+pub mod behavior_ledger;
 pub mod catalog;
 pub mod dremel;
 pub mod entity_directory;
@@ -229,6 +231,34 @@ pub enum StorageError {
 pub type Result<T> = std::result::Result<T, StorageError>;
 
 // Re-export primary public types at `crate::storage::*` for ergonomic imports.
+pub use behavior_definitions::{
+    format_custom_subject_namespace, is_valid_slug, parse_custom_subject_namespace,
+    resolve_builtin_relation, strip_custom_subject_namespace, BaselineDefinitionsSyncResponse,
+    BaselineDefinitionsValidationError, BuiltinRelationOverride, BuiltinRelationOverrideState,
+    CompiledBaselineDefinitions, CompiledCustomBaselineDef, CompiledFieldPath,
+    CompiledTenantDefinitions, CustomBaselineDefinitionWire, CustomBaselineLimitsWire,
+    CustomBaselineMatchWire, CustomBaselineMetricWire, CustomBaselineMode,
+    CustomBaselineObjectWire, CustomBaselineSpecWire, CustomBaselineSubjectWire,
+    CustomBaselineThresholdsWire, CustomBaselineWhereClauseWire, CustomDefScoringMeta,
+    CustomExtractedObservation, NormalizerKind, RejectedBaselineDefinition,
+    SpoolBaselineDefinitionsPayload, TenantBaselineDefinitionsPayload,
+    MAX_ACTIVE_DEFINITIONS_PER_TENANT,
+};
+pub use behavior_ledger::{
+    build_behavior_delta_from_records, build_behavior_delta_from_records_with_defs,
+    decode_behavior_delta_zstd, encode_behavior_delta_chunks_zstd, encode_behavior_delta_zstd,
+    next_deviation_uid_seq, persist_local_behavior_delta,
+    persist_local_behavior_delta_chunks_with_cap, replay_local_behavior_deltas,
+    sync_behavior_ledger_from_store, upload_behavior_ledger_chunked, BehaviorDeltaAccumulator,
+    BehaviorEdgeKey, BehaviorEdgeRecord, BehaviorLedgerConfig, BehaviorLedgerDiskIndex,
+    BehaviorLedgerDiskManifest, BehaviorLedgerHandle, BehaviorLedgerReducer,
+    BehaviorLedgerSyncLoop, BehaviorRelation, BehaviorSpillDir, CustomCardinalityDelta,
+    CustomCategoricalDelta, CustomRateDelta, CustomVolumeDelta, DeviationRecord,
+    EntityBaselineSummary, HostRoutesBaselineSummary, LearnOnlyResponse, MergedBehaviorEdge,
+    SegmentBehaviorDelta, BEHAVIOR_DELTA_MAGIC, BEHAVIOR_LEDGER_FILE_NAME, BEHAVIOR_LEDGER_MAGIC,
+    DEVIATION_BASELINE_VERSION, DEVIATION_CLASS_UID, MAX_ENCODED_DELTA_RAW_BYTES,
+    QUOTA_SUPPRESSION_OBJECT_PREFIX,
+};
 pub use dremel::{
     ArrayStructStripe, ColumnData, ColumnDtype, PresenceBitmap, StripeBatch, UNMAPPED_TAIL_COLUMN,
     UNMAPPED_TAIL_SPILLED_ROOT_KEY,
@@ -336,21 +366,35 @@ pub(crate) fn zstd_decompress_with_dict_bounded(
     Ok(decompressor.decompress(compressed, expected_len)?)
 }
 
-/// Bounded streaming Zstd decompression (for footers & headers without a trusted uncompressed size).
-pub(crate) fn zstd_decode_stream_bounded(compressed: &[u8], max_bytes: usize) -> Result<Vec<u8>> {
+/// Bounded streaming Zstd decompression honoring an explicit caller-supplied ceiling
+/// `max_bytes` (NOT clamped to `MAX_DECOMPRESSED_CHUNK_BYTES`), used by behavior-delta
+/// (`MAX_DECOMPRESSED_DELTA_BYTES`, 128 MiB) and other callers with explicit higher ceilings.
+pub(crate) fn zstd_decode_stream_with_cap(compressed: &[u8], max_bytes: usize) -> Result<Vec<u8>> {
     use std::io::Read;
-    let cap = max_bytes.min(MAX_DECOMPRESSED_CHUNK_BYTES);
     let decoder = zstd::stream::read::Decoder::new(compressed)?;
-    let mut limited = decoder.take((cap as u64).saturating_add(1));
-    let mut out = Vec::with_capacity(compressed.len().saturating_mul(3).min(cap));
+    let mut limited = decoder.take((max_bytes as u64).saturating_add(1));
+    // Cap upfront pre-allocation at 16 MiB so large decode caps never over-allocate on small frames.
+    let init_cap = compressed
+        .len()
+        .saturating_mul(3)
+        .min(max_bytes)
+        .min(16 * 1024 * 1024);
+    let mut out = Vec::with_capacity(init_cap);
     limited.read_to_end(&mut out)?;
-    if out.len() > cap {
+    if out.len() > max_bytes {
         return Err(StorageError::Corrupt {
             kind: "Zstd",
-            detail: format!("decompressed stream exceeded safety cap of {cap} bytes"),
+            detail: format!("decompressed stream exceeded safety cap of {max_bytes} bytes"),
         });
     }
     Ok(out)
+}
+
+/// Bounded streaming Zstd decompression (for footers & headers without a trusted uncompressed size,
+/// strictly capped at `MAX_DECOMPRESSED_CHUNK_BYTES` = 64 MiB).
+pub(crate) fn zstd_decode_stream_bounded(compressed: &[u8], max_bytes: usize) -> Result<Vec<u8>> {
+    let cap = max_bytes.min(MAX_DECOMPRESSED_CHUNK_BYTES);
+    zstd_decode_stream_with_cap(compressed, cap)
 }
 
 const SHA256_K: [u32; 64] = [

@@ -36,7 +36,7 @@
 //!    deployments.
 
 use sqlx::migrate::Migrator;
-use sqlx::PgPool;
+use sqlx::{PgPool, SqlSafeStr};
 use std::collections::HashMap;
 use thiserror::Error;
 use tracing::{info, warn};
@@ -713,6 +713,42 @@ async fn diagnose_stuck_snapshot(pool: &PgPool, backend_pid: i32) -> String {
     parts.join("; ")
 }
 
+/// Rewrite historical enterprise overlay migrations in memory before execution
+/// so converting an existing open-core database (already past core migration
+/// `430`, which widens `marketplace_catalog_execution_backend_check` to all six
+/// backends including `'lookup'` and `'bulk_feed'`) to enterprise does not fail
+/// when unapplied overlay migrations `9000049` and `9000095` re-add narrower
+/// `CHECK` constraints before `9000192` re-widens the constraint.
+///
+/// The committed `.sql` files in `migrations/postgres-enterprise/` remain
+/// untouched and each `Migration`'s original SHA-384 `checksum` is preserved
+/// byte-for-byte so already-migrated enterprise databases and serving-process
+/// `ensure_migrator_is_current` checks continue to match.
+pub fn patch_enterprise_overlay_migrator(migrator: &mut Migrator) {
+    const SUPERSET_EXECUTION_BACKEND_CHECK: &str =
+        "CHECK (execution_backend IN ('deno', 'native', 'identity', 'collector', 'lookup', 'bulk_feed'));";
+    const NARROW_9000049_CHECK: &str =
+        "CHECK (execution_backend IN ('deno', 'native', 'identity', 'collector'));";
+    const NARROW_9000095_CHECK: &str =
+        "CHECK (execution_backend IN ('deno', 'native', 'identity', 'collector', 'lookup'));";
+
+    for migration in migrator.migrations.to_mut().iter_mut() {
+        let needle = match migration.version {
+            9000049 => NARROW_9000049_CHECK,
+            9000095 => NARROW_9000095_CHECK,
+            _ => continue,
+        };
+        let sql = migration.sql.as_str();
+        if sql.contains(needle) {
+            let rewritten = sql.replacen(needle, SUPERSET_EXECUTION_BACKEND_CHECK, 1);
+            // SAFETY: `rewritten` is derived solely from the compile-time
+            // embedded migration SQL with a static CHECK clause replacement.
+            // `migration.checksum` is deliberately left untouched.
+            migration.sql = sqlx::AssertSqlSafe(rewritten).into_sql_str();
+        }
+    }
+}
+
 /// Run open-tier PostgreSQL migrations.
 ///
 /// Decides between the legacy path (today's behavior) and the fresh-init
@@ -1290,5 +1326,73 @@ mod tests {
              {restored:?}. Remove them from ENTERPRISE_TABLES in \
              tools/nan749_split_open_overlay.py."
         );
+    }
+
+    #[test]
+    fn patch_enterprise_overlay_migrator_widens_9000049_and_9000095_preserving_checksums() {
+        use sqlx::migrate::{Migration, MigrationType};
+
+        let sql_49 = "ALTER TABLE marketplace_catalog\n\
+            DROP CONSTRAINT IF EXISTS marketplace_catalog_execution_backend_check;\n\
+            ALTER TABLE marketplace_catalog\n\
+            ADD CONSTRAINT marketplace_catalog_execution_backend_check\n\
+            CHECK (execution_backend IN ('deno', 'native', 'identity', 'collector'));";
+        let sql_50 = "CREATE TABLE IF NOT EXISTS untouched_table (id UUID PRIMARY KEY);";
+        let sql_95 = "ALTER TABLE marketplace_catalog\n\
+            DROP CONSTRAINT IF EXISTS marketplace_catalog_execution_backend_check;\n\
+            ALTER TABLE marketplace_catalog\n\
+            ADD CONSTRAINT marketplace_catalog_execution_backend_check\n\
+            CHECK (execution_backend IN ('deno', 'native', 'identity', 'collector', 'lookup'));";
+
+        let orig_49 = Migration::new(
+            9000049,
+            "integration instances".into(),
+            MigrationType::Simple,
+            sql_49.into_sql_str(),
+            false,
+        );
+        let orig_50 = Migration::new(
+            9000050,
+            "untouched overlay".into(),
+            MigrationType::Simple,
+            sql_50.into_sql_str(),
+            false,
+        );
+        let orig_95 = Migration::new(
+            9000095,
+            "marketplace lookup backend".into(),
+            MigrationType::Simple,
+            sql_95.into_sql_str(),
+            false,
+        );
+
+        let expected_49_checksum = orig_49.checksum.clone();
+        let expected_50_checksum = orig_50.checksum.clone();
+        let expected_95_checksum = orig_95.checksum.clone();
+
+        let mut migrator = Migrator::with_migrations(vec![orig_49, orig_50, orig_95]);
+        patch_enterprise_overlay_migrator(&mut migrator);
+
+        let superset = "CHECK (execution_backend IN ('deno', 'native', 'identity', 'collector', 'lookup', 'bulk_feed'));";
+
+        let m49 = migrator.iter().find(|m| m.version == 9000049).unwrap();
+        assert_eq!(m49.checksum, expected_49_checksum, "9000049 checksum must remain untouched");
+        assert!(m49.sql.as_str().contains(superset), "9000049 SQL must emit 6-value superset");
+        assert!(
+            !m49.sql.as_str().contains("('deno', 'native', 'identity', 'collector');"),
+            "9000049 SQL must no longer narrow execution_backend"
+        );
+
+        let m95 = migrator.iter().find(|m| m.version == 9000095).unwrap();
+        assert_eq!(m95.checksum, expected_95_checksum, "9000095 checksum must remain untouched");
+        assert!(m95.sql.as_str().contains(superset), "9000095 SQL must emit 6-value superset");
+        assert!(
+            !m95.sql.as_str().contains("('deno', 'native', 'identity', 'collector', 'lookup');"),
+            "9000095 SQL must no longer narrow execution_backend"
+        );
+
+        let m50 = migrator.iter().find(|m| m.version == 9000050).unwrap();
+        assert_eq!(m50.checksum, expected_50_checksum, "untouched checksum must remain untouched");
+        assert_eq!(m50.sql.as_str(), sql_50, "untouched migration SQL must remain byte-for-byte identical");
     }
 }

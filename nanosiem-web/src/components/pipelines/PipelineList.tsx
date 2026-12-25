@@ -26,6 +26,7 @@ export function PipelineList({ pipelines, loading, error, canCreate, onCreate, o
     <section className="flex h-full min-h-0 flex-col text-foreground">
       <PipelinePageHeader
         title={<Term id="pipeline">Pipelines</Term>}
+        description="Build, preview, and deploy OCSF transformation pipelines for each log source."
         meta={
           <>
             <span>{pipelines.length} sources</span>

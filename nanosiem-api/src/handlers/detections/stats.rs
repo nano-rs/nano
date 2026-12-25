@@ -1142,7 +1142,8 @@ async fn trigger_detection_nano_ocsf(
         &resolved_query,
     )?;
 
-    let effective_dataset = Dataset::from_selector(resolved_dataset.as_deref().unwrap_or("logs"));
+    let effective_dataset = Dataset::parse_optional(resolved_dataset.as_deref())
+        .map_err(|e| ApiError::ValidationError(e.to_string()))?;
     if effective_dataset == Dataset::Risk {
         if let Ok(parsed) = parse_query(&resolved_query) {
             if contains_risk_command(&parsed) {
@@ -1524,6 +1525,7 @@ mod nano_trigger_tests {
             source_repo_url: None,
             kind: "standard".to_string(),
             alert_cooldown_minutes: None,
+            baseline_version: None,
             consecutive_failures: 0,
             failing_since: None,
             last_error: None,
@@ -1624,6 +1626,7 @@ mod nano_trigger_tests {
             source_repo_url: None,
             kind: "standard".to_string(),
             alert_cooldown_minutes: None,
+            baseline_version: None,
             consecutive_failures: 0,
             failing_since: None,
             last_error: None,

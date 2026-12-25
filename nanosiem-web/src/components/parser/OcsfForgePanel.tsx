@@ -56,6 +56,7 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
 import { Input } from '@/components/ui/input';
+import { SectionLabel } from '@/components/ui/section-label';
 import { Term } from '@/components/ui/term';
 import { useAuth } from '@/contexts/AuthContext';
 import { useToast } from '@/hooks/use-toast';
@@ -119,9 +120,9 @@ function GatePill({ label, ok }: { label: string; ok: boolean }) {
   return (
     <span
       className={cn(
-        'inline-flex items-center gap-1 px-1.5 py-0.5 rounded border font-mono text-[10px] tabular-nums',
+        'inline-flex items-center gap-1 px-1.5 py-0.5 rounded-sm border text-[10.5px] font-medium tabular-nums',
         ok
-          ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border-emerald-500/25'
+          ? 'bg-success/10 text-success border-success/25'
           : 'bg-destructive/10 text-destructive border-destructive/30',
       )}
     >
@@ -150,13 +151,13 @@ function compactModelDetail(detail: string): string {
 
 function VerificationStrip({ report }: { report: ForgeVerificationReport }) {
   return (
-    <div className="space-y-2 rounded-md border border-border bg-background/60 p-2.5" data-testid="forge-verification-strip">
+    <div className="space-y-2 border-t border-border pt-2.5" data-testid="forge-verification-strip">
       <div className="flex flex-wrap items-center gap-1.5">
         <span
           className={cn(
-            'font-mono text-[10px] font-semibold uppercase tracking-[0.08em] px-1.5 py-0.5 rounded border',
+            'text-[10.5px] font-semibold px-1.5 py-0.5 rounded-sm border',
             report.passed
-              ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border-emerald-500/25'
+              ? 'bg-success/10 text-success border-success/25'
               : 'bg-destructive/10 text-destructive border-destructive/30',
           )}
         >
@@ -168,25 +169,25 @@ function VerificationStrip({ report }: { report: ForgeVerificationReport }) {
         <GatePill label="Linter" ok={report.gate4_linter_ok} />
         <GatePill label="Coverage" ok={report.gate5_coverage_ok} />
       </div>
-      <div className="flex flex-wrap items-center gap-x-4 gap-y-1 font-mono text-[10.5px] text-muted-foreground tabular-nums">
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-muted-foreground tabular-nums">
         <span>
-          parsed <strong className="text-foreground">{report.samples_parsed_ok}/{report.samples_tested}</strong>
+          parsed <strong className="font-mono text-foreground">{report.samples_parsed_ok}/{report.samples_tested}</strong>
         </span>
         <span>
-          entity coverage <strong className="text-foreground">{pct(report.entity_coverage_score)}</strong>
+          entity coverage <strong className="font-mono text-foreground">{pct(report.entity_coverage_score)}</strong>
         </span>
         <span>
-          unmapped <strong className="text-foreground">{pct(report.unmapped_ratio)}</strong>
+          unmapped <strong className="font-mono text-foreground">{pct(report.unmapped_ratio)}</strong>
         </span>
         <span>
-          compile <strong className="text-foreground">{report.compile_us} µs</strong>
+          compile <strong className="font-mono text-foreground">{report.compile_us} µs</strong>
         </span>
       </div>
       {report.errors.length > 0 && (
         <ul className="space-y-1 pt-1 border-t border-border/60">
           {report.errors.map((err, i) => (
             <li key={`${err.code}-${i}`} className="font-mono text-[10.5px] text-destructive leading-snug">
-              [{err.gate} · {err.code}] {err.attribute_path ? `${err.attribute_path}: ` : ''}
+              [{err.gate} / {err.code}] {err.attribute_path ? `${err.attribute_path}: ` : ''}
               {err.message}
               {err.suggestion ? ` — ${err.suggestion}` : ''}
             </li>
@@ -467,7 +468,7 @@ export function OcsfForgePanel({ initialSourceHint, initialSamples }: OcsfForgeP
       if (!opts.silent) {
         toast({
           title: res.passed ? `Checks passed (${res.parser_name})` : `Checks failed (${res.parser_name})`,
-          description: `Goldens ${res.golden_passed}/${res.golden_total} · OCSF ${res.ocsf_version}`,
+          description: `Goldens ${res.golden_passed}/${res.golden_total}, OCSF ${res.ocsf_version}`,
           variant: res.passed ? 'default' : 'destructive',
         });
       }
@@ -536,7 +537,7 @@ export function OcsfForgePanel({ initialSourceHint, initialSamples }: OcsfForgeP
             : `Repair blocked — v1 kept live`,
         description:
           res.blocked_reason ||
-          `Goldens ${res.golden_passed}/${res.golden_total}${res.promoted_v2 ? ` · hot-swap ${res.hotswap_us} µs` : ''}`,
+          `Goldens ${res.golden_passed}/${res.golden_total}${res.promoted_v2 ? ` (hot-swap ${res.hotswap_us} µs)` : ''}`,
         variant: res.promotion_allowed ? 'default' : 'destructive',
       });
     },
@@ -798,15 +799,15 @@ export function OcsfForgePanel({ initialSourceHint, initialSamples }: OcsfForgeP
   return (
     <div className="flex-1 min-h-0 overflow-y-auto px-5 py-4 space-y-5" data-testid="ocsf-forge-panel">
       {/* Header & Active Provider Strip */}
-      <section className="rounded-md border border-border bg-card/40 p-3.5 space-y-3">
+      <section className="space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2.5 min-w-0">
             <Hammer className="w-4 h-4 text-primary shrink-0" strokeWidth={1.5} />
             <div className="min-w-0">
               <div className="flex items-center gap-2 flex-wrap">
-                <h2 className="text-[13.5px] font-semibold text-foreground">etch · Auto-Parser &amp; Drift Repair</h2>
+                <h2 className="text-[13px] font-semibold text-foreground">etch · Auto-Parser &amp; Drift Repair</h2>
                 {status && (
-                  <span className="font-mono text-[10px] px-1.5 py-0.5 rounded border border-border bg-background text-muted-foreground">
+                  <span className="font-mono text-[10.5px] text-muted-foreground">
                     OCSF {status.ocsf_version}
                   </span>
                 )}
@@ -820,10 +821,10 @@ export function OcsfForgePanel({ initialSourceHint, initialSamples }: OcsfForgeP
             {providerSummary && (
               <div
                 className={cn(
-                  'inline-flex items-center gap-1.5 px-2 py-1 rounded border font-mono text-[10.5px]',
+                  'inline-flex items-center gap-1.5 px-2 py-1 rounded-sm border text-[11px]',
                   providerSummary.isOffline
                     ? 'border-border bg-background text-muted-foreground'
-                    : 'border-emerald-500/25 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400',
+                    : 'border-success/25 bg-success/10 text-success',
                 )}
                 data-testid="forge-active-provider"
                 title={providerSummary.detail}
@@ -839,7 +840,7 @@ export function OcsfForgePanel({ initialSourceHint, initialSamples }: OcsfForgeP
                   />
                 )}
                 <span>{providerSummary.modeLabel}:</span>
-                <strong className="font-semibold">{compactModelDetail(providerSummary.detail)}</strong>
+                <strong className="font-mono text-[10.5px] font-semibold">{compactModelDetail(providerSummary.detail)}</strong>
               </div>
             )}
             {status?.auto_heal && (
@@ -852,9 +853,9 @@ export function OcsfForgePanel({ initialSourceHint, initialSamples }: OcsfForgeP
                     : 'nano/etch auto-heal is disabled. Click to enable in Settings.'
                 }
                 className={cn(
-                  'inline-flex items-center gap-1.5 rounded border px-2 py-1 text-[10.5px] font-mono transition-colors hover:opacity-90',
+                  'inline-flex items-center gap-1.5 rounded-sm border px-2 py-1 text-[11px] transition-colors hover:opacity-90',
                   status.auto_heal.effective_enabled
-                    ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                    ? 'border-success/35 bg-success/10 text-success'
                     : 'border-border bg-muted/40 text-muted-foreground',
                 )}
               >
@@ -868,7 +869,7 @@ export function OcsfForgePanel({ initialSourceHint, initialSamples }: OcsfForgeP
               type="button"
               size="sm"
               variant="outline"
-              className="h-7 text-[11px] font-mono"
+              className="h-7 text-[11px]"
               onClick={() => void statusQuery.refetch()}
               disabled={statusQuery.isFetching}
             >
@@ -886,55 +887,59 @@ export function OcsfForgePanel({ initialSourceHint, initialSamples }: OcsfForgeP
         )}
 
         {statusQuery.error && (
-          <div role="alert" className="rounded border border-destructive/40 bg-destructive/5 px-3 py-2 text-[11.5px] text-destructive">
+          <div role="alert" className="rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-[11.5px] text-destructive">
             {(statusQuery.error as Error).message || 'Failed to load etch status.'}
           </div>
         )}
 
         {status && (
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 pt-1" data-testid="forge-kpi-grid">
-            <div className="rounded border border-border bg-background/60 px-2.5 py-2">
-              <div className="font-mono text-[10px] uppercase tracking-[0.08em] text-muted-foreground">Quarantined</div>
+          <div
+            className="grid grid-cols-2 sm:grid-cols-4 divide-y sm:divide-y-0 sm:divide-x divide-border rounded-md border border-border bg-card/40"
+            data-testid="forge-kpi-grid"
+          >
+            <div className="px-3 py-2.5">
+              <SectionLabel as="div">Quarantined</SectionLabel>
               <div className="font-mono text-[14px] font-semibold tabular-nums text-foreground mt-0.5">
                 {status.quarantined_fingerprints.toLocaleString()}
-                <span className="text-[10.5px] font-normal text-muted-foreground ml-1">fingerprints</span>
+                <span className="font-sans text-[11px] font-normal text-muted-foreground ml-1">fingerprints</span>
               </div>
-              <div className="font-mono text-[10px] text-muted-foreground tabular-nums">
+              <div className="text-[10.5px] text-muted-foreground tabular-nums">
                 {status.quarantined_events.toLocaleString()} events held
               </div>
             </div>
-            <div className="rounded border border-border bg-background/60 px-2.5 py-2">
-              <div className="font-mono text-[10px] uppercase tracking-[0.08em] text-muted-foreground">Auto-Forged</div>
+            <div className="px-3 py-2.5">
+              <SectionLabel as="div">Auto-forged</SectionLabel>
               <div className="font-mono text-[14px] font-semibold tabular-nums text-foreground mt-0.5">
                 {unifiedParsers.length.toLocaleString()}
               </div>
-              <div className="font-mono text-[10px] text-muted-foreground tabular-nums">
-                {status.total_parsers_loaded.toLocaleString()} total · gen {status.registry_generation}
+              <div className="flex flex-wrap items-center gap-x-2 text-[10.5px] text-muted-foreground tabular-nums">
+                <span>{status.total_parsers_loaded.toLocaleString()} total</span>
+                <span className="font-mono">gen {status.registry_generation}</span>
               </div>
             </div>
-            <div className="rounded border border-border bg-background/60 px-2.5 py-2">
-              <div className="font-mono text-[10px] uppercase tracking-[0.08em] text-muted-foreground">Drift Alerts</div>
+            <div className="px-3 py-2.5">
+              <SectionLabel as="div">Drift alerts</SectionLabel>
               <div
                 className={cn(
                   'font-mono text-[14px] font-semibold tabular-nums mt-0.5',
-                  driftedSnapshots.length > 0 ? 'text-amber-700 dark:text-amber-400' : 'text-emerald-700 dark:text-emerald-400',
+                  driftedSnapshots.length > 0 ? 'text-warning' : 'text-success',
                 )}
               >
                 {driftedSnapshots.length}
               </div>
-              <div className="font-mono text-[10px] text-muted-foreground tabular-nums">
+              <div className="text-[10.5px] text-muted-foreground tabular-nums">
                 {status.drift_telemetry.length} tracked parser{status.drift_telemetry.length === 1 ? '' : 's'}
               </div>
             </div>
-            <div className="rounded border border-border bg-background/60 px-2.5 py-2">
-              <div className="font-mono text-[10px] uppercase tracking-[0.08em] text-muted-foreground">Execution Mode</div>
-              <div className="font-mono text-[13px] font-semibold text-foreground mt-0.5 truncate">
+            <div className="px-3 py-2.5">
+              <SectionLabel as="div">Execution mode</SectionLabel>
+              <div className="text-[13px] font-semibold text-foreground mt-0.5 truncate">
                 {status.mode === 'in_process' ? 'In-process' : 'Live ingest proxy'}
               </div>
-              <div className="font-mono text-[10px] text-muted-foreground truncate" title={status.auto_parsers_dir ?? undefined}>
+              <div className="text-[10.5px] text-muted-foreground truncate tabular-nums" title={status.auto_parsers_dir ?? undefined}>
                 {status.ingest_nodes_configured && status.ingest_nodes_configured > 0
                   ? `${status.ingest_nodes_healthy ?? 0}/${status.ingest_nodes_configured} ingest nodes`
-                  : 'local runtime'}
+                  : 'Local runtime'}
               </div>
             </div>
           </div>
@@ -946,16 +951,16 @@ export function OcsfForgePanel({ initialSourceHint, initialSamples }: OcsfForgeP
         <section className="rounded-md border border-border bg-card/30 overflow-hidden" data-testid="forge-quarantine-table">
           <div className="px-3.5 py-2 border-b border-border flex items-center justify-between gap-2">
             <div className="flex items-center gap-2">
-              <ShieldAlert className="w-3.5 h-3.5 text-amber-700 dark:text-amber-400" strokeWidth={1.5} />
+              <ShieldAlert className="w-3.5 h-3.5 text-warning" strokeWidth={1.5} />
               <span className="text-[12px] font-medium text-foreground">Quarantined fingerprints</span>
               <span className="font-mono text-[10.5px] text-muted-foreground tabular-nums">{quarantinedEntries.length}</span>
             </div>
-            <span className="font-mono text-[10px] text-muted-foreground">Load samples or 1-click Forge directly</span>
+            <span className="text-[11px] text-muted-foreground">Load samples or 1-click Forge directly</span>
           </div>
           <div className="overflow-x-auto">
             <table className="w-full text-[11.5px] tabular-nums">
               <thead>
-                <tr className="border-b border-border bg-card/60 text-left font-mono text-[10px] uppercase tracking-wider text-muted-foreground">
+                <tr className="border-b border-border bg-card/60 text-left text-[11px] text-muted-foreground">
                   <th className="py-1.5 px-3 font-medium">Fingerprint</th>
                   <th className="py-1.5 px-3 font-medium">Tenant</th>
                   <th className="py-1.5 px-3 font-medium text-right">Events</th>
@@ -978,7 +983,7 @@ export function OcsfForgePanel({ initialSourceHint, initialSamples }: OcsfForgeP
                           type="button"
                           size="sm"
                           variant="outline"
-                          className="h-6 text-[10.5px] font-mono"
+                          className="h-6 text-[11px]"
                           onClick={() => loadQuarantinedEntry(entry)}
                         >
                           Load in Forge
@@ -986,7 +991,7 @@ export function OcsfForgePanel({ initialSourceHint, initialSamples }: OcsfForgeP
                         <Button
                           type="button"
                           size="sm"
-                          className="h-6 text-[10.5px] font-mono"
+                          className="h-6 text-[11px]"
                           aria-label={`Forge ${entry.fingerprint}`}
                           disabled={!canCreate || synthMutation.isPending || !(entry.sample_lines && entry.sample_lines.length > 0)}
                           title={!canCreate ? 'Requires parsers:create permission' : 'Load quarantined samples and synthesize draft parser'}
@@ -1009,10 +1014,10 @@ export function OcsfForgePanel({ initialSourceHint, initialSamples }: OcsfForgeP
       <section className="rounded-md border border-border bg-card/30 p-3.5 space-y-3" data-testid="forge-workbench">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
-            <FlaskConical className="w-3.5 h-3.5 text-cyan-400" strokeWidth={1.5} />
+            <FlaskConical className="w-3.5 h-3.5 text-primary" strokeWidth={1.5} />
             <h3 className="text-[12.5px] font-medium text-foreground">Parser Workbench</h3>
           </div>
-          <div className="inline-flex items-center rounded border border-border overflow-hidden text-[10.5px] font-mono">
+          <div className="inline-flex items-center rounded-sm border border-border overflow-hidden text-[11px]">
             <button
               type="button"
               onClick={() => setSynthMode('auto')}
@@ -1038,7 +1043,7 @@ export function OcsfForgePanel({ initialSourceHint, initialSamples }: OcsfForgeP
 
         <div className="grid gap-2.5 sm:grid-cols-2">
           <label className="space-y-1">
-            <span className="font-mono text-[10px] uppercase tracking-wider text-muted-foreground">Source hint (optional)</span>
+            <span className="text-[11px] font-medium text-muted-foreground">Source hint (optional)</span>
             <Input
               aria-label="Source hint"
               value={sourceHint}
@@ -1048,7 +1053,7 @@ export function OcsfForgePanel({ initialSourceHint, initialSamples }: OcsfForgeP
             />
           </label>
           <label className="space-y-1">
-            <span className="font-mono text-[10px] uppercase tracking-wider text-muted-foreground">Quarantined fingerprint (optional)</span>
+            <span className="text-[11px] font-medium text-muted-foreground">Quarantined fingerprint (optional)</span>
             <Input
               aria-label="Quarantined fingerprint"
               value={fingerprint}
@@ -1061,10 +1066,10 @@ export function OcsfForgePanel({ initialSourceHint, initialSamples }: OcsfForgeP
 
         <label className="block space-y-1">
           <div className="flex items-center justify-between">
-            <span className="font-mono text-[10px] uppercase tracking-wider text-muted-foreground">
+            <span className="text-[11px] font-medium text-muted-foreground">
               Raw log samples (NDJSON, multiline JSON/XML, or stack traces)
             </span>
-            <span className="font-mono text-[10px] text-muted-foreground tabular-nums">
+            <span className="font-mono text-[10.5px] text-muted-foreground tabular-nums">
               {samples.length} sample{samples.length === 1 ? '' : 's'}
             </span>
           </div>
@@ -1180,7 +1185,7 @@ export function OcsfForgePanel({ initialSourceHint, initialSamples }: OcsfForgeP
             </DropdownMenuContent>
           </DropdownMenu>
           {validateMutation.isPending && (
-            <span className="inline-flex items-center gap-1 font-mono text-[10.5px] text-muted-foreground">
+            <span className="inline-flex items-center gap-1 text-[11px] text-muted-foreground">
               <LoadingIcon className="w-3 h-3" />
               Running checks…
             </span>
@@ -1189,14 +1194,20 @@ export function OcsfForgePanel({ initialSourceHint, initialSamples }: OcsfForgeP
 
         {/* Stage-1 Profile output */}
         {profileResult && (
-          <div className="rounded-md border border-border bg-background/60 p-2.5 space-y-1.5" data-testid="forge-profile-result">
-            <div className="flex flex-wrap items-center gap-2 font-mono text-[11px]">
-              <span className="text-muted-foreground">Envelope:</span>
-              <span className="text-foreground">{profileResult.profile.envelope}</span>
-              <span className="text-muted-foreground">· Format:</span>
-              <span className="text-foreground">{formatDetectedFormat(profileResult.profile.format)}</span>
-              <span className="text-muted-foreground">· Sub-clusters:</span>
-              <span className="text-foreground">{profileResult.profile.sub_clusters.length}</span>
+          <div className="border-t border-border pt-2.5 space-y-1.5" data-testid="forge-profile-result">
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px]">
+              <span>
+                <span className="text-muted-foreground">Envelope:</span>{' '}
+                <span className="font-mono text-foreground">{profileResult.profile.envelope}</span>
+              </span>
+              <span>
+                <span className="text-muted-foreground">Format:</span>{' '}
+                <span className="font-mono text-foreground">{formatDetectedFormat(profileResult.profile.format)}</span>
+              </span>
+              <span>
+                <span className="text-muted-foreground">Sub-clusters:</span>{' '}
+                <span className="font-mono tabular-nums text-foreground">{profileResult.profile.sub_clusters.length}</span>
+              </span>
             </div>
             {profileResult.profile.sub_clusters.map((cluster) => (
               <div key={cluster.cluster_id} className="font-mono text-[10.5px] text-muted-foreground">
@@ -1216,12 +1227,14 @@ export function OcsfForgePanel({ initialSourceHint, initialSamples }: OcsfForgeP
                 <span className="text-muted-foreground">v{promoteResult.revision}</span>
               )}
               {promoteResult.promoted ? (
-                <span className="px-1.5 py-0.5 rounded border border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 text-[10px]">
-                  DIRECT PROMOTED · gen {promoteResult.generation ?? '—'} · {promoteResult.hotswap_us} µs
+                <span className="inline-flex items-center gap-x-2 px-1.5 py-0.5 rounded-sm border border-success/30 bg-success/10 text-success text-[10.5px]">
+                  <span>DIRECT PROMOTED</span>
+                  <span>gen {promoteResult.generation ?? '—'}</span>
+                  <span>{promoteResult.hotswap_us} µs</span>
                 </span>
               ) : (
-                <span className="px-1.5 py-0.5 rounded border border-destructive/30 bg-destructive/10 text-destructive text-[10px]">
-                  PROMOTION REJECTED
+                <span className="px-1.5 py-0.5 rounded-sm border border-destructive/30 bg-destructive/10 text-destructive text-[10.5px]">
+                  Promotion rejected
                 </span>
               )}
               {promoteResult.synced_nodes && (
@@ -1234,7 +1247,7 @@ export function OcsfForgePanel({ initialSourceHint, initialSamples }: OcsfForgeP
               <p className="text-[11px] font-mono text-destructive">{promoteResult.rejection_reason}</p>
             )}
             {promoteResult.failed_nodes && promoteResult.failed_nodes.length > 0 && (
-              <ul className="space-y-0.5 font-mono text-[10.5px] text-amber-700 dark:text-amber-400">
+              <ul className="space-y-0.5 font-mono text-[10.5px] text-warning">
                 {promoteResult.failed_nodes.map((f, idx) => (
                   <li key={`${f.node}-${idx}`}>
                     • {f.node}{f.status ? ` (HTTP ${f.status})` : ''}: {f.error}
@@ -1255,12 +1268,14 @@ export function OcsfForgePanel({ initialSourceHint, initialSamples }: OcsfForgeP
               <span className="text-muted-foreground">backend={synthResult.backend_used}</span>
               <span className="text-muted-foreground">rounds={synthResult.rounds_used}</span>
               {synthResult.promoted ? (
-                <span className="px-1.5 py-0.5 rounded border border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 text-[10px]">
-                  PROMOTED · gen {synthResult.generation ?? '—'} · {synthResult.hotswap_us} µs
+                <span className="inline-flex items-center gap-x-2 px-1.5 py-0.5 rounded-sm border border-success/30 bg-success/10 text-success text-[10.5px]">
+                  <span>Promoted</span>
+                  <span>gen {synthResult.generation ?? '—'}</span>
+                  <span>{synthResult.hotswap_us} µs</span>
                 </span>
               ) : (
-                <span className="px-1.5 py-0.5 rounded border border-border bg-muted text-muted-foreground text-[10px]">
-                  DRAFT
+                <span className="px-1.5 py-0.5 rounded-sm border border-border bg-muted text-muted-foreground text-[10.5px]">
+                  Draft
                 </span>
               )}
             </div>
@@ -1317,13 +1332,13 @@ export function OcsfForgePanel({ initialSourceHint, initialSamples }: OcsfForgeP
         ) : (
           <label className="block space-y-1">
             <div className="flex items-center justify-between">
-              <span className="font-mono text-[10px] uppercase tracking-wider text-muted-foreground">
-                parser.yaml (editable · checks run automatically)
+              <span className="text-[11px] font-medium text-muted-foreground">
+                <code className="font-mono text-foreground/80">parser.yaml</code> (editable, checks run automatically)
               </span>
               {hasYamlDraft && (
                 <button
                   type="button"
-                  className="font-mono text-[10px] text-muted-foreground hover:text-foreground"
+                  className="text-[11px] text-muted-foreground hover:text-foreground"
                   onClick={() => {
                     setYamlDraft('');
                     validateSeqRef.current += 1;
@@ -1349,14 +1364,14 @@ export function OcsfForgePanel({ initialSourceHint, initialSamples }: OcsfForgeP
 
         {validateResult && (
           <div className="space-y-2" data-testid="forge-validate-result">
-            <div className="flex flex-wrap items-center gap-3 font-mono text-[11px]">
-              <span className={validateResult.passed ? 'text-emerald-700 dark:text-emerald-400 font-semibold' : 'text-destructive font-semibold'}>
+            <div className="flex flex-wrap items-center gap-3 text-[11px]">
+              <span className={validateResult.passed ? 'text-success font-semibold' : 'text-destructive font-semibold'}>
                 {validateResult.passed ? 'Checks passed' : 'Checks failed'}
               </span>
-              <span className="text-muted-foreground">
+              <span className="font-mono text-muted-foreground tabular-nums">
                 goldens {validateResult.golden_passed}/{validateResult.golden_total}
               </span>
-              <span className="text-muted-foreground">OCSF {validateResult.ocsf_version}</span>
+              <span className="font-mono text-muted-foreground">OCSF {validateResult.ocsf_version}</span>
             </div>
             {validateResult.golden_failures.length > 0 && (
               <ul className="space-y-0.5 font-mono text-[10.5px] text-destructive">
@@ -1372,17 +1387,19 @@ export function OcsfForgePanel({ initialSourceHint, initialSamples }: OcsfForgeP
 
       {/* Live Schema-Drift Telemetry & 1-Click Drift Repair */}
       <section className="rounded-md border border-border bg-card/30 overflow-hidden" data-testid="forge-drift-section">
-        <div className="px-3.5 py-2 border-b border-border flex items-center justify-between gap-2">
+        <div className="px-3.5 py-2 border-b border-border flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
-            <Wrench className="w-3.5 h-3.5 text-amber-700 dark:text-amber-400" strokeWidth={1.5} />
+            <Wrench className="w-3.5 h-3.5 text-warning" strokeWidth={1.5} />
             <h3 className="text-[12px] font-medium text-foreground">Live Schema-Drift Telemetry</h3>
             <span className="font-mono text-[10.5px] text-muted-foreground tabular-nums">
               {status?.drift_telemetry.length ?? 0}
             </span>
           </div>
-          <span className="font-mono text-[10px] text-muted-foreground">
-            Policy: ≥{driftPolicy.min_events} events · fallback &gt;{pct(driftPolicy.max_fallback_ratio)} · spike &gt;{pct(driftPolicy.max_unmapped_spike_ratio)}
-          </span>
+          <div className="flex flex-wrap items-center gap-x-3 text-[10.5px] text-muted-foreground tabular-nums">
+            <span>Policy: ≥{driftPolicy.min_events} events</span>
+            <span>fallback &gt;{pct(driftPolicy.max_fallback_ratio)}</span>
+            <span>spike &gt;{pct(driftPolicy.max_unmapped_spike_ratio)}</span>
+          </div>
         </div>
 
         {repairResult && (
@@ -1391,19 +1408,19 @@ export function OcsfForgePanel({ initialSourceHint, initialSamples }: OcsfForgeP
               <span className="font-semibold text-foreground">{repairResult.parser_name}</span>
               <span
                 className={cn(
-                  'px-1.5 py-0.5 rounded border text-[10px]',
+                  'px-1.5 py-0.5 rounded-sm border text-[10.5px]',
                   repairResult.promoted_v2
-                    ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400'
+                    ? 'border-success/30 bg-success/10 text-success'
                     : repairResult.promotion_allowed
-                      ? 'border-cyan-500/30 bg-cyan-500/10 text-cyan-400'
-                      : 'border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-400',
+                      ? 'border-primary/30 bg-primary/10 text-primary'
+                      : 'border-warning/30 bg-warning/10 text-warning',
                 )}
               >
                 {repairResult.promoted_v2
-                  ? `v2 PROMOTED (${repairResult.hotswap_us} µs)`
+                  ? `v2 promoted (${repairResult.hotswap_us} µs)`
                   : repairResult.v1_kept_live
                     ? 'v1 KEPT LIVE'
-                    : 'DRY RUN'}
+                    : 'Dry run'}
               </span>
               <span className="text-muted-foreground">
                 goldens {repairResult.golden_passed}/{repairResult.golden_total}
@@ -1413,7 +1430,7 @@ export function OcsfForgePanel({ initialSourceHint, initialSamples }: OcsfForgeP
               )}
             </div>
             {repairResult.blocked_reason && (
-              <p className="font-mono text-[10.5px] text-amber-700 dark:text-amber-400">{repairResult.blocked_reason}</p>
+              <p className="font-mono text-[10.5px] text-warning">{repairResult.blocked_reason}</p>
             )}
             {repairResult.regression_errors.length > 0 && (
               <ul className="space-y-0.5 font-mono text-[10.5px] text-destructive">
@@ -1433,7 +1450,7 @@ export function OcsfForgePanel({ initialSourceHint, initialSamples }: OcsfForgeP
           <div className="overflow-x-auto">
             <table className="w-full text-[11.5px] tabular-nums">
               <thead>
-                <tr className="border-b border-border bg-card/60 text-left font-mono text-[10px] uppercase tracking-wider text-muted-foreground">
+                <tr className="border-b border-border bg-card/60 text-left text-[11px] text-muted-foreground">
                   <th className="py-1.5 px-3 font-medium">Parser</th>
                   <th className="py-1.5 px-3 font-medium">State</th>
                   <th className="py-1.5 px-3 font-medium text-right">Events</th>
@@ -1453,19 +1470,19 @@ export function OcsfForgePanel({ initialSourceHint, initialSamples }: OcsfForgeP
                       <td className="py-1.5 px-3 font-mono text-[11px]">
                         <span className="text-foreground">{snap.parser_name}</span>
                         {snap.auto_forged && (
-                          <span className="ml-1.5 text-[9.5px] px-1 py-px rounded border border-border text-muted-foreground">
+                          <span className="ml-1.5 font-sans text-[10.5px] text-muted-foreground">
                             auto
                           </span>
                         )}
                       </td>
-                      <td className="py-1.5 px-3 font-mono text-[10px]">
+                      <td className="py-1.5 px-3 text-[11px]">
                         <span
                           data-testid={`drift-badge-${snap.parser_name}`}
                           className={cn(
-                            'px-1.5 py-0.5 rounded border uppercase',
+                            'px-1.5 py-0.5 rounded-sm border font-medium',
                             drifted
                               ? 'border-destructive/40 bg-destructive/10 text-destructive'
-                              : 'border-emerald-500/25 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400',
+                              : 'border-success/25 bg-success/10 text-success',
                           )}
                           title={`Effective drift ratio: ${pct(ratio)}`}
                         >
@@ -1476,7 +1493,7 @@ export function OcsfForgePanel({ initialSourceHint, initialSamples }: OcsfForgeP
                       <td
                         className={cn(
                           'py-1.5 px-3 font-mono text-[11px] text-right',
-                          snap.fallback_ratio > driftPolicy.max_fallback_ratio ? 'text-amber-700 dark:text-amber-400' : 'text-muted-foreground',
+                          snap.fallback_ratio > driftPolicy.max_fallback_ratio ? 'text-warning' : 'text-muted-foreground',
                         )}
                       >
                         {pct(snap.fallback_ratio)}
@@ -1484,7 +1501,7 @@ export function OcsfForgePanel({ initialSourceHint, initialSamples }: OcsfForgeP
                       <td
                         className={cn(
                           'py-1.5 px-3 font-mono text-[11px] text-right',
-                          snap.unmapped_spike_ratio > driftPolicy.max_unmapped_spike_ratio ? 'text-amber-700 dark:text-amber-400' : 'text-muted-foreground',
+                          snap.unmapped_spike_ratio > driftPolicy.max_unmapped_spike_ratio ? 'text-warning' : 'text-muted-foreground',
                         )}
                       >
                         {pct(snap.unmapped_spike_ratio)}
@@ -1496,9 +1513,9 @@ export function OcsfForgePanel({ initialSourceHint, initialSamples }: OcsfForgeP
                               <span
                                 key={k}
                                 className={cn(
-                                  'px-1 py-px rounded border',
+                                  'px-1 py-px rounded-sm border',
                                   drifted
-                                    ? 'border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-400'
+                                    ? 'border-warning/30 bg-warning/10 text-warning'
                                     : 'border-border bg-muted/40 text-muted-foreground',
                                 )}
                               >
@@ -1519,7 +1536,7 @@ export function OcsfForgePanel({ initialSourceHint, initialSamples }: OcsfForgeP
                             type="button"
                             size="sm"
                             variant="outline"
-                            className="h-6 text-[10.5px] font-mono"
+                            className="h-6 text-[11px]"
                             disabled={!canEdit || repairMutation.isPending || (!drifted && snap.unmapped_key_spike_samples.length === 0)}
                             title={!canEdit ? 'Requires parsers:edit permission' : undefined}
                             onClick={() =>
@@ -1535,7 +1552,7 @@ export function OcsfForgePanel({ initialSourceHint, initialSamples }: OcsfForgeP
                           <Button
                             type="button"
                             size="sm"
-                            className="h-6 text-[10.5px] font-mono"
+                            className="h-6 text-[11px]"
                             disabled={!canEdit || repairMutation.isPending || (!drifted && snap.unmapped_key_spike_samples.length === 0)}
                             title={!canEdit ? 'Requires parsers:edit permission' : undefined}
                             onClick={() =>
@@ -1563,9 +1580,10 @@ export function OcsfForgePanel({ initialSourceHint, initialSamples }: OcsfForgeP
       <section className="rounded-md border border-border bg-card/30 overflow-hidden" data-testid="forge-inventory-section">
         <div className="px-3.5 py-2 border-b border-border flex items-center justify-between gap-2">
           <span className="text-[12px] font-medium text-foreground">Persisted Auto-Forged Parsers</span>
-          <span className="font-mono text-[10.5px] text-muted-foreground tabular-nums">
-            {activeParserCount} active · {unifiedParsers.length} total
-          </span>
+          <div className="flex items-center gap-x-2.5 text-[11px] text-muted-foreground tabular-nums">
+            <span>{activeParserCount} active</span>
+            <span>{unifiedParsers.length} total</span>
+          </div>
         </div>
         {unifiedParsers.length === 0 ? (
           <div className="px-3.5 py-4 text-[11.5px] text-muted-foreground">
@@ -1575,7 +1593,7 @@ export function OcsfForgePanel({ initialSourceHint, initialSamples }: OcsfForgeP
           <div className="overflow-x-auto">
             <table className="w-full text-[11.5px] tabular-nums">
               <thead>
-                <tr className="border-b border-border bg-card/60 text-left font-mono text-[10px] uppercase tracking-wider text-muted-foreground">
+                <tr className="border-b border-border bg-card/60 text-left text-[11px] text-muted-foreground">
                   <th className="py-1.5 px-3 font-medium">Parser</th>
                   <th className="py-1.5 px-3 font-medium">Status</th>
                   <th className="py-1.5 px-3 font-medium">Source Type</th>
@@ -1595,16 +1613,16 @@ export function OcsfForgePanel({ initialSourceHint, initialSamples }: OcsfForgeP
                       <td className="py-1.5 px-3 font-mono text-[11px] text-foreground">
                         <div>{p.parserName}</div>
                         {p.lastDriftBlockedReason && (
-                          <div className="text-[10px] text-amber-700 dark:text-amber-400 mt-0.5">{p.lastDriftBlockedReason}</div>
+                          <div className="text-[10.5px] text-warning mt-0.5">{p.lastDriftBlockedReason}</div>
                         )}
                       </td>
-                      <td className="py-1.5 px-3 font-mono text-[10px]">
+                      <td className="py-1.5 px-3 text-[11px]">
                         <span
                           className={cn(
-                            'px-1.5 py-0.5 rounded border uppercase',
+                            'px-1.5 py-0.5 rounded-sm border font-medium',
                             isDisabled
-                              ? 'border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-400'
-                              : 'border-emerald-500/25 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400',
+                              ? 'border-warning/30 bg-warning/10 text-warning'
+                              : 'border-success/25 bg-success/10 text-success',
                           )}
                         >
                           {isDisabled ? 'Disabled' : 'Active'}
@@ -1631,7 +1649,7 @@ export function OcsfForgePanel({ initialSourceHint, initialSamples }: OcsfForgeP
                               type="button"
                               size="sm"
                               variant="outline"
-                              className="h-6 px-2 text-[10.5px] font-mono"
+                              className="h-6 px-2 text-[11px]"
                               disabled={loadingEditParser === p.parserName}
                               onClick={() => void editPersistedParser(p.parserName)}
                               title={`Load latest revision of ${p.parserName} into Easy Mode`}
@@ -1648,7 +1666,7 @@ export function OcsfForgePanel({ initialSourceHint, initialSamples }: OcsfForgeP
                             type="button"
                             size="sm"
                             variant="outline"
-                            className="h-6 px-2 text-[10.5px] font-mono"
+                            className="h-6 px-2 text-[11px]"
                             onClick={() => {
                               setExpandedRevision(null);
                               setRevisionsParser(p.parserName);
@@ -1661,7 +1679,7 @@ export function OcsfForgePanel({ initialSourceHint, initialSamples }: OcsfForgeP
                             type="button"
                             size="sm"
                             variant="outline"
-                            className="h-6 px-2 text-[10.5px] font-mono"
+                            className="h-6 px-2 text-[11px]"
                             disabled={!canEdit || toggling}
                             title={!canEdit ? 'Requires parsers:edit permission' : undefined}
                             onClick={() =>
@@ -1689,7 +1707,7 @@ export function OcsfForgePanel({ initialSourceHint, initialSamples }: OcsfForgeP
                             type="button"
                             size="sm"
                             variant="outline"
-                            className="h-6 px-2 text-[10.5px] font-mono text-destructive hover:text-destructive"
+                            className="h-6 px-2 text-[11px] text-destructive hover:text-destructive"
                             disabled={!canEdit || deleteMutation.isPending}
                             title={!canEdit ? 'Requires parsers:edit permission' : `Delete ${p.parserName}`}
                             onClick={() => setDeleteTarget(p.parserName)}
@@ -1723,11 +1741,15 @@ export function OcsfForgePanel({ initialSourceHint, initialSamples }: OcsfForgeP
         description="Immutable PostgreSQL revision log. Rollback persists a new revision and syncs all ingest nodes."
         meta={
           revisionsQuery.data && (
-            <span className="font-mono text-[10.5px] text-muted-foreground">
-              tenant={revisionsQuery.data.tenant_id} · current=
-              {revisionsQuery.data.current_revision != null ? `v${revisionsQuery.data.current_revision}` : 'deleted'}
-              {revisionsQuery.data.status ? ` · status=${revisionsQuery.data.status}` : ''}
-            </span>
+            <>
+              <span className="font-mono">tenant={revisionsQuery.data.tenant_id}</span>
+              <span className="font-mono">
+                current={revisionsQuery.data.current_revision != null ? `v${revisionsQuery.data.current_revision}` : 'deleted'}
+              </span>
+              {revisionsQuery.data.status && (
+                <span className="font-mono">status={revisionsQuery.data.status}</span>
+              )}
+            </>
           )
         }
         data-testid="forge-revisions-sheet"
@@ -1739,7 +1761,7 @@ export function OcsfForgePanel({ initialSourceHint, initialSamples }: OcsfForgeP
           </div>
         )}
         {revisionsQuery.error && (
-          <div role="alert" className="rounded border border-destructive/40 bg-destructive/5 px-3 py-2 text-[11.5px] text-destructive">
+          <div role="alert" className="rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-[11.5px] text-destructive">
             {(revisionsQuery.error as Error).message || 'Failed to load parser revisions.'}
           </div>
         )}
@@ -1756,14 +1778,14 @@ export function OcsfForgePanel({ initialSourceHint, initialSamples }: OcsfForgeP
               return (
                 <div
                   key={rev.revision}
-                  className="rounded-md border border-border bg-background/60 p-3 space-y-2"
+                  className="rounded-md border border-border bg-card/40 p-3 space-y-2"
                   data-testid={`forge-revision-row-v${rev.revision}`}
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex flex-wrap items-center gap-2 font-mono text-[11px]">
-                      <span className="font-semibold text-foreground">v{rev.revision}</span>
+                    <div className="flex flex-wrap items-center gap-2 text-[11.5px]">
+                      <span className="font-mono font-semibold text-foreground">v{rev.revision}</span>
                       {isCurrent && (
-                        <span className="px-1.5 py-0.5 rounded border border-emerald-500/25 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 text-[9.5px] uppercase">
+                        <span className="px-1.5 py-0.5 rounded-sm border border-success/25 bg-success/10 text-success text-[10.5px] font-medium">
                           Current
                         </span>
                       )}
@@ -1774,7 +1796,7 @@ export function OcsfForgePanel({ initialSourceHint, initialSamples }: OcsfForgeP
                         type="button"
                         size="sm"
                         variant="outline"
-                        className="h-6 px-2 text-[10.5px] font-mono"
+                        className="h-6 px-2 text-[11px]"
                         onClick={() => setExpandedRevision(isExpanded ? null : rev.revision)}
                       >
                         {isExpanded ? 'Hide YAML' : 'View YAML'}
@@ -1783,7 +1805,7 @@ export function OcsfForgePanel({ initialSourceHint, initialSamples }: OcsfForgeP
                         type="button"
                         size="sm"
                         variant="outline"
-                        className="h-6 px-2 text-[10.5px] font-mono"
+                        className="h-6 px-2 text-[11px]"
                         onClick={() => loadRevisionIntoEditor(rev)}
                       >
                         Load Draft
@@ -1791,7 +1813,7 @@ export function OcsfForgePanel({ initialSourceHint, initialSamples }: OcsfForgeP
                       <Button
                         type="button"
                         size="sm"
-                        className="h-6 px-2 text-[10.5px] font-mono"
+                        className="h-6 px-2 text-[11px]"
                         disabled={!canEdit || isCurrent || rollbackMutation.isPending}
                         title={
                           !canEdit
@@ -1810,12 +1832,12 @@ export function OcsfForgePanel({ initialSourceHint, initialSamples }: OcsfForgeP
                       </Button>
                     </div>
                   </div>
-                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[10px] text-muted-foreground">
-                    <span>created {formatIsoTimestamp(rev.created_at)}</span>
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[10.5px] text-muted-foreground">
+                    <span className="font-mono">created {formatIsoTimestamp(rev.created_at)}</span>
                     {rev.created_by && <span>by {rev.created_by}</span>}
                   </div>
                   {isExpanded && (
-                    <pre className="rounded border border-border bg-card/60 p-2 font-mono text-[10.5px] text-foreground overflow-x-auto max-h-64 whitespace-pre-wrap">
+                    <pre className="border-t border-border/60 pt-2 font-mono text-[10.5px] text-foreground overflow-x-auto max-h-64 whitespace-pre-wrap">
                       {rev.yaml_body}
                     </pre>
                   )}

@@ -52,6 +52,7 @@ import { EnrichmentApi } from './enrichment';
 import { IdentityApi } from './identity';
 import { CustomEnrichmentApi } from '@/enterprise/api/custom-enrichment';
 import { PrevalenceApi } from './prevalence';
+import { BaselinesApi } from './baselines';
 import { UploadApi } from './upload';
 import { LookupTablesApi } from './lookup-tables';
 import { AuditApi } from './audit';
@@ -83,6 +84,31 @@ import { SiemMigrationApi } from './siem-migration';
 
 // Re-export types
 export * from './types';
+export { BaselinesApi } from './baselines';
+export type {
+  BaselineCoverage,
+  BaselineTriageStatus,
+  BenignCheckOutcome,
+  BenignCheckType,
+  BaselineBenignCheck,
+  BaselineMeasurementSummary,
+  BaselineEpisodeSummary,
+  BaselineEpisodesListResponse,
+  BaselineEpisodesQuery,
+  BaselineHydratedExemplar,
+  BaselineEpisodeDetailResponse,
+  PromoteBaselineEpisodeRequest,
+  PromoteBaselineEpisodeResponse,
+  DraftBaselineRuleRequest,
+  DraftBaselineRuleResponse,
+  RecordBaselineRulingRequest,
+  RecordBaselineRulingResponse,
+  MergedBehaviorEdge,
+  EntityBaselineSummary,
+  SpaCatchAllView,
+  RouteBaselineView,
+  HostRoutesBaselineSummary,
+} from './baselines';
 
 /** NAN-5114: `GET /api/license/update` (enterprise, `settings:system`). */
 export interface UpdateStatusResponse {
@@ -261,6 +287,8 @@ export type {
 export {
   SiemMigrationApi,
   SIEM_MIGRATION_VENDORS_QUERY_KEY,
+  SELF_MANAGED_VENDORS,
+  isSelfManagedVendor,
   ALLOWED_DATADOG_SITES,
   ALLOWED_SUMO_REGIONS,
   OCSF_CLASS_LABELS,
@@ -375,6 +403,7 @@ class ApiClient {
   private _identity: IdentityApi;
   private _customEnrichment: CustomEnrichmentApi;
   private _prevalence: PrevalenceApi;
+  private _baselines: BaselinesApi;
   private _upload: UploadApi;
   private _lookupTables: LookupTablesApi;
   private _audit: AuditApi;
@@ -476,6 +505,7 @@ class ApiClient {
     this._identity = new IdentityApi(this.request.bind(this));
     this._customEnrichment = new CustomEnrichmentApi(this.request.bind(this));
     this._prevalence = new PrevalenceApi(this.request.bind(this));
+    this._baselines = new BaselinesApi(this.request.bind(this));
     this._upload = new UploadApi(this.request.bind(this), this.getAccessToken.bind(this));
     this._lookupTables = new LookupTablesApi(this.request.bind(this), this.getAccessToken.bind(this));
     this._audit = new AuditApi(this.request.bind(this), this.requestRaw.bind(this));
@@ -704,6 +734,11 @@ class ApiClient {
   /** SIEM Migration Hub: read-only vendor rule pull, 4-gate synthetic proof conversion, and import. */
   get siemMigration(): SiemMigrationApi {
     return this._siemMigration;
+  }
+
+  /** Continuous OCSF baselines & deviation episodes (`nano/spool` only). */
+  get baselines(): BaselinesApi {
+    return this._baselines;
   }
 
   private getAccessToken(): string | null {

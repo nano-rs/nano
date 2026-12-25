@@ -68,6 +68,12 @@ export interface ListMigrationVendorsResponse {
   ocsfVersion: string;
   contentChannel: string;
   aiAvailable: boolean;
+  /** True on hosted enclaves / managed deployments where insecure TLS & private networks are disabled. */
+  hostedEnclave?: boolean;
+  /** Whether server policy permits opt-in `allowInsecureTls` for self-managed vendors. */
+  allowInsecureTlsPermitted?: boolean;
+  /** Whether server policy permits RFC 1918 / IPv6-ULA private-network pulls for self-managed vendors. */
+  privateNetworksPermitted?: boolean;
   vendors: VendorCatalogEntry[];
 }
 
@@ -109,6 +115,10 @@ export interface PullMigrationRulesRequest {
   format?: RuleFormat;
   content?: string;
   maxRules?: number;
+  /** Optional X.509 CA certificate PEM bundle (<= 64 KiB) for internal corporate CAs. */
+  caPem?: string;
+  /** Opt-in self-signed TLS bypass for self-managed/on-prem vendors only (refused on hosted enclaves & cloud SaaS). */
+  allowInsecureTls?: boolean;
 }
 
 export interface PulledRuleItem {
@@ -389,6 +399,19 @@ export interface ListMigrationSessionsParams {
 }
 
 export const SIEM_MIGRATION_VENDORS_QUERY_KEY = ['siem-migration', 'vendors'] as const;
+export const SIEM_MIGRATION_SESSIONS_QUERY_KEY = ['siem-migration', 'sessions'] as const;
+
+/** Self-managed / on-prem SIEM vendors that may live on RFC 1918 networks or use custom/self-signed TLS. */
+export const SELF_MANAGED_VENDORS: readonly VendorKind[] = [
+  'splunk',
+  'elastic',
+  'wazuh',
+  'qradar',
+] as const;
+
+export function isSelfManagedVendor(vendor: VendorKind): boolean {
+  return SELF_MANAGED_VENDORS.includes(vendor);
+}
 
 export const ALLOWED_DATADOG_SITES = [
   'datadoghq.com',
@@ -463,11 +486,15 @@ export class SiemMigrationApi {
     private longRequest?: LongRequestFn,
   ) {}
 
-  private postWithTimeout<T>(endpoint: string, body: unknown, timeoutMs: number): Promise<T> {
-    const options: RequestInit = {
-      method: 'POST',
-      body: JSON.stringify(body),
-    };
+  private postWithTimeout<T>(
+    endpoint: string,
+    body: unknown,
+    timeoutMs: number,
+    signal?: AbortSignal,
+  ): Promise<T> {
+    const options: RequestInit = signal
+      ? { method: 'POST', body: JSON.stringify(body), signal }
+      : { method: 'POST', body: JSON.stringify(body) };
     if (this.longRequest) {
       return this.longRequest<T>(endpoint, options, timeoutMs);
     }
@@ -478,8 +505,16 @@ export class SiemMigrationApi {
     return this.request<ListMigrationVendorsResponse>('/api/siem-migration/vendors');
   }
 
-  async pull(req: PullMigrationRulesRequest): Promise<PullMigrationRulesResponse> {
-    return this.postWithTimeout<PullMigrationRulesResponse>('/api/siem-migration/pull', req, 90_000);
+  async pull(
+    req: PullMigrationRulesRequest,
+    options?: { signal?: AbortSignal },
+  ): Promise<PullMigrationRulesResponse> {
+    return this.postWithTimeout<PullMigrationRulesResponse>(
+      '/api/siem-migration/pull',
+      req,
+      90_000,
+      options?.signal,
+    );
   }
 
   async convert(req: ConvertMigrationRulesRequest): Promise<ConvertMigrationRulesResponse> {

@@ -33,6 +33,7 @@
 
 import { useCallback, useId, useRef, type KeyboardEvent } from 'react';
 import type { LucideIcon } from 'lucide-react';
+import { PageHeader } from '@/components/ui/page-header';
 import { cn } from '@/lib/utils';
 import { useAuth } from '@/contexts/AuthContext';
 import { GROUP_LABEL, SECTION_BY_ID } from '@/components/layout/settings/sections';
@@ -120,22 +121,30 @@ export function SettingsSubsectionShell<TabId extends string = string>({
     requestAnimationFrame(() => focusTab(nextTab.id));
   };
 
+  const sectionLabel = section?.label ?? 'Settings';
+  const breadcrumb = active ? (
+    <>
+      {groupLabel && (
+        <>
+          <span>{groupLabel}</span>
+          <span aria-hidden="true">/</span>
+        </>
+      )}
+      <span>{sectionLabel}</span>
+    </>
+  ) : (
+    groupLabel ?? undefined
+  );
+
   return (
     <div className="h-full flex flex-col min-h-0">
-      {/* Eyebrow + title + sub */}
+      {/* Breadcrumb + title + description */}
       <div className="px-5 pt-5 pb-2 shrink-0">
-        {groupLabel && (
-          <div className="text-[10px] uppercase tracking-[0.12em] text-muted-foreground font-medium mb-1">
-            {groupLabel}
-          </div>
-        )}
-        <div className="text-[18px] font-semibold text-foreground tracking-tight leading-none">
-          {section?.label ?? 'Settings'}
-          {active ? <> · <span className="font-semibold">{active.label}</span></> : null}
-        </div>
-        {titleSub && (
-          <div className="text-[12px] text-muted-foreground mt-1.5 max-w-[720px]">{titleSub}</div>
-        )}
+        <PageHeader
+          breadcrumb={breadcrumb}
+          title={active ? active.label : sectionLabel}
+          description={titleSub}
+        />
       </div>
 
       {/* Underlined-tab subnav */}

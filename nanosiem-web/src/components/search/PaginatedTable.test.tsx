@@ -194,3 +194,90 @@ describe('PaginatedTable cell formatting (NAN-6140)', () => {
     expect(screen.queryByText('unmapped.gcp_resource_type')).toBeNull();
   });
 });
+
+describe('PaginatedTable AI verdict text rendering (deslop Wave 2B)', () => {
+  it('renders clear StatusText verdicts with semantic tones and zero colored left borders', () => {
+    const { container } = render(
+      <PaginatedTable
+        results={[
+          {
+            id: 'v-mal',
+            timestamp: new Date('2026-12-01T00:00:00Z'),
+            source: 'x',
+            fields: { host: 'srv-1', ai_verdict: 'MALICIOUS', ai_confidence: 0.92 },
+          },
+          {
+            id: 'v-susp',
+            timestamp: new Date('2026-12-01T00:00:00Z'),
+            source: 'x',
+            fields: { host: 'srv-2', ai_verdict: 'SUSPICIOUS', ai_confidence: 0.75 },
+          },
+          {
+            id: 'v-benign',
+            timestamp: new Date('2026-12-01T00:00:00Z'),
+            source: 'x',
+            fields: { host: 'srv-3', ai_verdict: 'BENIGN', ai_confidence: 0.99 },
+          },
+        ] as never}
+        totalCount={3}
+        currentPage={0}
+        pageSize={50}
+        columnOrder={['host', 'ai_verdict']}
+      />,
+    );
+
+    // No colored left-border bars anywhere on rows.
+    for (const tr of bodyRows()) {
+      expect(tr.className).not.toMatch(/border-l-2/);
+    }
+
+    const verdicts = container.querySelectorAll('[data-slot="status-text"]');
+    expect(verdicts).toHaveLength(3);
+    expect(verdicts[0].getAttribute('data-tone')).toBe('danger');
+    expect(verdicts[0].textContent).toBe('MALICIOUS');
+    expect(verdicts[0].querySelector('[data-slot="status-dot"]')).not.toBeNull();
+
+    expect(verdicts[1].getAttribute('data-tone')).toBe('warning');
+    expect(verdicts[1].textContent).toBe('SUSPICIOUS');
+
+    expect(verdicts[2].getAttribute('data-tone')).toBe('neutral');
+    expect(verdicts[2].textContent).toBe('BENIGN');
+    // Normal/benign verdict has no colored indicator dot.
+    expect(verdicts[2].querySelector('[data-slot="status-dot"]')).toBeNull();
+  });
+
+  it('renders error verdicts with neutral dot and preserves visibility when columnOrder omits ai_verdict', () => {
+    const { container } = render(
+      <PaginatedTable
+        results={[
+          {
+            id: 'v-tp',
+            timestamp: new Date('2026-12-01T00:00:00Z'),
+            source: 'x',
+            fields: { host: 'srv-9', ai_verdict: 'TP', ai_confidence: 0.85 },
+          },
+          {
+            id: 'v-err',
+            timestamp: new Date('2026-12-01T00:00:00Z'),
+            source: 'x',
+            fields: { host: 'srv-10', ai_verdict: 'PARSE_ERROR', ai_confidence: 0.1 },
+          },
+        ] as never}
+        totalCount={2}
+        currentPage={0}
+        pageSize={50}
+        columnOrder={['host']}
+      />,
+    );
+    expect(screen.getByText('TP')).toBeTruthy();
+    expect(screen.getByText('PARSE_ERROR')).toBeTruthy();
+    const dangerVerdict = container.querySelector('[data-slot="status-text"][data-tone="danger"]');
+    const errorVerdict = container.querySelector('[data-slot="status-text"][data-tone="neutral"]');
+    expect(dangerVerdict).not.toBeNull();
+    expect(errorVerdict).not.toBeNull();
+    expect(errorVerdict?.querySelector('[data-slot="status-dot"]')).not.toBeNull();
+    for (const tr of bodyRows()) {
+      expect(tr.className).not.toMatch(/border-l-2/);
+    }
+  });
+});

@@ -31,8 +31,10 @@ import {
 
 import { LoadingIcon } from '@/components/icons/LoadingIcon';
 import { Button } from '@/components/ui/button';
+import { Checkbox } from '@/components/ui/checkbox';
 import { ConfirmDialog } from '@/components/ui/confirm-dialog';
 import { DetailSheet } from '@/components/ui/detail-sheet';
+import { MetaRow } from '@/components/ui/page-header';
 import {
   Dialog,
   DialogContent,
@@ -91,20 +93,20 @@ function CertStatusBadge({ cert }: { cert: VectorMtlsCertSummary }) {
   }
   if (cert.expired) {
     return (
-      <span className="inline-flex items-center h-4 px-1.5 rounded-sm border border-red-500/40 font-mono text-[10px] text-red-500">
+      <span className="inline-flex items-center h-4 px-1.5 rounded-sm border border-destructive/40 font-mono text-[10px] text-destructive">
         Expired
       </span>
     );
   }
   if (cert.expiring_soon) {
     return (
-      <span className="inline-flex items-center h-4 px-1.5 rounded-sm border border-amber-500/40 font-mono text-[10px] text-amber-500">
+      <span className="inline-flex items-center h-4 px-1.5 rounded-sm border border-warning/40 font-mono text-[10px] text-warning">
         Expiring soon
       </span>
     );
   }
   return (
-    <span className="inline-flex items-center h-4 px-1.5 rounded-sm border border-emerald-500/40 font-mono text-[10px] text-emerald-500">
+    <span className="inline-flex items-center h-4 px-1.5 rounded-sm border border-success/40 font-mono text-[10px] text-success">
       Active
     </span>
   );
@@ -115,7 +117,7 @@ function SyncSummaryBadge({ sync }: { sync: VectorMtlsSyncReport }) {
     return (
       <span
         data-testid="vector-mtls-sync-badge"
-        className="inline-flex items-center gap-1 h-5 px-1.5 rounded-sm border border-emerald-500/40 font-mono text-[10px] text-emerald-500"
+        className="inline-flex items-center gap-1 h-5 px-1.5 rounded-sm border border-success/40 font-mono text-[10px] text-success"
       >
         <Check className="w-3 h-3" strokeWidth={1.5} />
         Synced to {sync.synced_nodes}/{sync.total_nodes} nodes
@@ -126,7 +128,7 @@ function SyncSummaryBadge({ sync }: { sync: VectorMtlsSyncReport }) {
     return (
       <span
         data-testid="vector-mtls-sync-badge"
-        className="inline-flex items-center gap-1 h-5 px-1.5 rounded-sm border border-amber-500/40 font-mono text-[10px] text-amber-500"
+        className="inline-flex items-center gap-1 h-5 px-1.5 rounded-sm border border-warning/40 font-mono text-[10px] text-warning"
       >
         <AlertTriangle className="w-3 h-3" strokeWidth={1.5} />
         Listener disabled — saved in registry
@@ -138,7 +140,7 @@ function SyncSummaryBadge({ sync }: { sync: VectorMtlsSyncReport }) {
       return (
         <span
           data-testid="vector-mtls-sync-badge"
-          className="inline-flex items-center gap-1 h-5 px-1.5 rounded-sm border border-amber-500/40 font-mono text-[10px] text-amber-500"
+          className="inline-flex items-center gap-1 h-5 px-1.5 rounded-sm border border-warning/40 font-mono text-[10px] text-warning"
           title={sync.errors.join('; ')}
         >
           <AlertTriangle className="w-3 h-3" strokeWidth={1.5} />
@@ -158,7 +160,7 @@ function SyncSummaryBadge({ sync }: { sync: VectorMtlsSyncReport }) {
   return (
     <span
       data-testid="vector-mtls-sync-badge"
-      className="inline-flex items-center gap-1 h-5 px-1.5 rounded-sm border border-amber-500/40 font-mono text-[10px] text-amber-500"
+      className="inline-flex items-center gap-1 h-5 px-1.5 rounded-sm border border-warning/40 font-mono text-[10px] text-warning"
       title={sync.errors.join('; ')}
     >
       <AlertTriangle className="w-3 h-3" strokeWidth={1.5} />
@@ -234,14 +236,14 @@ export function VectorMtlsBundleCard({
         className={cn(
           'rounded border px-2.5 py-2 text-[11.5px] leading-relaxed flex items-start gap-2',
           bundle.client_key_pem
-            ? 'border-amber-500/40 bg-amber-500/10 text-foreground'
+            ? 'border-warning/40 bg-warning/10 text-foreground'
             : 'border-border bg-muted/40 text-foreground',
         )}
       >
         <AlertTriangle
           className={cn(
             'w-3.5 h-3.5 shrink-0 mt-0.5',
-            bundle.client_key_pem ? 'text-amber-500' : 'text-muted-foreground',
+            bundle.client_key_pem ? 'text-warning' : 'text-muted-foreground',
           )}
           strokeWidth={1.5}
         />
@@ -264,11 +266,20 @@ export function VectorMtlsBundleCard({
       </div>
 
       <div className="flex flex-wrap items-center justify-between gap-2 text-[10.5px] font-mono text-muted-foreground">
-        <span>
-          sender <span className="text-foreground">{name}</span> · serial{' '}
-          <span className="text-foreground">{bundle.cert.serial_hex.slice(0, 16)}</span> · expires{' '}
-          <span className="text-foreground">{formatShortDate(bundle.cert.expires_at)}</span>
-        </span>
+        <MetaRow
+          className="font-mono text-[10.5px]"
+          items={[
+            <span key="sender">
+              sender <span className="text-foreground">{name}</span>
+            </span>,
+            <span key="serial">
+              serial <span className="text-foreground">{bundle.cert.serial_hex.slice(0, 16)}</span>
+            </span>,
+            <span key="expires">
+              expires <span className="text-foreground">{formatShortDate(bundle.cert.expires_at)}</span>
+            </span>,
+          ]}
+        />
         <SyncSummaryBadge sync={bundle.sync} />
       </div>
 
@@ -283,7 +294,7 @@ export function VectorMtlsBundleCard({
               <div className="flex items-center gap-1.5">
                 <span className="font-mono text-[11.5px] text-foreground">{file.filename}</span>
                 {file.secret && (
-                  <span className="font-mono text-[9.5px] px-1 py-0.5 rounded-sm border border-amber-500/40 text-amber-500">
+                  <span className="font-mono text-[9.5px] px-1 py-0.5 rounded-sm border border-warning/40 text-warning">
                     one-time
                   </span>
                 )}
@@ -314,7 +325,7 @@ export function VectorMtlsBundleCard({
                   onClick={() => void handleCopy(file.id, file.content!)}
                 >
                   {copiedKey === file.id ? (
-                    <Check className="w-3 h-3 text-emerald-500" strokeWidth={1.5} />
+                    <Check className="w-3 h-3 text-success" strokeWidth={1.5} />
                   ) : (
                     <Copy className="w-3 h-3" strokeWidth={1.5} />
                   )}
@@ -342,7 +353,7 @@ export function VectorMtlsBundleCard({
               onClick={() => void handleCopy('toml', bundle.vector_toml)}
             >
               {copiedKey === 'toml' ? (
-                <Check className="w-3 h-3 text-emerald-500" strokeWidth={1.5} />
+                <Check className="w-3 h-3 text-success" strokeWidth={1.5} />
               ) : (
                 <Copy className="w-3 h-3" strokeWidth={1.5} />
               )}
@@ -393,7 +404,7 @@ function ListenerStatusBar({
         ) : enabled ? (
           <span
             data-testid="vector-mtls-listener-badge"
-            className="inline-flex items-center gap-1.5 h-5 px-2 rounded-sm border border-emerald-500/40 bg-emerald-500/10 font-mono text-[10.5px] text-emerald-500"
+            className="inline-flex items-center gap-1.5 h-5 px-2 rounded-sm border border-success/40 bg-success/10 font-mono text-[10.5px] text-success"
           >
             <ShieldCheck className="w-3 h-3" strokeWidth={1.5} />
             Active on {listenAddr}
@@ -401,7 +412,7 @@ function ListenerStatusBar({
         ) : (
           <span
             data-testid="vector-mtls-listener-badge"
-            className="inline-flex items-center gap-1.5 h-5 px-2 rounded-sm border border-amber-500/40 bg-amber-500/10 font-mono text-[10.5px] text-amber-500"
+            className="inline-flex items-center gap-1.5 h-5 px-2 rounded-sm border border-warning/40 bg-warning/10 font-mono text-[10.5px] text-warning"
           >
             <ShieldAlert className="w-3 h-3" strokeWidth={1.5} />
             Disabled — set NANO_VECTOR_NATIVE_ADDRESS
@@ -409,18 +420,14 @@ function ListenerStatusBar({
         )}
         <div className="flex flex-wrap items-center gap-2 font-mono text-[10.5px] text-muted-foreground">
           {enabled && status && (
-            <>
-              <span>
-                {status.client_ca_count} client CA{status.client_ca_count === 1 ? '' : 's'} loaded (
-                {status.ui_client_ca_count} UI-managed)
-              </span>
-              {status.server_not_after && (
-                <span>· server cert expires {formatShortDate(status.server_not_after)}</span>
-              )}
-              <span>
-                · {status.ingest_nodes_enabled}/{status.ingest_nodes_total} nodes active
-              </span>
-            </>
+            <MetaRow
+              className="font-mono text-[10.5px]"
+              items={[
+                `${status.client_ca_count} client CA${status.client_ca_count === 1 ? '' : 's'} loaded (${status.ui_client_ca_count} UI-managed)`,
+                status.server_not_after ? `server cert expires ${formatShortDate(status.server_not_after)}` : null,
+                `${status.ingest_nodes_enabled}/${status.ingest_nodes_total} nodes active`,
+              ]}
+            />
           )}
           {!loading && status && !enabled && (
             <span>
@@ -646,11 +653,9 @@ function GenerateCertSheet({
 
           <div className="rounded border border-border bg-background p-2.5 space-y-2">
             <label className="flex items-center gap-2 cursor-pointer text-[11.5px] font-medium text-foreground">
-              <input
-                type="checkbox"
+              <Checkbox
                 checked={useCsr}
-                onChange={(e) => setUseCsr(e.target.checked)}
-                className="rounded border-border"
+                onCheckedChange={(checked) => setUseCsr(Boolean(checked))}
                 data-testid="vector-mtls-csr-toggle"
               />
               Sign existing CSR (keep private key on sender)
@@ -678,7 +683,7 @@ function GenerateCertSheet({
           </div>
 
           {createMutation.isError && (
-            <div className="rounded border border-red-500/40 bg-red-500/10 px-2.5 py-2 text-[11.5px] text-red-500">
+            <div className="rounded border border-destructive/40 bg-destructive/10 px-2.5 py-2 text-[11.5px] text-destructive">
               {errorMessage(createMutation.error)}
             </div>
           )}
@@ -771,11 +776,9 @@ function RenewCertDialog({
 
             <div className="rounded border border-border bg-background p-2.5 space-y-2">
               <label className="flex items-center gap-2 cursor-pointer text-[11.5px] font-medium text-foreground">
-                <input
-                  type="checkbox"
+                <Checkbox
                   checked={useCsr}
-                  onChange={(e) => setUseCsr(e.target.checked)}
-                  className="rounded border-border"
+                  onCheckedChange={(checked) => setUseCsr(Boolean(checked))}
                 />
                 Sign existing CSR instead of generating a new keypair
               </label>
@@ -792,7 +795,7 @@ function RenewCertDialog({
             </div>
 
             {renewMutation.isError && (
-              <div className="rounded border border-red-500/40 bg-red-500/10 px-2.5 py-2 text-[11.5px] text-red-500">
+              <div className="rounded border border-destructive/40 bg-destructive/10 px-2.5 py-2 text-[11.5px] text-destructive">
                 {errorMessage(renewMutation.error)}
               </div>
             )}
@@ -900,7 +903,7 @@ export function VectorMtlsPanel() {
     },
   });
 
-  const certs = certsQuery.data?.certs ?? [];
+  const certs = useMemo(() => certsQuery.data?.certs ?? [], [certsQuery.data?.certs]);
   const filtered = useMemo(() => {
     const q = queryText.trim().toLowerCase();
     return certs.filter((c) => {
@@ -941,20 +944,21 @@ export function VectorMtlsPanel() {
         </div>
         <div className="flex items-center gap-3 text-[11px] text-muted-foreground">
           {certsQuery.data && (
-            <span className="font-mono text-[10.5px]">
-              {certsQuery.data.active_count} active
-              {certsQuery.data.expiring_soon_count > 0 && (
-                <span className="text-amber-500"> · {certsQuery.data.expiring_soon_count} expiring soon</span>
-              )}
-              {certsQuery.data.revoked_count > 0 && ` · ${certsQuery.data.revoked_count} revoked`}
-            </span>
+            <MetaRow
+              className="font-mono text-[10.5px]"
+              items={[
+                `${certsQuery.data.active_count} active`,
+                certsQuery.data.expiring_soon_count > 0 ? (
+                  <span className="text-warning">{certsQuery.data.expiring_soon_count} expiring soon</span>
+                ) : null,
+                certsQuery.data.revoked_count > 0 ? `${certsQuery.data.revoked_count} revoked` : null,
+              ]}
+            />
           )}
           <label className="inline-flex items-center gap-1.5 cursor-pointer text-[11px]">
-            <input
-              type="checkbox"
+            <Checkbox
               checked={showRevoked}
-              onChange={(e) => setShowRevoked(e.target.checked)}
-              className="rounded border-border"
+              onCheckedChange={(checked) => setShowRevoked(Boolean(checked))}
             />
             Show revoked
           </label>
@@ -966,7 +970,7 @@ export function VectorMtlsPanel() {
           <LoadingIcon className="w-3.5 h-3.5" /> Loading Vector mTLS certificates…
         </div>
       ) : certsQuery.isError ? (
-        <div className="rounded-md border border-red-500/40 bg-red-500/10 p-3 text-[12px] text-red-500">
+        <div className="rounded-md border border-destructive/40 bg-destructive/10 p-3 text-[12px] text-destructive">
           Failed to load Vector mTLS certificates: {errorMessage(certsQuery.error)}
         </div>
       ) : filtered.length === 0 ? (
@@ -997,7 +1001,7 @@ export function VectorMtlsPanel() {
         <div className="rounded-md border border-border bg-card overflow-x-auto">
           <table className="w-full border-collapse text-left">
             <thead>
-              <tr className="border-b border-border text-[10.5px] font-mono uppercase tracking-wider text-muted-foreground">
+              <tr className="border-b border-border text-[11px] font-medium text-muted-foreground">
                 <th className="py-1.5 px-3 font-medium">Sender</th>
                 <th className="py-1.5 px-3 font-medium">Status</th>
                 <th className="py-1.5 px-3 font-medium">Mode</th>
@@ -1029,7 +1033,9 @@ export function VectorMtlsPanel() {
                   </td>
                   <td className="py-1.5 px-3 whitespace-nowrap font-mono text-[10.5px] text-muted-foreground">
                     {cert.mode === 'csr' ? 'CSR' : 'Generated'}
-                    {cert.renewed_count > 0 && ` · ×${cert.renewed_count} renewed`}
+                    {cert.renewed_count > 0 && (
+                      <span className="ml-1.5 text-muted-foreground/80">({cert.renewed_count}× renewed)</span>
+                    )}
                   </td>
                   <td
                     className="py-1.5 px-3 whitespace-nowrap font-mono text-[10.5px] text-muted-foreground"
@@ -1047,9 +1053,9 @@ export function VectorMtlsPanel() {
                         cert.status === 'revoked'
                           ? 'text-muted-foreground'
                           : cert.expired
-                            ? 'text-red-500'
+                            ? 'text-destructive'
                             : cert.expiring_soon
-                              ? 'text-amber-500'
+                              ? 'text-warning'
                               : 'text-muted-foreground',
                       )}
                     >
@@ -1074,7 +1080,7 @@ export function VectorMtlsPanel() {
                           type="button"
                           variant="ghost"
                           size="sm"
-                          className="h-6 px-2 gap-1 text-[11px] text-red-500 hover:text-red-500"
+                          className="h-6 px-2 gap-1 text-[11px] text-destructive hover:text-destructive"
                           onClick={() => setRevokeTarget(cert)}
                           data-testid={`vector-mtls-revoke-${cert.name}`}
                         >

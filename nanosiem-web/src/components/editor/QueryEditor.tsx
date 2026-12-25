@@ -49,7 +49,7 @@ const minimalTheme = EditorView.theme({
   '&': {
     // Per-instance override via inline `--cm-font-size` on the wrapper.
     fontSize: 'var(--cm-font-size, 14px)',
-    fontFamily: '"Geist Mono", Menlo, Courier, monospace',
+    fontFamily: 'var(--font-mono)',
     backgroundColor: 'transparent',
   },
   '&.cm-focused': {

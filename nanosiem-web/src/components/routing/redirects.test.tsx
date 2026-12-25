@@ -98,6 +98,8 @@ describe('legacy hunt redirects', () => {
       const drop = r.query === 'drop' ? ' query="drop"' : '';
       expect(app).toContain(`<Route path="${r.from}" element={<QueryPreservingRedirect to="${r.to}"${drop} />} />`);
     }
-    expect(app.match(/<QueryPreservingRedirect /g)?.length).toBe(LEGACY_HUNT_REDIRECTS.length);
+    expect(app.match(/<Route path="\/hunts\/[^"]*" element={<QueryPreservingRedirect /g)?.length).toBe(
+      LEGACY_HUNT_REDIRECTS.length,
+    );
   });
 });

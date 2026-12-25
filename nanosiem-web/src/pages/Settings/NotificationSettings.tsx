@@ -14,7 +14,11 @@ import { useState, useEffect, useCallback, useMemo } from 'react';
 import { useDocumentTitle } from '@/hooks/useDocumentTitle';
 import { usePivtPage } from '@/contexts/pivt-page';
 import { Button } from '@/components/ui/button';
+import { Checkbox } from '@/components/ui/checkbox';
 import { Input } from '@/components/ui/input';
+import { PageHeader } from '@/components/ui/page-header';
+import { SectionLabel } from '@/components/ui/section-label';
+import { SeverityBadge, StatusText } from '@/components/ui/status-text';
 import { Switch } from '@/components/ui/switch';
 import { Sheet, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from '@/components/ui/sheet';
 import {
@@ -72,11 +76,11 @@ interface ChannelTypeMeta {
 }
 
 const CHANNEL_TYPES: ChannelTypeMeta[] = [
-  { value: 'slack', label: 'Slack', blurb: 'Incoming webhook · Block Kit' },
-  { value: 'teams', label: 'Teams', blurb: 'Incoming webhook · Adaptive Card' },
-  { value: 'pagerduty', label: 'PagerDuty', blurb: 'Events API v2 · routing key' },
+  { value: 'slack', label: 'Slack', blurb: 'Incoming webhook, Block Kit' },
+  { value: 'teams', label: 'Teams', blurb: 'Incoming webhook, Adaptive Card' },
+  { value: 'pagerduty', label: 'PagerDuty', blurb: 'Events API v2, routing key' },
   { value: 'generic', label: 'Generic', blurb: 'HMAC-signed JSON POST' },
-  { value: 'email', label: 'Email', blurb: 'SMTP · coming soon', disabled: true },
+  { value: 'email', label: 'Email', blurb: 'SMTP, coming soon', disabled: true },
 ];
 const CHANNEL_LABEL: Record<ChannelType, string> = {
   slack: 'Slack',
@@ -84,13 +88,6 @@ const CHANNEL_LABEL: Record<ChannelType, string> = {
   pagerduty: 'PagerDuty',
   generic: 'Generic',
   email: 'Email',
-};
-const CHANNEL_BADGE: Record<ChannelType, string> = {
-  slack: 'bg-purple-500/10 text-purple-600 dark:text-purple-400 border-purple-500/20',
-  teams: 'bg-blue-500/10 text-blue-600 dark:text-blue-400 border-blue-500/20',
-  pagerduty: 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border-emerald-500/20',
-  generic: 'bg-muted/40 text-muted-foreground border-border',
-  email: 'bg-muted/40 text-muted-foreground border-border',
 };
 
 interface HeaderRow {
@@ -100,14 +97,6 @@ interface HeaderRow {
 }
 
 let nextHeaderId = 0;
-
-const SEVERITY_COLOR: Record<string, string> = {
-  critical: 'bg-red-500/10 text-red-600 dark:text-red-400 border-red-500/20',
-  high: 'bg-orange-500/10 text-orange-700 dark:text-orange-400 border-orange-500/20',
-  medium: 'bg-amber-500/10 text-amber-700 dark:text-amber-400 border-amber-500/20',
-  low: 'bg-blue-500/10 text-blue-600 dark:text-blue-400 border-blue-500/20',
-  informational: 'bg-muted/40 text-muted-foreground border-border',
-};
 
 /** A readable, secret-safe destination label for the channel list.
  *  F-39: the full URL is never returned — render the non-secret `url_host`. */
@@ -146,7 +135,7 @@ function urlPlaceholder(t: ChannelType): string {
 }
 
 function NotificationSettings() {
-  useDocumentTitle('Notifications - Settings');
+  useDocumentTitle('Notifications');
 
   const { toast } = useToast();
   const [loading, setLoading] = useState(true);
@@ -166,7 +155,7 @@ function NotificationSettings() {
       pageKey: 'settings',
       title: 'Notification Channels',
       facts: [
-        { label: 'channels', value: `${channels.length} total · ${channels.filter((c) => c.enabled).length} enabled` },
+        { label: 'channels', value: `${channels.length} total, ${channels.filter((c) => c.enabled).length} enabled` },
       ],
       data: {
         count: channels.length,
@@ -497,18 +486,22 @@ function NotificationSettings() {
   return (
     <div className="px-6 py-5 space-y-5">
       {/* Page header */}
-      <div className="flex items-center justify-between">
-        <div>
-          <h1 className="text-[18px] font-semibold tracking-tight text-foreground">Notifications</h1>
-          <p className="text-[11.5px] text-muted-foreground mt-0.5">Send alerts to Slack, Teams, PagerDuty or your own web address through <Term id="notification-channel">notification channels</Term></p>
-        </div>
-        {channels.length > 0 && (
-          <Button onClick={openCreate} size="sm" className="h-7 text-[11.5px] px-2.5 gap-1.5" data-testid="add-channel">
-            <Plus className="w-3 h-3" />
-            Add channel
-          </Button>
-        )}
-      </div>
+      <PageHeader
+        title="Notifications"
+        description={
+          <>
+            Send alerts to Slack, Teams, PagerDuty or your own web address through <Term id="notification-channel">notification channels</Term>
+          </>
+        }
+        actions={
+          channels.length > 0 ? (
+            <Button onClick={openCreate} size="sm" className="h-7 text-[11.5px] px-2.5 gap-1.5" data-testid="add-channel">
+              <Plus className="w-3 h-3" />
+              Add channel
+            </Button>
+          ) : undefined
+        }
+      />
 
       {/* Deep-link base URL */}
       <div className="rounded-md border border-border bg-card/40 px-3 py-2.5">
@@ -564,18 +557,18 @@ function NotificationSettings() {
           </Button>
         </div>
       ) : (
-        <div className="rounded-lg border border-border overflow-hidden">
+        <div className="rounded-md border border-border overflow-hidden">
           <div className="overflow-x-auto">
           <table className="w-full">
             <thead>
               <tr className="border-b border-border bg-card/50">
-                <th className="text-left px-3 py-2 font-mono text-[10px] font-semibold uppercase tracking-[0.12em] text-muted-foreground">Name</th>
-                <th className="text-left px-3 py-2 font-mono text-[10px] font-semibold uppercase tracking-[0.12em] text-muted-foreground w-24">Type</th>
-                <th className="text-left px-3 py-2 font-mono text-[10px] font-semibold uppercase tracking-[0.12em] text-muted-foreground">Destination</th>
-                <th className="text-left px-3 py-2 font-mono text-[10px] font-semibold uppercase tracking-[0.12em] text-muted-foreground">Severity</th>
-                <th className="text-left px-3 py-2 font-mono text-[10px] font-semibold uppercase tracking-[0.12em] text-muted-foreground">Events</th>
-                <th className="text-left px-3 py-2 font-mono text-[10px] font-semibold uppercase tracking-[0.12em] text-muted-foreground w-20">Status</th>
-                <th className="text-right px-3 py-2 font-mono text-[10px] font-semibold uppercase tracking-[0.12em] text-muted-foreground w-32">Actions</th>
+                <th className="text-left px-3 py-2 text-[11px] font-medium text-muted-foreground">Name</th>
+                <th className="text-left px-3 py-2 text-[11px] font-medium text-muted-foreground w-24">Type</th>
+                <th className="text-left px-3 py-2 text-[11px] font-medium text-muted-foreground">Destination</th>
+                <th className="text-left px-3 py-2 text-[11px] font-medium text-muted-foreground">Severity</th>
+                <th className="text-left px-3 py-2 text-[11px] font-medium text-muted-foreground">Events</th>
+                <th className="text-left px-3 py-2 text-[11px] font-medium text-muted-foreground w-24">Status</th>
+                <th className="text-right px-3 py-2 text-[11px] font-medium text-muted-foreground w-32">Actions</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-border/60">
@@ -588,18 +581,18 @@ function NotificationSettings() {
                   <td className="px-3 py-2">
                     <div className="flex items-center gap-2">
                       {!c.enabled && (
-                        <AlertTriangle className="w-3 h-3 text-yellow-500 shrink-0" aria-label="Channel disabled" />
+                        <AlertTriangle className="w-3 h-3 text-warning shrink-0" aria-label="Channel disabled" />
                       )}
                       <span className="text-[12.5px] font-medium text-foreground">{c.name}</span>
                       {c.rule_filter && c.rule_filter.length > 0 && (
-                        <span className="font-mono text-[9.5px] text-muted-foreground border border-border rounded px-1 py-0.5" title={`Scoped to ${c.rule_filter.length} rule(s)`}>
+                        <span className="text-[10.5px] text-muted-foreground" title={`Scoped to ${c.rule_filter.length} rule(s)`}>
                           {c.rule_filter.length} rule{c.rule_filter.length > 1 ? 's' : ''}
                         </span>
                       )}
                     </div>
                   </td>
                   <td className="px-3 py-2">
-                    <span className={cn('font-mono text-[10px] font-semibold tracking-[0.08em] uppercase px-1.5 py-0.5 rounded border', CHANNEL_BADGE[c.channel_type])}>
+                    <span className="text-[11.5px] text-foreground">
                       {CHANNEL_LABEL[c.channel_type]}
                     </span>
                   </td>
@@ -610,11 +603,9 @@ function NotificationSettings() {
                   </td>
                   <td className="px-3 py-2">
                     {c.severity_filter && c.severity_filter.length > 0 ? (
-                      <div className="flex flex-wrap gap-1">
+                      <div className="flex flex-wrap gap-2">
                         {c.severity_filter.map(s => (
-                          <span key={s} className={cn('font-mono text-[10px] font-semibold tracking-[0.08em] uppercase px-1.5 py-0.5 rounded border', SEVERITY_COLOR[s] || SEVERITY_COLOR.informational)}>
-                            {s}
-                          </span>
+                          <SeverityBadge key={s} severity={s} />
                         ))}
                       </div>
                     ) : (
@@ -623,9 +614,9 @@ function NotificationSettings() {
                   </td>
                   <td className="px-3 py-2">
                     {c.event_types && c.event_types.length > 0 ? (
-                      <div className="flex flex-wrap gap-1">
+                      <div className="flex flex-wrap gap-1.5">
                         {c.event_types.map(t => (
-                          <span key={t} className="text-[11px] text-muted-foreground border border-border rounded px-1.5 py-0.5">
+                          <span key={t} className="text-[11px] text-muted-foreground">
                             {eventTypeLabel(t)}
                           </span>
                         ))}
@@ -635,16 +626,9 @@ function NotificationSettings() {
                     )}
                   </td>
                   <td className="px-3 py-2">
-                    <span
-                      className={cn(
-                        'font-mono text-[10px] font-semibold uppercase tracking-[0.08em] px-1.5 py-0.5 rounded border w-fit inline-block',
-                        c.enabled
-                          ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border-emerald-500/20'
-                          : 'bg-muted/40 text-muted-foreground border-border',
-                      )}
-                    >
+                    <StatusText tone={c.enabled ? 'success' : 'neutral'}>
                       {c.enabled ? 'Enabled' : 'Disabled'}
-                    </span>
+                    </StatusText>
                   </td>
                   <td className="px-3 py-2">
                     <div className="flex items-center justify-end gap-1" onClick={e => e.stopPropagation()}>
@@ -676,7 +660,7 @@ function NotificationSettings() {
                       <Button
                         variant="ghost"
                         size="sm"
-                        className="h-7 w-7 p-0 text-muted-foreground hover:text-red-600 dark:hover:text-red-400"
+                        className="h-7 w-7 p-0 text-muted-foreground hover:text-destructive"
                         onClick={(e) => { e.stopPropagation(); setDeleteId(c.id); }}
                         title="Delete"
                       >
@@ -696,9 +680,7 @@ function NotificationSettings() {
       <Sheet open={dialogOpen} onOpenChange={setDialogOpen}>
         <SheetContent className="w-[520px] overflow-y-auto border-l border-border bg-card px-0 sm:w-[560px]">
           <SheetHeader className="border-b border-border px-5 pb-3 pt-4 space-y-0">
-            <div className="text-[10px] uppercase tracking-[0.12em] text-muted-foreground font-medium mb-1">
-              Notification channel
-            </div>
+            <SectionLabel className="mb-1">Notification channel</SectionLabel>
             <SheetTitle className="text-[14px] font-semibold text-foreground flex items-center gap-2">
               <Bell className="w-[14px] h-[14px] text-primary" />
               {editing ? 'Edit channel' : 'New channel'}
@@ -801,14 +783,17 @@ function NotificationSettings() {
                     <p className="text-[10.5px] text-muted-foreground">
                       Custom headers are configured. Add rows to replace them, or clear them when changing the URL host.
                     </p>
-                    <label className="inline-flex items-center gap-1.5 text-[11px] text-foreground cursor-pointer">
-                      <input
-                        type="checkbox"
+                    <div className="inline-flex items-center gap-1.5">
+                      <Checkbox
+                        id="clear-stored-headers"
                         checked={clearStoredHeaders}
-                        onChange={(e) => setClearStoredHeaders(e.target.checked)}
+                        onCheckedChange={(v) => setClearStoredHeaders(v === true)}
+                        className="h-3.5 w-3.5"
                       />
-                      Clear stored custom headers
-                    </label>
+                      <label htmlFor="clear-stored-headers" className="text-[11px] text-foreground cursor-pointer">
+                        Clear stored custom headers
+                      </label>
+                    </div>
                   </div>
                 )}
               </div>
@@ -817,7 +802,7 @@ function NotificationSettings() {
             {showSecretField && (
               <div>
                 <label className="block text-[11px] font-medium text-foreground/80 mb-1.5">
-                  {secretLabel} {secretRequired ? <span className="text-red-600 dark:text-red-400 font-normal ml-1">(required)</span> : <span className="text-muted-foreground/70 font-normal ml-1">(optional)</span>}
+                  {secretLabel} {secretRequired ? <span className="text-destructive font-normal ml-1">(required)</span> : <span className="text-muted-foreground/70 font-normal ml-1">(optional)</span>}
                 </label>
                 <Input
                   type="password"
@@ -830,14 +815,17 @@ function NotificationSettings() {
                   className="h-8 text-[12px] font-mono"
                 />
                 {formType === 'generic' && editing?.has_secret && !formSecret && (
-                  <label className="mt-1.5 inline-flex items-center gap-1.5 text-[11px] text-foreground cursor-pointer">
-                    <input
-                      type="checkbox"
+                  <div className="mt-1.5 inline-flex items-center gap-1.5">
+                    <Checkbox
+                      id="clear-stored-secret"
                       checked={clearStoredSecret}
-                      onChange={(e) => setClearStoredSecret(e.target.checked)}
+                      onCheckedChange={(v) => setClearStoredSecret(v === true)}
+                      className="h-3.5 w-3.5"
                     />
-                    Clear stored signing secret
-                  </label>
+                    <label htmlFor="clear-stored-secret" className="text-[11px] text-foreground cursor-pointer">
+                      Clear stored signing secret
+                    </label>
+                  </div>
                 )}
                 {formType === 'generic' && (
                   <p className="text-[10.5px] text-muted-foreground mt-1">
@@ -926,9 +914,13 @@ function NotificationSettings() {
                     type="button"
                     onClick={() => toggleSeverity(s)}
                     className={cn(
-                      'h-6 rounded-sm border px-2 font-mono text-[10px] font-semibold uppercase tracking-[0.08em] transition-colors',
+                      'h-6 rounded-sm border px-2 text-[11px] font-medium capitalize transition-colors',
                       formSeverityFilter.includes(s)
-                        ? SEVERITY_COLOR[s] || 'border-primary bg-primary/15 text-primary'
+                        ? s === 'critical'
+                          ? 'border-destructive/40 bg-destructive/10 text-destructive'
+                          : s === 'high'
+                            ? 'border-warning/40 bg-warning/10 text-warning'
+                            : 'border-primary bg-primary/15 text-primary'
                         : 'border-border bg-card text-muted-foreground hover:text-foreground hover:bg-foreground/5',
                     )}
                   >
@@ -973,7 +965,7 @@ function NotificationSettings() {
       <Sheet open={!!deliveriesId} onOpenChange={() => setDeliveriesId(null)}>
         <SheetContent className="w-[520px] overflow-y-auto border-l border-border bg-card px-0 sm:w-[600px]">
           <SheetHeader className="border-b border-border px-5 pb-3 pt-4 space-y-0">
-            <div className="text-[10px] uppercase tracking-[0.12em] text-muted-foreground font-medium mb-1">Channel</div>
+            <SectionLabel className="mb-1">Channel</SectionLabel>
             <SheetTitle className="text-[14px] font-semibold text-foreground tracking-tight flex items-center gap-2">
               <FileText className="w-[14px] h-[14px] text-primary" />
               Delivery log
@@ -1005,7 +997,7 @@ function NotificationSettings() {
             </div>
           ) : (
             <div className="flex flex-col">
-              <div className="grid grid-cols-[20px_minmax(0,1fr)_60px_60px_minmax(120px,auto)] gap-2 px-5 py-1.5 border-b border-border bg-card/50 text-[10px] uppercase tracking-[0.08em] text-muted-foreground font-medium">
+              <div className="grid grid-cols-[20px_minmax(0,1fr)_60px_60px_minmax(120px,auto)] gap-2 px-5 py-1.5 border-b border-border bg-card/50 text-[11px] text-muted-foreground font-medium">
                 <div></div>
                 <div>Event</div>
                 <div className="text-right">Status</div>
@@ -1015,14 +1007,14 @@ function NotificationSettings() {
               {deliveries.map((d) => (
                 <div key={d.id} className="grid grid-cols-[20px_minmax(0,1fr)_60px_60px_minmax(120px,auto)] gap-2 items-center px-5 py-2 border-b border-border/60 hover:bg-foreground/[0.025] transition-colors">
                   {d.success ? (
-                    <CircleCheck className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" aria-label="Delivered successfully" />
+                    <CircleCheck className="w-3.5 h-3.5 text-success" aria-label="Delivered successfully" />
                   ) : (
-                    <XCircle className="w-3.5 h-3.5 text-red-600 dark:text-red-400" aria-label="Delivery failed" />
+                    <XCircle className="w-3.5 h-3.5 text-destructive" aria-label="Delivery failed" />
                   )}
                   <div className="min-w-0">
                     <div className="font-mono text-[10.5px] text-foreground truncate">{d.event_type}</div>
                     {d.error_message && (
-                      <div className="text-[10.5px] text-red-600 dark:text-red-400 truncate mt-0.5" title={d.error_message}>{d.error_message}</div>
+                      <div className="text-[10.5px] text-destructive truncate mt-0.5" title={d.error_message}>{d.error_message}</div>
                     )}
                   </div>
                   <span className="font-mono text-[10.5px] text-muted-foreground tabular-nums text-right">{d.status_code ?? '—'}</span>
@@ -1046,7 +1038,7 @@ function NotificationSettings() {
           </AlertDialogHeader>
           <AlertDialogFooter className="border-t border-border px-5 py-3">
             <AlertDialogCancel className="h-7 text-[11.5px] px-2.5 border-border">Cancel</AlertDialogCancel>
-            <AlertDialogAction onClick={handleDelete} className="h-7 text-[11.5px] px-2.5 bg-red-600 hover:bg-red-700">Delete</AlertDialogAction>
+            <AlertDialogAction onClick={handleDelete} className="h-7 text-[11.5px] px-2.5 bg-destructive hover:bg-destructive/90 text-destructive-foreground">Delete</AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>

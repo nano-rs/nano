@@ -9,7 +9,7 @@
 import { Decoration, DecorationSet, EditorView, ViewPlugin, ViewUpdate, WidgetType } from '@codemirror/view';
 
 import { isInYamlSection } from './detection-language';
-import { YAML_FIELD_OPTIONS } from './detection-autocomplete';
+import { getDatasetYamlOptions, YAML_FIELD_OPTIONS } from './detection-autocomplete';
 
 // Placeholder values that should be styled as faded and cleared on click
 const PLACEHOLDER_VALUES: Record<string, string> = {
@@ -185,8 +185,14 @@ class EmptyFieldHintWidget extends WidgetType {
 /**
  * Get clickable options for a YAML field
  */
-function getFieldOptions(fieldName: string): Array<{ value: string; label?: string }> | null {
-  const options = YAML_FIELD_OPTIONS[fieldName];
+function getFieldOptions(
+  fieldName: string,
+  continuousBaselines: boolean,
+): Array<{ value: string; label?: string }> | null {
+  const options =
+    fieldName === 'dataset'
+      ? getDatasetYamlOptions(continuousBaselines)
+      : YAML_FIELD_OPTIONS[fieldName];
   if (!options) return null;
 
   // For fields with reasonable number of options, show them all
@@ -201,7 +207,8 @@ function getFieldOptions(fieldName: string): Array<{ value: string; label?: stri
 /**
  * Creates a plugin that shows hints for empty YAML field values
  */
-export function createEmptyFieldHintsPlugin() {
+export function createEmptyFieldHintsPlugin(options?: { continuousBaselines?: boolean }) {
+  const continuousBaselines = Boolean(options?.continuousBaselines);
   return ViewPlugin.fromClass(
     class {
       decorations: DecorationSet;
@@ -242,7 +249,7 @@ export function createEmptyFieldHintsPlugin() {
           const match = line.match(/^(\w+):\s*$/);
           if (match) {
             const fieldName = match[1];
-            const options = getFieldOptions(fieldName);
+            const options = getFieldOptions(fieldName, continuousBaselines);
 
             if (options && options.length > 0) {
               const hintPos = lineOffset + line.length;

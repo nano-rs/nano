@@ -5,6 +5,7 @@ import {
   SiemMigrationApi,
   formatOcsfClass,
   isByoAiRequiredError,
+  isSelfManagedVendor,
 } from './siem-migration';
 import { SourceOnboardingApi } from './source-onboarding';
 
@@ -29,6 +30,8 @@ describe('SiemMigrationApi', () => {
       endpointUrl: 'https://splunk.local:8089',
       credentials: { token: 'tok_secret', tokenScheme: 'bearer' },
       options: { app: 'SplunkEnterpriseSecuritySuite', correlationOnly: true },
+      caPem: '-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----',
+      allowInsecureTls: false,
     });
     expect(longRequest).toHaveBeenNthCalledWith(
       1,
@@ -41,6 +44,8 @@ describe('SiemMigrationApi', () => {
           endpointUrl: 'https://splunk.local:8089',
           credentials: { token: 'tok_secret', tokenScheme: 'bearer' },
           options: { app: 'SplunkEnterpriseSecuritySuite', correlationOnly: true },
+          caPem: '-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----',
+          allowInsecureTls: false,
         }),
       },
       90_000,
@@ -101,6 +106,16 @@ describe('SiemMigrationApi', () => {
     expect(formatOcsfClass(3002)).toBe('3002 Authentication');
     expect(formatOcsfClass(1007)).toBe('1007 Process');
     expect(formatOcsfClass(999999)).toBe('999999');
+
+    expect(isSelfManagedVendor('splunk')).toBe(true);
+    expect(isSelfManagedVendor('elastic')).toBe(true);
+    expect(isSelfManagedVendor('wazuh')).toBe(true);
+    expect(isSelfManagedVendor('qradar')).toBe(true);
+    expect(isSelfManagedVendor('sentinel')).toBe(false);
+    expect(isSelfManagedVendor('chronicle')).toBe(false);
+    expect(isSelfManagedVendor('datadog')).toBe(false);
+    expect(isSelfManagedVendor('sumo_logic')).toBe(false);
+    expect(isSelfManagedVendor('sigma')).toBe(false);
   });
 });
 

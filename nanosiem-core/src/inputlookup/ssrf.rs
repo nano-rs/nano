@@ -322,11 +322,27 @@ impl SsrfValidator {
         builder: reqwest::ClientBuilder,
         proxy: ProxyPolicy,
     ) -> Result<(reqwest::Client, Url), SsrfError> {
+        let (client, validated, _addrs) = self
+            .build_pinned_client_with_addrs(url, builder, proxy)
+            .await?;
+        Ok((client, validated))
+    }
+
+    /// Same as [`Self::build_pinned_client`], also returning the validated
+    /// resolved socket addresses that were pinned into the client (empty for
+    /// IP-literal hosts) so callers can audit whether a private/on-prem address
+    /// was dialed without performing a second DNS lookup.
+    pub async fn build_pinned_client_with_addrs(
+        &self,
+        url: &str,
+        builder: reqwest::ClientBuilder,
+        proxy: ProxyPolicy,
+    ) -> Result<(reqwest::Client, Url, Vec<SocketAddr>), SsrfError> {
         let (validated, addrs) = self.validate_and_resolve(url).await?;
         let client = pin_resolved_addrs(builder, &validated, &addrs, proxy)?
             .build()
             .map_err(|e| SsrfError::ClientBuildFailed(e.to_string()))?;
-        Ok((client, validated))
+        Ok((client, validated, addrs))
     }
 
     /// Validate a URL string before fetching

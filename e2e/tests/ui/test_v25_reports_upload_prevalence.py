@@ -207,11 +207,16 @@ def test_v25_upload_redirect_getting_started_and_prevalence_export(
     )
     page.wait_url(r"/search", timeout_ms=15_000)
 
-    # 3. /prevalence — filter controls + Bearer-authenticated Blob CSV export.
+    # 3. /prevalence — opens unified Baselines workspace on the Rarity tab + Bearer Blob CSV export.
     page.goto("/prevalence")
     page.wait_for(
-        {"role": "heading", "name": uilib.rx(r"What's running across your fleet")},
+        {"role": "heading", "name": uilib.rx(r"^Baselines$")},
         timeout_ms=20_000,
+    )
+    rarity_tab = {"role": "tab", "name": "Rarity", "exact": True}
+    page.wait_for(rarity_tab, timeout_ms=10_000)
+    assert page.attr(rarity_tab, "aria-selected") == "true", (
+        "/prevalence should open the Baselines workspace on the Rarity tab"
     )
     page.wait_for({"css": 'button[aria-label="Time window"]'}, timeout_ms=10_000)
     export_btn = {"role": "button", "name": "Export"}

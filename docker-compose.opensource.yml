@@ -73,7 +73,7 @@ x-nano-egress-env: &nano-egress-env
   NANO_EGRESS_PROXY_REQUIRED: ${NANO_EGRESS_PROXY_REQUIRED:-false}
   DESTINATION_EGRESS_PROXY_URL:
   DESTINATION_EGRESS_PROXY_MODE:
-  NO_PROXY: "localhost,127.0.0.1,::1,postgres,clickhouse,clickhouse-proxy,dragonfly,vector,vector-tap,ingest-proxy,ingest-edge,app-internal-edge,nginx,nano-api,nano-search,nano-jobs,nano-web,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16${NO_PROXY:+,${NO_PROXY}}"
+  NO_PROXY: "localhost,127.0.0.1,::1,postgres,clickhouse,clickhouse-proxy,dragonfly,vector,vector-tap,ingest-proxy,ingest-edge,app-internal-edge,nginx,nano-api,nano-search,nano-jobs,nano-web,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16${NO_PROXY:+,${NO_PROXY:-}}"
   AIRGAP_MODE: ${AIRGAP_MODE:-}
   # BYO AI on a private address (docs/administration/direct-ai-endpoint.md).
   # Read by the shared AI base-URL validator in api, jobs and search.

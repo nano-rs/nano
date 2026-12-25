@@ -3,6 +3,8 @@
 import type { ReactNode } from 'react';
 import { AlertCircle, CheckCircle2, Clock, Info } from 'lucide-react';
 import { LoadingIcon } from '@/components/icons/LoadingIcon';
+import { CodeBlock } from '@/components/ui/code-block';
+import { MetaRow, PageHeader } from '@/components/ui/page-header';
 import { cn } from '@/lib/utils';
 
 export function PipelineNotice({
@@ -95,27 +97,30 @@ export function PipelineStateBadge({ state }: { state: string }) {
 
 export function PipelinePageHeader({
   title,
+  description,
   meta,
   actions,
 }: {
   title: ReactNode;
+  description?: ReactNode;
   meta?: ReactNode;
   actions?: ReactNode;
 }) {
   return (
-    <header className="shrink-0 border-b border-border bg-background px-4 pb-3 pt-3">
-      <div className="flex flex-wrap items-center gap-2">
-        <h1 className="mr-auto text-[16px] font-semibold tracking-[-0.01em]">
-          {title}
-        </h1>
-        {actions}
-      </div>
-      {meta && (
-        <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[10.5px] text-muted-foreground">
-          {meta}
-        </div>
-      )}
-    </header>
+    <div className="shrink-0 border-b border-border bg-background px-4 pb-3 pt-3">
+      <PageHeader
+        title={title}
+        description={description}
+        meta={
+          meta ? (
+            <MetaRow className="gap-x-3 font-mono text-[10.5px]">
+              {meta}
+            </MetaRow>
+          ) : undefined
+        }
+        actions={actions}
+      />
+    </div>
   );
 }
 
@@ -129,9 +134,14 @@ export function JsonInspector({
   if (value === undefined)
     return <p className="p-3 text-[11.5px] text-muted-foreground">{empty}</p>;
   return (
-    <pre className="overflow-auto whitespace-pre-wrap break-all p-3 font-mono text-[11px] leading-5 text-foreground">
-      {JSON.stringify(value, null, 2)}
-    </pre>
+    <CodeBlock
+      language="json"
+      value={value}
+      copyable
+      borderless
+      maxHeightClassName="max-h-none"
+      preClassName="p-3 leading-5"
+    />
   );
 }
 

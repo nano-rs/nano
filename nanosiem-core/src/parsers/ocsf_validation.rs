@@ -22,6 +22,10 @@ use flate2::read::GzDecoder;
 use serde::Deserialize;
 use serde_json::Value;
 
+/// Identifier surfaced in offline OCSF validation diagnostics so operators can distinguish
+/// Log Sources offline contract checks from `ocsf-forge` Gate-3 verifier diagnostics.
+pub const OCSF_VALIDATOR_NAME: &str = "nano-offline-ocsf-validator";
+
 /// The newest embedded OCSF version: what a parser should emit, and what a
 /// validation receipt is bound to.
 pub fn ocsf_validation_version() -> &'static str {
@@ -189,7 +193,11 @@ pub fn validate_ocsf_event(event: &Value) -> OcsfValidationResult {
             return OcsfValidationResult {
                 valid: false,
                 schema_version: "unavailable".to_string(),
-                errors: vec![diagnostic("schema_contract_unavailable", "", error)],
+                errors: vec![diagnostic(
+                    "schema_contract_unavailable",
+                    "",
+                    format!("{error} [validator={OCSF_VALIDATOR_NAME}, ocsf=unavailable]"),
+                )],
                 warnings: Vec::new(),
             };
         }
@@ -533,8 +541,17 @@ fn referenced_object_rules(runtime: &RuntimeContract, class: &SchemaItem) -> Vec
 
 fn finish(
     runtime: &RuntimeContract,
-    errors: Vec<OcsfValidationDiagnostic>,
+    mut errors: Vec<OcsfValidationDiagnostic>,
 ) -> OcsfValidationResult {
+    let suffix = format!(
+        " [validator={OCSF_VALIDATOR_NAME}, ocsf={}]",
+        runtime.contract.version
+    );
+    for err in &mut errors {
+        if !err.message.contains(OCSF_VALIDATOR_NAME) {
+            err.message.push_str(&suffix);
+        }
+    }
     OcsfValidationResult {
         valid: errors.is_empty(),
         schema_version: runtime.contract.version.clone(),

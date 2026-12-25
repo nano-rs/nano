@@ -44,7 +44,7 @@ export function IdentityHeader({
     <div className="bg-card border border-border rounded-lg overflow-hidden">
       <div className="p-4">
         <div className="flex items-start gap-4">
-          <div className="w-14 h-14 rounded-lg bg-gradient-to-br from-[oklch(72%_0.16_60/0.2)] to-[oklch(72%_0.16_60/0.05)] border border-[oklch(72%_0.16_60/0.35)] flex items-center justify-center shrink-0">
+          <div className="w-14 h-14 rounded-md bg-warning/10 border border-warning/30 flex items-center justify-center shrink-0">
             {isRole ? (
               <Shield className="w-6 h-6 text-[oklch(78%_0.14_70)]" strokeWidth={1.5} />
             ) : (
@@ -105,7 +105,7 @@ export function IdentityHeader({
                 k="Last activity"
                 v={
                   <span className="flex items-center gap-1.5">
-                    <span className="w-1.5 h-1.5 rounded-full bg-[oklch(72%_0.16_160)] animate-pulse" />
+                    <span aria-hidden="true" className="w-1.5 h-1.5 rounded-full bg-success" />
                     {formatTs(identity.last_seen)}
                   </span>
                 }

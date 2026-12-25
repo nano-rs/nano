@@ -87,4 +87,58 @@ describe('rule editor overflow menu (NAN-5842)', () => {
     const label = within(menu).getByText('Rule actions');
     expect(classes(label)).toEqual(expect.arrayContaining(['font-mono', 'text-[10px]', 'uppercase']));
   });
+
+  it('disables Promote to alerting for live dataset=deviations rules with clear 2.7.3 explanation', () => {
+    const onPromote = vi.fn();
+    render(
+      <EditorTopBar
+        metadata={{ ...META, dataset: 'deviations', mode: 'live' } as Parameters<typeof EditorTopBar>[0]['metadata']}
+        query="deviation.surprise_bits >= 8"
+        isNewMode={false}
+        apiMode="live"
+        dirty={false}
+        saving={false}
+        valid
+        viewMode="code"
+        onViewMode={() => {}}
+        onBack={() => {}}
+        onSave={() => {}}
+        onPromote={onPromote}
+      />,
+    );
+    const trigger = screen.getByRole('button', { name: 'Rule actions' });
+    fireEvent.keyDown(trigger, { key: 'Enter' });
+    const promoteItem = screen.getByTestId('promote-alerting-disabled');
+    expect(promoteItem.getAttribute('aria-disabled')).toBe('true');
+    expect(promoteItem.getAttribute('title')).toContain('2.7.3');
+    expect(promoteItem.getAttribute('title')).toContain('Staging and Live');
+    fireEvent.click(promoteItem);
+    expect(onPromote).not.toHaveBeenCalled();
+  });
+
+  it('still allows Promote to live for staging dataset=deviations rules', () => {
+    const onPromote = vi.fn();
+    render(
+      <EditorTopBar
+        metadata={{ ...META, dataset: 'deviations', mode: 'staging' } as Parameters<typeof EditorTopBar>[0]['metadata']}
+        query="deviation.surprise_bits >= 8"
+        isNewMode={false}
+        apiMode="staging"
+        dirty={false}
+        saving={false}
+        valid
+        viewMode="code"
+        onViewMode={() => {}}
+        onBack={() => {}}
+        onSave={() => {}}
+        onPromote={onPromote}
+      />,
+    );
+    const trigger = screen.getByRole('button', { name: 'Rule actions' });
+    fireEvent.keyDown(trigger, { key: 'Enter' });
+    const promoteItem = screen.getByRole('menuitem', { name: /Promote to live/i });
+    expect(promoteItem.getAttribute('aria-disabled')).toBeNull();
+    fireEvent.click(promoteItem);
+    expect(onPromote).toHaveBeenCalledTimes(1);
+  });
 });

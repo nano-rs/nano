@@ -8,14 +8,12 @@ import { NumberInput } from '@/components/ui/number-input';
 import { Switch } from '@/components/ui/switch';
 import {
   AlertTriangle,
-  Hash,
-  Globe,
   Save,
   RotateCcw,
-  Network,
 } from 'lucide-react';
 import { LoadingIcon } from '@/components/icons/LoadingIcon';
 import { usePrevalenceSettings, useUpdatePrevalenceSettings } from '@/hooks/use-api';
+import { useDeploymentFlags } from '@/hooks/use-air-gap';
 import { useToast } from '@/hooks/use-toast';
 import { Term } from '@/components/ui/term';
 import { SettingsGroup, SettingsPageHeader, SettingsRow } from '@/components/settings/SettingsForm';
@@ -32,22 +30,16 @@ const DEFAULTS = {
 const TRACKING_OPTIONS = [
   {
     key: 'hash' as const,
-    icon: Hash,
-    color: 'text-primary',
     label: 'Hash tracking',
     hint: 'Track MD5 and SHA256 file hashes across file and process events.',
   },
   {
     key: 'domain' as const,
-    icon: Globe,
-    color: 'text-emerald-600 dark:text-emerald-400',
     label: 'Domain & eTLD+1 tracking',
     hint: 'Track full domains, subdomains, and eTLD+1 registered domains across DNS, HTTP, and network events.',
   },
   {
     key: 'ip' as const,
-    icon: Network,
-    color: 'text-purple-600 dark:text-purple-400',
     label: 'IP address tracking',
     hint: 'Track public destination IPs, source IPs, and web/HTTP client IPs (including X-Forwarded-For).',
   },
@@ -57,6 +49,8 @@ export function PrevalenceSettings() {
   useDocumentTitle('Prevalence Settings');
 
   const { toast } = useToast();
+  const { storageEngine } = useDeploymentFlags();
+  const isNanoSpool = storageEngine === 'nanostore';
   const { data: settings, loading: loadingSettings, error: loadError, refetch } = usePrevalenceSettings();
   const { mutate: updateSettings, loading: saving } = useUpdatePrevalenceSettings();
 
@@ -127,7 +121,7 @@ export function PrevalenceSettings() {
             .filter(Boolean)
             .join(', ') || 'none',
         },
-        { label: 'cache ttl', value: `${cacheTtlSeconds}s` },
+        ...(!isNanoSpool ? [{ label: 'cache ttl', value: `${cacheTtlSeconds}s` }] : []),
       ],
       data: {
         rarity_threshold: rarityThreshold,
@@ -153,16 +147,16 @@ export function PrevalenceSettings() {
   if (loadError) {
     return (
       <div className="px-6 py-5">
-        <div className="rounded-md border border-red-500/30 bg-red-500/10 px-4 py-4 flex items-start gap-2.5">
-          <AlertTriangle className="w-4 h-4 text-red-600 dark:text-red-400 mt-0.5 shrink-0" />
+        <div className="rounded-md border border-destructive/30 bg-destructive/10 px-4 py-4 flex items-start gap-2.5">
+          <AlertTriangle className="w-4 h-4 text-destructive mt-0.5 shrink-0" />
           <div className="flex-1 min-w-0">
-            <div className="text-[12.5px] font-medium text-red-600 dark:text-red-400">Failed to load settings</div>
+            <div className="text-[12.5px] font-medium text-destructive">Failed to load settings</div>
             <div className="text-[11px] text-muted-foreground mt-0.5">{loadError.message}</div>
             <Button
               onClick={() => refetch()}
               variant="outline"
               size="sm"
-              className="h-7 text-[11.5px] px-2.5 mt-2 border-red-500/30 text-red-600 dark:text-red-400"
+              className="h-7 text-[11.5px] px-2.5 mt-2 border-destructive/30 text-destructive"
             >
               Try again
             </Button>
@@ -226,27 +220,23 @@ export function PrevalenceSettings() {
         description="Turning off a category disables prevalence lookups and rarity discovery for that artifact type. On nano/spool, process basenames and parent→child process pairs are tracked automatically alongside hashes, domains/eTLD+1, and public destination, source, and web client IPs."
       >
         <div className="flex flex-col">
-          {TRACKING_OPTIONS.map(({ key, icon: Icon, color, label, hint }) => {
+          {TRACKING_OPTIONS.map(({ key, label, hint }) => {
             const [checked, onChange] = trackingValues[key];
             const switchId = `${baseId}-${key}`;
             return (
-              <div key={key} className="flex items-center justify-between gap-4 py-3 border-b border-border/60">
-                <div className="flex items-center gap-2.5 min-w-0">
-                  <Icon className={`w-4 h-4 shrink-0 ${color}`} />
-                  <div className="min-w-0">
-                    <label htmlFor={switchId} className="text-[12.5px] font-medium text-foreground cursor-pointer">
-                      {label}
-                    </label>
-                    <div className="text-[11px] text-muted-foreground mt-0.5">{hint}</div>
-                  </div>
-                </div>
+              <SettingsRow
+                key={key}
+                label={label}
+                hint={hint}
+                htmlFor={switchId}
+              >
                 <Switch
                   id={switchId}
                   checked={checked}
                   onCheckedChange={onChange}
                   className="h-4 w-7"
                 />
-              </div>
+              </SettingsRow>
             );
           })}
         </div>
@@ -270,34 +260,36 @@ export function PrevalenceSettings() {
             </span>
             <span className="font-mono text-[10.5px] text-muted-foreground">days</span>
           </SettingsRow>
-          <SettingsRow
-            label="Cache TTL"
-            hint={
-              <>
-                How long a ClickHouse lookup answer is reused (<Term id="cache-ttl">TTL</Term>). 0 turns the cache off.
-                nano/spool serves lookups directly from in-memory snapshots. (0–3600 s)
-              </>
-            }
-            hintId={cacheDescId}
-            htmlFor={cacheInputId}
-          >
-            <NumberInput
-              id={cacheInputId}
-              min={0}
-              max={3600}
-              value={cacheTtlSeconds}
-              onChange={setCacheTtlSeconds}
-              aria-describedby={cacheDescId}
-              className="h-8 w-[80px] text-center font-mono text-[12px]"
-            />
-            <span className="font-mono text-[10.5px] text-muted-foreground">sec</span>
-          </SettingsRow>
+          {!isNanoSpool && (
+            <SettingsRow
+              label="Cache TTL"
+              hint={
+                <>
+                  How long a ClickHouse lookup answer is reused (<Term id="cache-ttl">TTL</Term>). 0 turns the cache off.
+                  nano/spool serves lookups directly from in-memory snapshots. (0–3600 s)
+                </>
+              }
+              hintId={cacheDescId}
+              htmlFor={cacheInputId}
+            >
+              <NumberInput
+                id={cacheInputId}
+                min={0}
+                max={3600}
+                value={cacheTtlSeconds}
+                onChange={setCacheTtlSeconds}
+                aria-describedby={cacheDescId}
+                className="h-8 w-[80px] text-center font-mono text-[12px]"
+              />
+              <span className="font-mono text-[10.5px] text-muted-foreground">sec</span>
+            </SettingsRow>
+          )}
         </div>
       </SettingsGroup>
 
       <div className="flex justify-end items-center gap-2 pt-1">
         {hasChanges && (
-          <span className="font-mono text-[10.5px] text-amber-600 dark:text-amber-400">Unsaved changes</span>
+          <span className="text-[11px] text-warning">Unsaved changes</span>
         )}
         <Button
           variant="ghost"

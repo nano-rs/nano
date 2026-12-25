@@ -173,9 +173,46 @@ it('drops the Feed index badge and duplicate header stats while highlighting the
   renderPage();
   await waitFor(() => expect(mocks.list).toHaveBeenCalled());
   expect(screen.queryByText(/Feed index/i)).toBeNull();
-  // Only one "Pending deploy" control exists (the clickable filter chip), and it carries amber highlight.
+  // Only one "Pending deploy" control exists (the clickable filter chip), and it carries semantic warning highlight.
   const pendingButtons = screen.getAllByRole('button', { name: /Pending deploy/ });
   expect(pendingButtons).toHaveLength(1);
   expect(pendingButtons[0].getAttribute('data-warn')).toBe('true');
-  expect(pendingButtons[0].className).toContain('text-amber-');
+  expect(pendingButtons[0].className).toContain('text-warning');
+});
+
+it('shows plain calm Deployed text for healthy deployed sources and syncs filters to URL searchParams', async () => {
+  mocks.sources = [
+    {
+      ...draft('lsrc_healthy', 'Okta System Log'),
+      lifecycle_status: 'active',
+      validated: true,
+      deployed: true,
+      enabled: true,
+      deployed_at: '2026-01-02T00:00:00Z',
+      updated_at: '2026-01-01T00:00:00Z',
+    },
+    {
+      ...draft('lsrc_draft_only', 'Draft Firewall'),
+      lifecycle_status: 'draft',
+      validated: false,
+      deployed: false,
+      enabled: false,
+    },
+  ];
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  render(
+    <QueryClientProvider client={qc}>
+      <MemoryRouter initialEntries={['/ingestion/log-sources?status=deployed&q=Okta']}>
+        <LogSources />
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+  await waitFor(() => expect(mocks.list).toHaveBeenCalled());
+  const nameEl = await screen.findByText('Okta System Log');
+  expect(screen.queryByText('Draft Firewall')).toBeNull();
+  const row = nameEl.closest('tr')!;
+  const statusEl = within(row).getByText('Deployed');
+  expect(statusEl.className).not.toContain('bg-emerald');
+  expect(statusEl.className).not.toContain('bg-success');
+  expect(statusEl.className).not.toContain('border');
 });

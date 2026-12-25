@@ -852,6 +852,16 @@ pub async fn search_stream(
             ));
         }
     } else {
+        // ClickHouse guard: `dataset="deviations"` is strictly `nano/spool`-only.
+        if crate::nano_ocsf::adapter::is_deviations_dataset_request(
+            &request.query,
+            request.dataset.as_deref(),
+        ) {
+            return Err(SearchError::QueryError(
+                "dataset=deviations is only supported on nano/spool storage (not ClickHouse)"
+                    .to_string(),
+            ));
+        }
         // NAN-4915: a hand-off KILLs the interactive query by id, so a
         // hand-off-eligible stream always has one.
         if accept_async && request.request_id.is_none() {

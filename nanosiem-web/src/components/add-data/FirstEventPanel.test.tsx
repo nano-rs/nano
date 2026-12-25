@@ -328,7 +328,7 @@ it('shows instant deterministic 5-Gate + coverage + Parsed OCSF preview first, t
   const strip = await screen.findByTestId('first-event-verification-strip');
   expect(strip.textContent).toContain('5-Gate Pass');
   expect(strip.textContent).toContain('72.0%');
-  expect(screen.getByTestId('first-event-ai-upgrading-badge').textContent).toContain('Instant preview · upgrading with pivt');
+  expect(screen.getByTestId('first-event-ai-upgrading-badge').textContent).toContain('Instant preview — upgrading with pivt');
   expect(screen.getByTestId('sample-preview-parsed-list').textContent).toContain('src_endpoint.ip=45.141.84.201');
   expect(screen.getByTestId('sample-preview-source-label').textContent).toContain('deterministic preview');
   expect(calls.forgePromote).not.toHaveBeenCalled();
@@ -396,7 +396,10 @@ it('shows instant deterministic 5-Gate + coverage + Parsed OCSF preview first, t
   );
   await waitFor(() => expect(screen.getByTestId('first-event-verification-strip').textContent).toContain('96.0%'));
   expect(screen.queryByTestId('first-event-ai-upgrading-badge')).toBeNull();
-  expect(screen.getByTestId('first-event-promoted-badge').textContent).toContain('LIVE · OCSF 1.10.0 · gen 8 · 245 µs');
+  const promotedBadge = screen.getByTestId('first-event-promoted-badge').textContent ?? '';
+  expect(promotedBadge).toContain('Live (OCSF 1.10.0)');
+  expect(promotedBadge).not.toContain('gen 8');
+  expect(promotedBadge).not.toContain('245 µs');
   expect(screen.getByTestId('sample-preview-parsed-list').textContent).toContain('http_request.url.path=/etc/passwd');
   expect(screen.getByTestId('sample-preview-source-label').textContent).toBe('pivt');
   expect(screen.queryByTestId('first-event-pivt-busy-hint')).toBeNull();
@@ -829,7 +832,7 @@ it('passes backparse_recent: true and backparse_all_historical matching checkbox
   expect(screen.getByTestId('first-event-step-live').textContent).toContain('back-parsed 42 recent');
   expect(calls.toast).toHaveBeenCalledWith(
     expect.objectContaining({
-      title: 'Parser live · acme_vpn_ocsf',
+      title: 'Parser live: acme_vpn_ocsf',
       description: expect.stringContaining('back-parsed 42 recent events into OCSF'),
     }),
   );
@@ -838,9 +841,11 @@ it('passes backparse_recent: true and backparse_all_historical matching checkbox
       description: expect.stringContaining('older history queued in slow lane'),
     }),
   );
-  expect(screen.getByTestId('first-event-backparse-strip').textContent).toContain(
-    'Slow-lane back-parse running · 0 parsed · 1,200 remaining',
-  );
+  const backparseStrip = screen.getByTestId('first-event-backparse-strip').textContent ?? '';
+  expect(backparseStrip).toContain('Slow-lane back-parse running');
+  expect(backparseStrip).toContain('0 parsed');
+  expect(backparseStrip).toContain('1,200 remaining');
+  expect(backparseStrip).not.toContain('·');
 });
 
 it('renders older unparsed banner, starts and cancels slow-lane back-parse, and never blocks Finish & view in search', async () => {
@@ -985,11 +990,13 @@ it('renders older unparsed banner, starts and cancels slow-lane back-parse, and 
   fireEvent.click(screen.getByTestId('first-event-start-slow-backparse-btn'));
   await waitFor(() => expect(calls.backparseStart).toHaveBeenCalledWith('lsrc_bp2'));
 
-  await waitFor(() =>
-    expect(screen.getByTestId('first-event-backparse-strip').textContent).toContain(
-      'Slow-lane back-parse running · 600 parsed · 1,800 remaining',
-    ),
-  );
+  await waitFor(() => {
+    const text = screen.getByTestId('first-event-backparse-strip').textContent ?? '';
+    expect(text).toContain('Slow-lane back-parse running');
+    expect(text).toContain('600 parsed');
+    expect(text).toContain('1,800 remaining');
+    expect(text).not.toContain('·');
+  });
   expect(screen.getByTestId('first-event-cancel-slow-backparse-btn')).toBeTruthy();
 
   // Finish & view in search must remain enabled and clickable while slow-lane runs
@@ -1091,12 +1098,12 @@ it('displays prominent target OCSF class badge (single + multi-class) and amber 
   });
 
   const classBadge = await screen.findByTestId('first-event-target-class-badge');
-  expect(classBadge.textContent).toContain('4001 · Network Activity');
-  expect(classBadge.textContent).toContain('4003 · DNS Activity');
-  expect(classBadge.className).not.toContain('text-amber-500');
+  expect(classBadge.textContent).toContain('4001 Network Activity');
+  expect(classBadge.textContent).toContain('4003 DNS Activity');
+  expect(classBadge.className).not.toContain('text-warning');
 
   const warningsBox = await screen.findByTestId('first-event-verification-warnings');
-  expect(warningsBox.textContent).toContain('[Gate4 · FAB-001]');
+  expect(warningsBox.textContent).toContain('[Gate4 / FAB-001]');
   expect(warningsBox.textContent).toContain('connection_info.direction_id');
   expect(warningsBox.textContent).toContain('Compiler synthesized default direction_id=0');
   expect(screen.getByTestId('first-event-promote-btn')).toBeTruthy();
@@ -1172,8 +1179,8 @@ it('highlights Base Event (0) target class badge in amber and resolves built-in 
   });
 
   const classBadge = await screen.findByTestId('first-event-target-class-badge');
-  expect(classBadge.textContent).toContain('0 · Base Event');
-  expect(classBadge.className).toContain('text-amber-500');
+  expect(classBadge.textContent).toContain('0 Base Event');
+  expect(classBadge.className).toContain('text-warning');
   expect(screen.queryByTestId('first-event-verification-warnings')).toBeNull();
 });
 

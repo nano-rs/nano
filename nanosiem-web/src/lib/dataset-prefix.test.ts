@@ -10,7 +10,12 @@ describe('dataset prefix', () => {
       query: '| timechart span=1h count by severity',
     });
     expect(splitDatasetPrefix('dataset=risk')).toEqual({ dataset: 'risk', query: '' });
+    expect(splitDatasetPrefix('dataset=deviations family="cloud_iam"')).toEqual({
+      dataset: 'deviations',
+      query: 'family="cloud_iam"',
+    });
     expect(datasetOfQuery('dataset=signals rule_name="x"')).toBe('signals');
+    expect(datasetOfQuery('dataset=deviations subject="alice"')).toBe('deviations');
   });
 
   it('leaves anything else alone', () => {

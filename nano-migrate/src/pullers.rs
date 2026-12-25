@@ -11,15 +11,24 @@
 //! - Enforces HTTPS-only in production (`allow_http: false`); loopback HTTP is
 //!   strictly restricted to `#[cfg(test)]` harnesses and cannot be toggled via
 //!   API input.
-//! - Rejects cloud metadata endpoints, link-local, loopback, and private IP
-//!   ranges (RFC1918 only when an operator explicitly sets
-//!   `NANO_SIEM_MIGRATION_ALLOW_PRIVATE_NETWORKS=true`, while cloud metadata
-//!   stays permanently blocked).
+//! - Rejects cloud metadata endpoints, link-local, loopback, and non-HTTPS URLs.
+//!   On self-hosted deployments, RFC 1918 / IPv6-ULA private networks are allowed
+//!   for self-managed on-prem SIEMs (`Splunk`, `Elastic`, `Wazuh`, `Qradar`) unless
+//!   explicitly opted out via `NANO_SIEM_MIGRATION_ALLOW_PRIVATE_NETWORKS=false`.
+//!   On hosted enclaves (`NANO_ENCLAVE_ID` / `NANO_ENCLAVE_SLUG` /
+//!   `NANO_HOSTED_INGEST_MODE` / `DEPLOYMENT_MODE=managed|demo`), public-only SSRF
+//!   and strict TLS verification are unconditionally enforced.
+//! - Supports optional ephemeral custom CA PEM bundles (`ca_pem`, <= 64 KiB) and
+//!   opt-in self-signed TLS bypass (`allow_insecure_tls`, strictly refused on hosted
+//!   enclaves and cloud SaaS vendors) while preserving SSRF DNS-pinning and redirect
+//!   blocking.
 //! - Caps response body reads at 10 MiB (`nanosiem_core::http_body::read_capped`),
 //!   pagination at 20 pages, and pulled rules at 500 rules per request.
-//! - Credentials are zeroized on drop, redacted in `Debug`, never persisted,
-//!   and never echoed in logs or errors.
+//! - Credentials and `ca_pem` are redacted in `Debug`, never persisted,
+//!   and never echoed in logs or errors; credentials are zeroized on drop.
 
+use std::net::IpAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::LazyLock;
 use std::time::Duration;
 
@@ -52,6 +61,12 @@ pub const MAX_PULL_RULES: usize = 500;
 /// Maximum number of API pages fetched in one pull operation.
 pub const MAX_PULL_PAGES: usize = 20;
 
+/// Maximum byte size of an optional custom CA PEM certificate bundle (64 KiB).
+pub const MAX_CA_PEM_BYTES: usize = 64 * 1024;
+
+/// Maximum number of X.509 certificates permitted inside a single `ca_pem` bundle.
+pub const MAX_CA_PEM_CERTS: usize = 16;
+
 /// Per-request HTTP timeout for vendor rule APIs.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -66,6 +81,8 @@ pub const DEFAULT_QRADAR_API_VERSION: &str = "20.0";
 pub enum PullError {
     #[error("invalid pull request: {0}")]
     InvalidRequest(String),
+    #[error("pull policy denied: {0}")]
+    PolicyDenied(String),
     #[error("SSRF policy blocked target URL: {0}")]
     SsrfBlocked(String),
     #[error("vendor API request failed: {0}")]
@@ -234,7 +251,7 @@ pub struct VendorPullOptions {
 }
 
 /// Parameters for a live read-only vendor rule API pull.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct LivePullRequest {
     pub vendor: VendorKind,
     /// Base URL for self-managed/custom endpoints (Splunk, Elastic, Wazuh, QRadar,
@@ -244,6 +261,41 @@ pub struct LivePullRequest {
     pub credentials: PullCredentials,
     pub options: VendorPullOptions,
     pub max_rules: usize,
+    /// Optional X.509 PEM certificate bundle (internal corporate CA or pinned
+    /// self-signed cert, <= 64 KiB, <= 16 certs). Redacted in `Debug` and never
+    /// logged or persisted.
+    pub ca_pem: Option<String>,
+    /// Opt-in bypass of TLS certificate verification for self-managed/on-prem
+    /// vendors (`Splunk`, `Elastic`, `Wazuh`, `Qradar`). Strictly refused on
+    /// hosted enclaves and on public cloud SaaS vendors.
+    pub allow_insecure_tls: bool,
+}
+
+impl std::fmt::Debug for LivePullRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LivePullRequest")
+            .field("vendor", &self.vendor)
+            .field(
+                "endpoint_url",
+                &self
+                    .endpoint_url
+                    .as_deref()
+                    .map(redact_url_for_log),
+            )
+            .field("credentials", &self.credentials)
+            .field("options", &self.options)
+            .field("max_rules", &self.max_rules)
+            .field(
+                "ca_pem",
+                &if self.ca_pem.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+                    "[REDACTED]"
+                } else {
+                    "<none>"
+                },
+            )
+            .field("allow_insecure_tls", &self.allow_insecure_tls)
+            .finish()
+    }
 }
 
 /// Output of a vendor rule pull or paste parse.
@@ -255,64 +307,191 @@ pub struct PullResult {
     pub rules: Vec<VendorRule>,
     pub truncated: bool,
     pub warnings: Vec<String>,
+    /// Whether the live pull dialed an RFC 1918 / IPv6-ULA private-network
+    /// target (used for audit logging; always `false` for public endpoints and
+    /// offline paste/upload parses).
+    #[serde(default)]
+    pub used_private_network: bool,
 }
 
-/// Outbound network security policy for vendor rule pullers.
+/// Outbound network & TLS security policy for vendor rule pullers.
 #[derive(Debug, Clone)]
 pub struct PullNetworkPolicy {
     allow_http: bool,
+    hosted_enclave: bool,
     allow_private_networks: bool,
+    allow_insecure_tls: bool,
     allow_loopback_for_tests: bool,
     pub max_response_bytes: usize,
     pub max_pages: usize,
 }
 
-fn rfc1918_and_ula_cidrs() -> Vec<IpCidr> {
+static RFC1918_AND_ULA_CIDRS: LazyLock<Vec<IpCidr>> = LazyLock::new(|| {
     ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"]
         .into_iter()
         .map(|cidr| IpCidr::parse(cidr).expect("static RFC1918/ULA CIDR is valid"))
         .collect()
+});
+
+fn rfc1918_and_ula_cidrs() -> Vec<IpCidr> {
+    RFC1918_AND_ULA_CIDRS.clone()
+}
+
+fn is_rfc1918_or_ula(ip: IpAddr) -> bool {
+    RFC1918_AND_ULA_CIDRS.iter().any(|cidr| cidr.contains(ip))
+}
+
+/// Detect hosted/managed enclave execution from environment variables.
+///
+/// Returns `true` whenever ANY hosted/managed deployment marker is set:
+/// - `NANO_ENCLAVE_ID` (non-empty)
+/// - `NANO_ENCLAVE_SLUG` (non-empty)
+/// - `NANO_HOSTED_INGEST_MODE` (non-empty, e.g. `https_edge`)
+/// - `DEPLOYMENT_MODE` is `"managed"`, `"demo"`, or `"hosted"` (case-insensitive)
+pub fn is_hosted_enclave_from_lookup<F>(lookup: F) -> bool
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let non_empty = |k: &str| lookup(k).is_some_and(|v| !v.trim().is_empty());
+    if non_empty("NANO_ENCLAVE_ID")
+        || non_empty("NANO_ENCLAVE_SLUG")
+        || non_empty("NANO_HOSTED_INGEST_MODE")
+    {
+        return true;
+    }
+    lookup("DEPLOYMENT_MODE").is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "managed" | "demo" | "hosted"
+        )
+    })
+}
+
+/// Detect hosted/managed enclave execution from the current process environment.
+pub fn is_hosted_enclave() -> bool {
+    is_hosted_enclave_from_lookup(|k| std::env::var(k).ok())
 }
 
 impl Default for PullNetworkPolicy {
     fn default() -> Self {
-        let allow_private = std::env::var("NANO_SIEM_MIGRATION_ALLOW_PRIVATE_NETWORKS")
-            .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"));
-        Self {
-            allow_http: false,
-            allow_private_networks: allow_private,
-            allow_loopback_for_tests: false,
-            max_response_bytes: MAX_RESPONSE_BYTES,
-            max_pages: MAX_PULL_PAGES,
-        }
+        Self::from_lookup(false, |k| std::env::var(k).ok())
     }
 }
 
 impl PullNetworkPolicy {
-    /// Strict production policy: HTTPS-only, rejects private/loopback/link-local/IMDS.
-    pub fn production_strict() -> Self {
+    /// Resolve deployment policy from an explicit hosted-mode override plus an
+    /// environment variable lookup (pure and deterministic for unit tests).
+    ///
+    /// - **Hosted enclaves** (`force_hosted == true` or any hosted marker env var
+    ///   is set): unconditionally enforces public-only SSRF and strict TLS
+    ///   verification, ignoring `NANO_SIEM_MIGRATION_ALLOW_PRIVATE_NETWORKS`.
+    /// - **Self-hosted deployments**: defaults to permitting RFC 1918 / IPv6-ULA
+    ///   for self-managed SIEM vendors (`Splunk`, `Elastic`, `Wazuh`, `Qradar`)
+    ///   and opt-in `allow_insecure_tls`, while honoring
+    ///   `NANO_SIEM_MIGRATION_ALLOW_PRIVATE_NETWORKS=false` as an explicit hard
+    ///   opt-out. Loopback, link-local, cloud metadata, and `http://` remain
+    ///   strictly blocked in all production policies.
+    pub fn from_lookup<F>(force_hosted: bool, lookup: F) -> Self
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let hosted = force_hosted || is_hosted_enclave_from_lookup(&lookup);
+        if hosted {
+            return Self::hosted_enclave();
+        }
+        let allow_private = match lookup("NANO_SIEM_MIGRATION_ALLOW_PRIVATE_NETWORKS")
+            .map(|v| v.trim().to_ascii_lowercase())
+            .filter(|v| !v.is_empty())
+            .as_deref()
+        {
+            None => true,
+            Some("1" | "true" | "yes" | "on") => true,
+            Some("0" | "false" | "no" | "off") => false,
+            Some(other) => {
+                tracing::warn!(
+                    value = other,
+                    "Unrecognized NANO_SIEM_MIGRATION_ALLOW_PRIVATE_NETWORKS value; failing closed (disabling private-network pulls)"
+                );
+                false
+            }
+        };
         Self {
             allow_http: false,
-            allow_private_networks: false,
+            hosted_enclave: false,
+            allow_private_networks: allow_private,
+            allow_insecure_tls: true,
             allow_loopback_for_tests: false,
             max_response_bytes: MAX_RESPONSE_BYTES,
             max_pages: MAX_PULL_PAGES,
         }
     }
 
-    /// Production policy permitting operator-approved RFC1918 / IPv6-ULA on-prem SIEM
-    /// endpoints via explicit `allowed_cidrs` while STILL enforcing HTTPS-only and
-    /// blocking loopback (`127.0.0.0/8`, `::1`), link-local (`169.254.0.0/16`, `fe80::/10`),
-    /// and cloud metadata endpoints.
-    pub fn production_with_private_networks() -> Self {
+    /// Resolve policy for the current process given an explicit `is_hosted` flag
+    /// (e.g. from `ApiConfig::deployment_mode != SelfHosted`).
+    pub fn for_deployment(is_hosted: bool) -> Self {
+        Self::from_lookup(is_hosted, |k| std::env::var(k).ok())
+    }
+
+    /// Hosted-enclave hard-lock policy: HTTPS-only, public-only SSRF, refuses
+    /// RFC 1918 / ULA / loopback / link-local / IMDS and refuses `allow_insecure_tls`.
+    pub fn hosted_enclave() -> Self {
         Self {
             allow_http: false,
-            allow_private_networks: true,
+            hosted_enclave: true,
+            allow_private_networks: false,
+            allow_insecure_tls: false,
             allow_loopback_for_tests: false,
             max_response_bytes: MAX_RESPONSE_BYTES,
             max_pages: MAX_PULL_PAGES,
         }
+    }
+
+    /// Strict production policy: HTTPS-only, rejects private/loopback/link-local/IMDS
+    /// and rejects `allow_insecure_tls`.
+    pub fn production_strict() -> Self {
+        Self {
+            allow_http: false,
+            hosted_enclave: false,
+            allow_private_networks: false,
+            allow_insecure_tls: false,
+            allow_loopback_for_tests: false,
+            max_response_bytes: MAX_RESPONSE_BYTES,
+            max_pages: MAX_PULL_PAGES,
+        }
+    }
+
+    /// Self-hosted production policy permitting RFC1918 / IPv6-ULA on-prem SIEM
+    /// endpoints for self-managed vendors via explicit `allowed_cidrs` and opt-in
+    /// `allow_insecure_tls`, while STILL enforcing HTTPS-only and blocking
+    /// loopback (`127.0.0.0/8`, `::1`), link-local (`169.254.0.0/16`, `fe80::/10`),
+    /// and cloud metadata endpoints.
+    pub fn production_with_private_networks() -> Self {
+        Self {
+            allow_http: false,
+            hosted_enclave: false,
+            allow_private_networks: true,
+            allow_insecure_tls: true,
+            allow_loopback_for_tests: false,
+            max_response_bytes: MAX_RESPONSE_BYTES,
+            max_pages: MAX_PULL_PAGES,
+        }
+    }
+
+    /// Whether this policy enforces hosted-enclave hard locks.
+    pub fn is_hosted_enclave(&self) -> bool {
+        self.hosted_enclave
+    }
+
+    /// Whether this policy allows RFC 1918 / ULA private-network pulls for
+    /// self-managed on-prem vendors.
+    pub fn allows_private_networks(&self) -> bool {
+        self.allow_private_networks && !self.hosted_enclave
+    }
+
+    /// Whether this policy permits opt-in `allow_insecure_tls` for self-managed
+    /// on-prem vendors.
+    pub fn allows_insecure_tls(&self) -> bool {
+        self.allow_insecure_tls && !self.hosted_enclave
     }
 
     /// Test-only policy permitting loopback HTTP mock servers while still
@@ -321,7 +500,25 @@ impl PullNetworkPolicy {
     pub fn loopback_test_only() -> Self {
         Self {
             allow_http: true,
+            hosted_enclave: false,
             allow_private_networks: true,
+            allow_insecure_tls: true,
+            allow_loopback_for_tests: true,
+            max_response_bytes: MAX_RESPONSE_BYTES,
+            max_pages: MAX_PULL_PAGES,
+        }
+    }
+
+    /// Test-only policy permitting loopback HTTPS mock servers (enforcing
+    /// `allow_http = false`) with selectable hosted-enclave enforcement for real
+    /// rustls TLS verification tests.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn loopback_https_test_only(hosted_enclave: bool) -> Self {
+        Self {
+            allow_http: false,
+            hosted_enclave,
+            allow_private_networks: !hosted_enclave,
+            allow_insecure_tls: !hosted_enclave,
             allow_loopback_for_tests: true,
             max_response_bytes: MAX_RESPONSE_BYTES,
             max_pages: MAX_PULL_PAGES,
@@ -333,14 +530,16 @@ impl PullNetworkPolicy {
     pub fn loopback_test_with_limits(max_response_bytes: usize, max_pages: usize) -> Self {
         Self {
             allow_http: true,
+            hosted_enclave: false,
             allow_private_networks: true,
+            allow_insecure_tls: true,
             allow_loopback_for_tests: true,
             max_response_bytes,
             max_pages,
         }
     }
 
-    fn ssrf_validator(&self) -> SsrfValidator {
+    fn ssrf_validator_for(&self, vendor: VendorKind) -> SsrfValidator {
         if self.allow_loopback_for_tests {
             return SsrfValidator::new(SsrfConfig {
                 allow_http: self.allow_http,
@@ -349,10 +548,11 @@ impl PullNetworkPolicy {
                 ..Default::default()
             });
         }
+        let permit_rfc1918 = self.allows_private_networks() && vendor.is_self_managed();
         SsrfValidator::new(SsrfConfig {
             allow_http: self.allow_http,
             allow_private_networks: false,
-            allowed_cidrs: if self.allow_private_networks {
+            allowed_cidrs: if permit_rfc1918 {
                 rfc1918_and_ula_cidrs()
             } else {
                 Vec::new()
@@ -360,6 +560,180 @@ impl PullNetworkPolicy {
             max_redirects: 0,
             ..Default::default()
         })
+    }
+}
+
+#[derive(Clone)]
+struct ResolvedTlsConfig {
+    ca_certs: Vec<reqwest::Certificate>,
+    allow_insecure_tls: bool,
+}
+
+struct PullExecContext<'a> {
+    vendor: VendorKind,
+    policy: &'a PullNetworkPolicy,
+    tls: ResolvedTlsConfig,
+    used_private_network: AtomicBool,
+}
+
+fn contains_private_key_pem(pem: &str) -> bool {
+    pem.contains("PRIVATE KEY-----")
+}
+
+/// Validate and parse optional `ca_pem` + enforce `allow_insecure_tls` policy
+/// BEFORE any DNS lookup or outbound connection is attempted.
+fn resolve_tls_config(
+    req: &LivePullRequest,
+    policy: &PullNetworkPolicy,
+) -> Result<ResolvedTlsConfig, PullError> {
+    if req.allow_insecure_tls {
+        if policy.is_hosted_enclave() {
+            return Err(PullError::PolicyDenied(
+                "allow_insecure_tls is prohibited on hosted enclaves; provide a valid public certificate or an optional custom CA PEM bundle instead".into(),
+            ));
+        }
+        if !policy.allows_insecure_tls() {
+            return Err(PullError::PolicyDenied(
+                "allow_insecure_tls is disabled by server TLS policy; provide a custom CA PEM bundle instead".into(),
+            ));
+        }
+        if !req.vendor.is_self_managed() {
+            return Err(PullError::InvalidRequest(format!(
+                "allow_insecure_tls is only supported for self-managed on-prem SIEMs (Splunk, Elastic, Wazuh, QRadar), not {}",
+                req.vendor.display_name()
+            )));
+        }
+    }
+
+    let ca_certs = match req.ca_pem.as_deref() {
+        None => Vec::new(),
+        Some(untrimmed) => {
+            if untrimmed.len() > MAX_CA_PEM_BYTES {
+                return Err(PullError::InvalidRequest(format!(
+                    "ca_pem exceeds maximum size of {MAX_CA_PEM_BYTES} bytes (64 KiB)"
+                )));
+            }
+            let raw = untrimmed.trim();
+            if raw.is_empty() {
+                Vec::new()
+            } else {
+                if contains_private_key_pem(raw) {
+                    return Err(PullError::InvalidRequest(
+                        "ca_pem must contain only public X.509 CA certificates, not private keys"
+                            .into(),
+                    ));
+                }
+                let begin_any_count = raw.matches("-----BEGIN ").count();
+                let begin_cert_count = raw.matches("-----BEGIN CERTIFICATE-----").count();
+                let end_cert_count = raw.matches("-----END CERTIFICATE-----").count();
+                if begin_cert_count == 0
+                    || begin_cert_count != end_cert_count
+                    || begin_any_count != begin_cert_count
+                {
+                    return Err(PullError::InvalidRequest(
+                        "invalid ca_pem: expected one or more X.509 certificates in PEM format (-----BEGIN CERTIFICATE----- ... -----END CERTIFICATE-----)".into(),
+                    ));
+                }
+                if begin_cert_count > MAX_CA_PEM_CERTS {
+                    return Err(PullError::InvalidRequest(format!(
+                        "ca_pem contains too many certificates (maximum {MAX_CA_PEM_CERTS})"
+                    )));
+                }
+                let certs = reqwest::Certificate::from_pem_bundle(raw.as_bytes()).map_err(|_| {
+                    PullError::InvalidRequest(
+                        "invalid ca_pem: failed to parse X.509 certificate PEM bundle".into(),
+                    )
+                })?;
+                if certs.is_empty() || certs.len() != begin_cert_count {
+                    return Err(PullError::InvalidRequest(
+                        "invalid ca_pem: one or more PEM certificate blocks could not be parsed"
+                            .into(),
+                    ));
+                }
+                certs
+            }
+        }
+    };
+
+    Ok(ResolvedTlsConfig {
+        ca_certs,
+        allow_insecure_tls: req.allow_insecure_tls,
+    })
+}
+
+fn is_tls_cert_error(lower: &str) -> bool {
+    lower.contains("invalid peer certificate")
+        || lower.contains("unknownissuer")
+        || lower.contains("unknown issuer")
+        || lower.contains("self-signed")
+        || lower.contains("self signed")
+        || lower.contains("notvalidforname")
+        || lower.contains("certificate verify failed")
+        || lower.contains("badcertificate")
+        || lower.contains("bad certificate")
+        || lower.contains("webpki")
+        || (lower.contains("certificate")
+            && (lower.contains("expired")
+                || lower.contains("notvalid")
+                || lower.contains("untrusted")
+                || lower.contains("tls")
+                || lower.contains("handshake")
+                || lower.contains("invalid")))
+}
+
+fn format_upstream_request_error(
+    err: reqwest::Error,
+    ctx: &PullExecContext<'_>,
+) -> String {
+    let raw = request_error(err);
+    let lower = raw.to_ascii_lowercase();
+    if is_tls_cert_error(&lower) {
+        if ctx.vendor.is_self_managed() {
+            if ctx.policy.allows_insecure_tls() {
+                if !ctx.tls.ca_certs.is_empty() {
+                    return format!(
+                        "TLS certificate verification failed ({raw}). The provided custom CA PEM did not verify the server certificate (check that you pasted the issuing CA certificate and that the URL hostname/IP matches the certificate SAN), or enable 'Allow self-signed TLS certificate' under TLS & Network (on-prem)."
+                    );
+                }
+                return format!(
+                    "TLS certificate verification failed ({raw}). On-prem SIEMs commonly use a private corporate CA or self-signed certificate — expand 'TLS & Network (on-prem)' to paste your CA PEM certificate bundle or enable 'Allow self-signed TLS certificate'."
+                );
+            }
+            return format!(
+                "TLS certificate verification failed ({raw}). Hosted enclaves require valid TLS certificate verification — expand 'TLS & Network (on-prem)' to supply your internal CA certificate (PEM), or export rules and use Paste / Upload Export."
+            );
+        }
+        return format!(
+            "TLS certificate verification failed ({raw}). Verify the vendor endpoint hostname and TLS certificate chain."
+        );
+    }
+    raw
+}
+
+fn map_ssrf_error(err: SsrfError, policy: &PullNetworkPolicy, vendor: VendorKind) -> PullError {
+    match err {
+        SsrfError::PrivateIpBlocked(_) => {
+            if policy.is_hosted_enclave() {
+                PullError::SsrfBlocked(format!(
+                    "{err}. Hosted enclaves cannot connect to RFC 1918 / private internal networks; use a publicly reachable HTTPS endpoint or Paste / Upload Export."
+                ))
+            } else if !vendor.is_self_managed() {
+                PullError::SsrfBlocked(format!(
+                    "{err}. Cloud SaaS vendor {} must use a public HTTPS endpoint.",
+                    vendor.display_name()
+                ))
+            } else if !policy.allows_private_networks() {
+                PullError::SsrfBlocked(format!(
+                    "{err}. Private RFC 1918 pulls are disabled by server policy (NANO_SIEM_MIGRATION_ALLOW_PRIVATE_NETWORKS=false). Unset it or set NANO_SIEM_MIGRATION_ALLOW_PRIVATE_NETWORKS=true to allow on-prem SIEM pulls."
+                ))
+            } else {
+                PullError::SsrfBlocked(err.to_string())
+            }
+        }
+        SsrfError::HttpNotAllowed => PullError::SsrfBlocked(
+            "HTTP URLs are not allowed; use https:// (custom corporate CA PEM and self-signed on-prem TLS are supported under TLS & Network)".into(),
+        ),
+        other => PullError::SsrfBlocked(other.to_string()),
     }
 }
 
@@ -373,20 +747,40 @@ pub async fn pull_vendor_rules_with_policy(
     req: &LivePullRequest,
     policy: &PullNetworkPolicy,
 ) -> Result<PullResult, PullError> {
-    let max_rules = req.max_rules.clamp(1, MAX_PULL_RULES);
-    match req.vendor {
-        VendorKind::Splunk => pull_splunk(req, policy, max_rules).await,
-        VendorKind::Sentinel => pull_sentinel(req, policy, max_rules).await,
-        VendorKind::Chronicle => pull_chronicle(req, policy, max_rules).await,
-        VendorKind::Elastic => pull_elastic(req, policy, max_rules).await,
-        VendorKind::Wazuh => pull_wazuh(req, policy, max_rules).await,
-        VendorKind::Datadog => pull_datadog(req, policy, max_rules).await,
-        VendorKind::SumoLogic => pull_sumo_logic(req, policy, max_rules).await,
-        VendorKind::Qradar => pull_qradar(req, policy, max_rules).await,
-        VendorKind::Sigma => Err(PullError::InvalidRequest(
+    if req.vendor == VendorKind::Sigma {
+        return Err(PullError::InvalidRequest(
             "Sigma YAML does not use a live API; submit Sigma content with mode=manual_paste or file_upload".into(),
-        )),
+        ));
     }
+
+    let tls = resolve_tls_config(req, policy)?;
+    let ctx = PullExecContext {
+        vendor: req.vendor,
+        policy,
+        tls,
+        used_private_network: AtomicBool::new(false),
+    };
+
+    let max_rules = req.max_rules.clamp(1, MAX_PULL_RULES);
+    let mut result = match req.vendor {
+        VendorKind::Splunk => pull_splunk(req, &ctx, max_rules).await?,
+        VendorKind::Sentinel => pull_sentinel(req, &ctx, max_rules).await?,
+        VendorKind::Chronicle => pull_chronicle(req, &ctx, max_rules).await?,
+        VendorKind::Elastic => pull_elastic(req, &ctx, max_rules).await?,
+        VendorKind::Wazuh => pull_wazuh(req, &ctx, max_rules).await?,
+        VendorKind::Datadog => pull_datadog(req, &ctx, max_rules).await?,
+        VendorKind::SumoLogic => pull_sumo_logic(req, &ctx, max_rules).await?,
+        VendorKind::Qradar => pull_qradar(req, &ctx, max_rules).await?,
+        VendorKind::Sigma => unreachable!("handled above"),
+    };
+
+    result.used_private_network = ctx.used_private_network.load(Ordering::Relaxed);
+    if ctx.tls.allow_insecure_tls {
+        result.warnings.push(
+            "Connected with TLS certificate verification disabled (allowInsecureTls=true). Supply your internal CA PEM when available.".into(),
+        );
+    }
+    Ok(result)
 }
 
 // ---------------------------------------------------------------------------
@@ -396,7 +790,7 @@ pub async fn pull_vendor_rules_with_policy(
 async fn pinned_get_json(
     url: &Url,
     headers: &HeaderMap,
-    policy: &PullNetworkPolicy,
+    ctx: &PullExecContext<'_>,
     operator_configured: bool,
 ) -> Result<Value, PullError> {
     let bytes = pinned_request_bytes(
@@ -404,7 +798,7 @@ async fn pinned_get_json(
         url,
         headers,
         None,
-        policy,
+        ctx,
         operator_configured,
     )
     .await?;
@@ -417,7 +811,7 @@ async fn pinned_request_bytes(
     url: &Url,
     headers: &HeaderMap,
     form_body: Option<&[(&str, &str)]>,
-    policy: &PullNetworkPolicy,
+    ctx: &PullExecContext<'_>,
     operator_configured: bool,
 ) -> Result<Vec<u8>, PullError> {
     // Defense in depth: rule pullers may only GET, or POST strictly for
@@ -426,15 +820,42 @@ async fn pinned_request_bytes(
         return Err(PullError::InvalidRequest("unsupported HTTP method".into()));
     }
 
-    let validator = policy.ssrf_validator();
-    let builder = reqwest::Client::builder()
+    // Ensure the workspace aws-lc-rs CryptoProvider is installed before reqwest
+    // initializes rustls (idempotent Once guard; prevents multi-provider panic
+    // when nano-migrate is called outside nanosiem-api's main()).
+    nanosiem_core::db::tls_provider::install_default_crypto_provider();
+
+    let validator = ctx.policy.ssrf_validator_for(ctx.vendor);
+    let mut builder = reqwest::Client::builder()
         .timeout(REQUEST_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
         .user_agent("nano-siem-migration-hub/1.0 (read-only)");
 
-    let (client, validated_url) = validator
-        .build_pinned_client(url.as_str(), builder, ProxyPolicy::Direct)
-        .await?;
+    for cert in &ctx.tls.ca_certs {
+        builder = builder.add_root_certificate(cert.clone());
+    }
+    if ctx.tls.allow_insecure_tls {
+        builder = builder.danger_accept_invalid_certs(true);
+    }
+
+    let (client, validated_url, pinned_addrs) = validator
+        .build_pinned_client_with_addrs(url.as_str(), builder, ProxyPolicy::Direct)
+        .await
+        .map_err(|e| map_ssrf_error(e, ctx.policy, ctx.vendor))?;
+
+    let literal_ip = validated_url.host_str().and_then(|h| {
+        h.trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<IpAddr>()
+            .ok()
+    });
+    if literal_ip
+        .into_iter()
+        .chain(pinned_addrs.iter().map(|a| a.ip()))
+        .any(is_rfc1918_or_ula)
+    {
+        ctx.used_private_network.store(true, Ordering::Relaxed);
+    }
 
     let mut req = client.request(method, validated_url.clone()).headers(headers.clone());
     if let Some(form) = form_body {
@@ -444,7 +865,7 @@ async fn pinned_request_bytes(
     let resp = req
         .send()
         .await
-        .map_err(|e| PullError::Upstream(request_error(e)))?;
+        .map_err(|e| PullError::Upstream(format_upstream_request_error(e, ctx)))?;
 
     let status = resp.status();
     if !status.is_success() {
@@ -461,7 +882,7 @@ async fn pinned_request_bytes(
         )));
     }
 
-    read_capped(resp, policy.max_response_bytes)
+    read_capped(resp, ctx.policy.max_response_bytes)
         .await
         .map_err(|e| PullError::ResponseTooLarge(e.to_string()))
 }
@@ -555,7 +976,7 @@ fn validate_gcp_location(raw: &str) -> Result<String, PullError> {
 
 async fn pull_splunk(
     req: &LivePullRequest,
-    policy: &PullNetworkPolicy,
+    ctx: &PullExecContext<'_>,
     max_rules: usize,
 ) -> Result<PullResult, PullError> {
     let base = require_base_url(req.endpoint_url.as_deref(), VendorKind::Splunk)?;
@@ -603,7 +1024,7 @@ async fn pull_splunk(
     let mut truncated = false;
     let mut warnings = Vec::new();
 
-    for page in 0..policy.max_pages {
+    for page in 0..ctx.policy.max_pages {
         let mut url = base_path.clone();
         url.set_query(None);
         url.query_pairs_mut()
@@ -611,7 +1032,7 @@ async fn pull_splunk(
             .append_pair("count", &page_size.to_string())
             .append_pair("offset", &offset.to_string());
 
-        let body = pinned_get_json(&url, &headers, policy, true).await?;
+        let body = pinned_get_json(&url, &headers, ctx, true).await?;
         let entries = body
             .get("entry")
             .and_then(Value::as_array)
@@ -719,9 +1140,9 @@ async fn pull_splunk(
         if total.is_some_and(|t| offset >= t) || page_len < page_size {
             break;
         }
-        if page + 1 >= policy.max_pages {
+        if page + 1 >= ctx.policy.max_pages {
             truncated = true;
-            warnings.push(format!("Pulled page count reached cap ({})", policy.max_pages));
+            warnings.push(format!("Pulled page count reached cap ({})", ctx.policy.max_pages));
             break;
         }
     }
@@ -732,6 +1153,7 @@ async fn pull_splunk(
         rules,
         truncated,
         warnings,
+        used_private_network: false,
     })
 }
 
@@ -741,7 +1163,7 @@ async fn pull_splunk(
 
 async fn pull_sentinel(
     req: &LivePullRequest,
-    policy: &PullNetworkPolicy,
+    ctx: &PullExecContext<'_>,
     max_rules: usize,
 ) -> Result<PullResult, PullError> {
     let sub = req
@@ -802,7 +1224,7 @@ async fn pull_sentinel(
                 ("client_secret", client_secret),
                 ("scope", "https://management.azure.com/.default"),
             ]),
-            policy,
+            ctx,
             false,
         )
         .await?;
@@ -859,8 +1281,8 @@ async fn pull_sentinel(
     let mut truncated = false;
     let mut warnings = Vec::new();
 
-    for page in 0..policy.max_pages {
-        let body = pinned_get_json(&next_url, &headers, policy, operator_configured).await?;
+    for page in 0..ctx.policy.max_pages {
+        let body = pinned_get_json(&next_url, &headers, ctx, operator_configured).await?;
         let items = body
             .get("value")
             .and_then(Value::as_array)
@@ -933,9 +1355,9 @@ async fn pull_sentinel(
         let Some(next_link) = body.get("nextLink").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
             break;
         };
-        if page + 1 >= policy.max_pages {
+        if page + 1 >= ctx.policy.max_pages {
             truncated = true;
-            warnings.push(format!("Pulled page count reached cap ({})", policy.max_pages));
+            warnings.push(format!("Pulled page count reached cap ({})", ctx.policy.max_pages));
             break;
         }
         let parsed_next = Url::parse(next_link)
@@ -955,6 +1377,7 @@ async fn pull_sentinel(
         rules,
         truncated,
         warnings,
+        used_private_network: false,
     })
 }
 
@@ -964,7 +1387,7 @@ async fn pull_sentinel(
 
 async fn pull_chronicle(
     req: &LivePullRequest,
-    policy: &PullNetworkPolicy,
+    ctx: &PullExecContext<'_>,
     max_rules: usize,
 ) -> Result<PullResult, PullError> {
     let project = req
@@ -1042,7 +1465,7 @@ async fn pull_chronicle(
     let mut truncated = false;
     let mut warnings = Vec::new();
 
-    for page in 0..policy.max_pages {
+    for page in 0..ctx.policy.max_pages {
         let mut url = base_rules_url.clone();
         url.set_query(None);
         {
@@ -1054,7 +1477,7 @@ async fn pull_chronicle(
             }
         }
 
-        let body = pinned_get_json(&url, &headers, policy, operator_configured).await?;
+        let body = pinned_get_json(&url, &headers, ctx, operator_configured).await?;
         let items = body
             .get("rules")
             .and_then(Value::as_array)
@@ -1124,9 +1547,9 @@ async fn pull_chronicle(
         if page_token.is_none() {
             break;
         }
-        if page + 1 >= policy.max_pages {
+        if page + 1 >= ctx.policy.max_pages {
             truncated = true;
-            warnings.push(format!("Pulled page count reached cap ({})", policy.max_pages));
+            warnings.push(format!("Pulled page count reached cap ({})", ctx.policy.max_pages));
             break;
         }
     }
@@ -1137,6 +1560,7 @@ async fn pull_chronicle(
         rules,
         truncated,
         warnings,
+        used_private_network: false,
     })
 }
 
@@ -1146,7 +1570,7 @@ async fn pull_chronicle(
 
 async fn pull_elastic(
     req: &LivePullRequest,
-    policy: &PullNetworkPolicy,
+    ctx: &PullExecContext<'_>,
     max_rules: usize,
 ) -> Result<PullResult, PullError> {
     let base = require_base_url(req.endpoint_url.as_deref(), VendorKind::Elastic)?;
@@ -1189,14 +1613,14 @@ async fn pull_elastic(
     let mut truncated = false;
     let mut warnings = Vec::new();
 
-    for page in 1..=policy.max_pages {
+    for page in 1..=ctx.policy.max_pages {
         let mut url = find_url.clone();
         url.set_query(None);
         url.query_pairs_mut()
             .append_pair("page", &page.to_string())
             .append_pair("per_page", &per_page.to_string());
 
-        let body = pinned_get_json(&url, &headers, policy, true).await?;
+        let body = pinned_get_json(&url, &headers, ctx, true).await?;
         let items = body
             .get("data")
             .and_then(Value::as_array)
@@ -1231,9 +1655,9 @@ async fn pull_elastic(
         if !has_more {
             break;
         }
-        if page >= policy.max_pages {
+        if page >= ctx.policy.max_pages {
             truncated = true;
-            warnings.push(format!("Pulled page count reached cap ({})", policy.max_pages));
+            warnings.push(format!("Pulled page count reached cap ({})", ctx.policy.max_pages));
             break;
         }
     }
@@ -1244,6 +1668,7 @@ async fn pull_elastic(
         rules,
         truncated,
         warnings,
+        used_private_network: false,
     })
 }
 
@@ -1321,7 +1746,7 @@ fn elastic_json_to_vendor_rule(item: &Value) -> VendorRule {
 
 async fn pull_wazuh(
     req: &LivePullRequest,
-    policy: &PullNetworkPolicy,
+    ctx: &PullExecContext<'_>,
     max_rules: usize,
 ) -> Result<PullResult, PullError> {
     let base = require_base_url(req.endpoint_url.as_deref(), VendorKind::Wazuh)?;
@@ -1343,7 +1768,7 @@ async fn pull_wazuh(
             &auth_url,
             &auth_headers,
             None,
-            policy,
+            ctx,
             true,
         )
         .await?;
@@ -1376,14 +1801,14 @@ async fn pull_wazuh(
     let mut truncated = false;
     let mut warnings = Vec::new();
 
-    for page in 0..policy.max_pages {
+    for page in 0..ctx.policy.max_pages {
         let mut url = rules_url.clone();
         url.set_query(None);
         url.query_pairs_mut()
             .append_pair("offset", &offset.to_string())
             .append_pair("limit", &limit.to_string());
 
-        let body = pinned_get_json(&url, &headers, policy, true).await?;
+        let body = pinned_get_json(&url, &headers, ctx, true).await?;
         let items = body
             .pointer("/data/affected_items")
             .and_then(Value::as_array)
@@ -1463,9 +1888,9 @@ async fn pull_wazuh(
         if total.is_some_and(|t| offset >= t) || page_len < limit {
             break;
         }
-        if page + 1 >= policy.max_pages {
+        if page + 1 >= ctx.policy.max_pages {
             truncated = true;
-            warnings.push(format!("Pulled page count reached cap ({})", policy.max_pages));
+            warnings.push(format!("Pulled page count reached cap ({})", ctx.policy.max_pages));
             break;
         }
     }
@@ -1476,6 +1901,7 @@ async fn pull_wazuh(
         rules,
         truncated,
         warnings,
+        used_private_network: false,
     })
 }
 
@@ -1495,7 +1921,7 @@ fn wazuh_level_to_severity(level: u64) -> &'static str {
 
 async fn pull_datadog(
     req: &LivePullRequest,
-    policy: &PullNetworkPolicy,
+    ctx: &PullExecContext<'_>,
     max_rules: usize,
 ) -> Result<PullResult, PullError> {
     let api_key = req
@@ -1552,14 +1978,14 @@ async fn pull_datadog(
     let mut truncated = false;
     let mut warnings = Vec::new();
 
-    for page_num in 0..policy.max_pages {
+    for page_num in 0..ctx.policy.max_pages {
         let mut url = rules_url.clone();
         url.set_query(None);
         url.query_pairs_mut()
             .append_pair("page[size]", &page_size.to_string())
             .append_pair("page[number]", &page_num.to_string());
 
-        let body = pinned_get_json(&url, &headers, policy, operator_configured).await?;
+        let body = pinned_get_json(&url, &headers, ctx, operator_configured).await?;
         let items = body
             .get("data")
             .and_then(Value::as_array)
@@ -1589,9 +2015,9 @@ async fn pull_datadog(
         if total.is_some_and(|t| (page_num + 1) * page_size >= t) || page_len < page_size {
             break;
         }
-        if page_num + 1 >= policy.max_pages {
+        if page_num + 1 >= ctx.policy.max_pages {
             truncated = true;
-            warnings.push(format!("Pulled page count reached cap ({})", policy.max_pages));
+            warnings.push(format!("Pulled page count reached cap ({})", ctx.policy.max_pages));
             break;
         }
     }
@@ -1602,6 +2028,7 @@ async fn pull_datadog(
         rules,
         truncated,
         warnings,
+        used_private_network: false,
     })
 }
 
@@ -1665,7 +2092,7 @@ fn datadog_json_to_vendor_rule(item: &Value) -> VendorRule {
 
 async fn pull_sumo_logic(
     req: &LivePullRequest,
-    policy: &PullNetworkPolicy,
+    ctx: &PullExecContext<'_>,
     max_rules: usize,
 ) -> Result<PullResult, PullError> {
     let access_id = req
@@ -1726,14 +2153,14 @@ async fn pull_sumo_logic(
     let mut truncated = false;
     let mut warnings = Vec::new();
 
-    for page in 0..policy.max_pages {
+    for page in 0..ctx.policy.max_pages {
         let mut url = rules_url.clone();
         url.set_query(None);
         url.query_pairs_mut()
             .append_pair("limit", &limit.to_string())
             .append_pair("offset", &offset.to_string());
 
-        let body = pinned_get_json(&url, &headers, policy, operator_configured).await?;
+        let body = pinned_get_json(&url, &headers, ctx, operator_configured).await?;
         let items = body
             .pointer("/data/objects")
             .or_else(|| body.get("data"))
@@ -1764,9 +2191,9 @@ async fn pull_sumo_logic(
         if !has_next || page_len < limit {
             break;
         }
-        if page + 1 >= policy.max_pages {
+        if page + 1 >= ctx.policy.max_pages {
             truncated = true;
-            warnings.push(format!("Pulled page count reached cap ({})", policy.max_pages));
+            warnings.push(format!("Pulled page count reached cap ({})", ctx.policy.max_pages));
             break;
         }
     }
@@ -1777,6 +2204,7 @@ async fn pull_sumo_logic(
         rules,
         truncated,
         warnings,
+        used_private_network: false,
     })
 }
 
@@ -1849,7 +2277,7 @@ fn sumo_json_to_vendor_rule(item: &Value) -> VendorRule {
 
 async fn pull_qradar(
     req: &LivePullRequest,
-    policy: &PullNetworkPolicy,
+    ctx: &PullExecContext<'_>,
     max_rules: usize,
 ) -> Result<PullResult, PullError> {
     let base = require_base_url(req.endpoint_url.as_deref(), VendorKind::Qradar)?;
@@ -1888,7 +2316,7 @@ async fn pull_qradar(
     let mut truncated = false;
     let mut warnings = Vec::new();
 
-    for page in 0..policy.max_pages {
+    for page in 0..ctx.policy.max_pages {
         let end = start + page_size - 1;
         let mut headers = HeaderMap::new();
         headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
@@ -1899,7 +2327,7 @@ async fn pull_qradar(
             header_val(&format!("items={start}-{end}"))?,
         );
 
-        let body = pinned_get_json(&rules_url, &headers, policy, true).await?;
+        let body = pinned_get_json(&rules_url, &headers, ctx, true).await?;
         let items = body.as_array().cloned().unwrap_or_default();
         if items.is_empty() {
             break;
@@ -1955,9 +2383,9 @@ async fn pull_qradar(
         if page_len < page_size {
             break;
         }
-        if page + 1 >= policy.max_pages {
+        if page + 1 >= ctx.policy.max_pages {
             truncated = true;
-            warnings.push(format!("Pulled page count reached cap ({})", policy.max_pages));
+            warnings.push(format!("Pulled page count reached cap ({})", ctx.policy.max_pages));
             break;
         }
         start += page_len;
@@ -1969,6 +2397,7 @@ async fn pull_qradar(
         rules,
         truncated,
         warnings,
+        used_private_network: false,
     })
 }
 
@@ -1994,14 +2423,14 @@ pub fn parse_pasted_rules(
 
     let mut rules = match format {
         RuleFormat::SigmaYaml => parse_sigma_yaml(trimmed)?,
-        RuleFormat::Spl => parse_spl_paste(trimmed, default_name),
+        RuleFormat::Spl => parse_spl_paste(trimmed, default_name)?,
         RuleFormat::Kql => parse_kql_paste(trimmed, default_name)?,
-        RuleFormat::Yaral => parse_yaral_paste(trimmed, default_name),
+        RuleFormat::Yaral => parse_yaral_paste(trimmed, default_name)?,
         RuleFormat::ElasticJson => parse_elastic_paste(trimmed)?,
         RuleFormat::WazuhXml => parse_wazuh_xml(trimmed)?,
         RuleFormat::DatadogJson => parse_datadog_paste(trimmed)?,
         RuleFormat::SumoJson => parse_sumo_paste(trimmed)?,
-        RuleFormat::QradarAql => parse_qradar_aql_paste(trimmed, default_name),
+        RuleFormat::QradarAql => parse_qradar_aql_paste(trimmed, default_name)?,
     };
 
     if rules.is_empty() {
@@ -2025,6 +2454,7 @@ pub fn parse_pasted_rules(
         rules,
         truncated,
         warnings,
+        used_private_network: false,
     })
 }
 
@@ -2139,6 +2569,101 @@ pub(crate) fn contains_yaml_anchor_or_alias(input: &str) -> bool {
     false
 }
 
+fn split_rule_documents(input: &str) -> Vec<String> {
+    let mut chunks = Vec::new();
+    let mut cur = Vec::new();
+    for line in input.lines() {
+        if line.trim() == "---" {
+            let joined = cur.join("\n").trim().to_string();
+            if !joined.is_empty() {
+                chunks.push(joined);
+            }
+            cur.clear();
+        } else {
+            cur.push(line);
+        }
+    }
+    let joined = cur.join("\n").trim().to_string();
+    if !joined.is_empty() {
+        chunks.push(joined);
+    }
+    chunks
+}
+
+fn is_plausible_spl(raw: &str) -> bool {
+    static SPL_PREDICATE_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)(?:^|[\s(])[A-Za-z_][A-Za-z0-9_.:-]*\s*(?:!=|>=|<=|=|>|<|\bIN\s*\()")
+            .expect("static spl predicate regex")
+    });
+    static SPL_PIPE_CMD_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\|\s*[A-Za-z_][A-Za-z0-9_]*").expect("static spl pipe regex")
+    });
+    static SPL_LEADING_CMD_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)^\s*(?:search|tstats|mstats|datamodel|from|inputlookup|metadata|rest)\b\s+\S")
+            .expect("static spl leading command regex")
+    });
+
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    SPL_PIPE_CMD_RE.is_match(trimmed)
+        || SPL_PREDICATE_RE.is_match(trimmed)
+        || SPL_LEADING_CMD_RE.is_match(trimmed)
+}
+
+fn is_plausible_kql(raw: &str) -> bool {
+    static KQL_PIPE_OP_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?i)\|\s*(?:where|summarize|project|project-away|project-keep|project-rename|project-reorder|extend|join|union|distinct|count|take|limit|top|sort|order|parse|parse-where|mv-expand|mv-apply|evaluate|make-series|render|search|invoke|lookup|as|serialize|scan|sample|fork|facet|datatable)\b",
+        )
+        .expect("static kql pipe op regex")
+    });
+    static KQL_STMT_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)^\s*(?:let\s+[A-Za-z_]\w*\s*=|union\b\s+\S|search\b\s+\S|datatable\s*\()")
+            .expect("static kql stmt regex")
+    });
+    static KQL_WHERE_PRED_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?i)\bwhere\b[\s\S]*(?:==|!=|=~|!~|[<>]=?|\b(?:contains|has|has_any|has_all|startswith|endswith|matches\s+regex|in~?)\b)",
+        )
+        .expect("static kql where regex")
+    });
+
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    KQL_PIPE_OP_RE.is_match(trimmed)
+        || KQL_STMT_RE.is_match(trimmed)
+        || KQL_WHERE_PRED_RE.is_match(trimmed)
+}
+
+fn is_plausible_qradar_aql(raw: &str) -> bool {
+    static AQL_SELECT_FROM_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?is)\bSELECT\b[\s\S]+\bFROM\b\s+[A-Za-z_][A-Za-z0-9_]*")
+            .expect("static aql select-from regex")
+    });
+    static AQL_WHERE_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?is)\bWHERE\b[\s\S]+(?:!=|<>|>=|<=|=|>|<|\b(?:ILIKE|LIKE|IMATCHES|MATCHES|IN|IS\s+NOT\s+NULL|IS\s+NULL)\b)",
+        )
+        .expect("static aql where regex")
+    });
+    static QRADAR_RULE_CLAUSE_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)(?:^|\n)\s*(?:and\s+)?when\s+\S+\s+\S+")
+            .expect("static qradar rule clause regex")
+    });
+
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    AQL_SELECT_FROM_RE.is_match(trimmed)
+        || AQL_WHERE_RE.is_match(trimmed)
+        || QRADAR_RULE_CLAUSE_RE.is_match(trimmed)
+}
+
 fn parse_sigma_yaml(input: &str) -> Result<Vec<VendorRule>, PullError> {
     use serde::Deserialize as _;
     if contains_yaml_anchor_or_alias(input) {
@@ -2156,11 +2681,31 @@ fn parse_sigma_yaml(input: &str) -> Result<Vec<VendorRule>, PullError> {
         if value.is_null() {
             continue;
         }
-        let title = value
+        if !value.is_object() {
+            return Err(PullError::ParseError(
+                "Invalid Sigma YAML: each rule must be a YAML mapping with `title` and `detection` fields".into(),
+            ));
+        }
+        let Some(title) = value
             .get("title")
             .and_then(Value::as_str)
-            .unwrap_or("Sigma Rule")
-            .to_string();
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+        else {
+            return Err(PullError::ParseError(
+                "Invalid Sigma YAML: each rule must be a YAML mapping with `title` and `detection` fields".into(),
+            ));
+        };
+        let has_valid_detection = value
+            .get("detection")
+            .and_then(Value::as_object)
+            .is_some_and(|map| !map.is_empty());
+        if !has_valid_detection {
+            return Err(PullError::ParseError(
+                "Invalid Sigma YAML: each rule must be a YAML mapping with `title` and `detection` fields".into(),
+            ));
+        }
         let id = value
             .get("id")
             .and_then(Value::as_str)
@@ -2171,18 +2716,19 @@ fn parse_sigma_yaml(input: &str) -> Result<Vec<VendorRule>, PullError> {
             .and_then(Value::as_array)
             .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
             .unwrap_or_default();
-        let mut tactics = Vec::new();
-        let mut techniques = Vec::new();
+        let mut raw_tactics = Vec::new();
+        let mut raw_techniques = Vec::new();
         for tag in &tags {
             let lower = tag.to_ascii_lowercase();
             if let Some(rest) = lower.strip_prefix("attack.") {
-                if rest.starts_with('t') && rest[1..].chars().next().is_some_and(|c| c.is_ascii_digit()) {
-                    techniques.push(rest.to_ascii_uppercase());
-                } else {
-                    tactics.push(rest.replace('_', " "));
+                if let Some(tech) = crate::canonicalize_mitre_technique(rest) {
+                    raw_techniques.push(tech);
+                } else if let Some(tac) = crate::canonicalize_mitre_tactic(rest) {
+                    raw_tactics.push(tac);
                 }
             }
         }
+        let (tactics, techniques) = crate::normalize_mitre_mappings(&raw_tactics, &raw_techniques);
         let raw_yaml = serde_yaml::to_string(&value).unwrap_or_else(|_| input.to_string());
         rules.push(VendorRule {
             vendor: VendorKind::Sigma,
@@ -2210,7 +2756,7 @@ fn parse_sigma_yaml(input: &str) -> Result<Vec<VendorRule>, PullError> {
     Ok(rules)
 }
 
-fn parse_spl_paste(input: &str, default_name: Option<&str>) -> Vec<VendorRule> {
+fn parse_spl_paste(input: &str, default_name: Option<&str>) -> Result<Vec<VendorRule>, PullError> {
     // Support Splunk savedsearches.conf stanzas (`[Rule Name]\nsearch = ...`) or raw SPL blocks.
     if input.lines().any(|l| l.trim().starts_with('[') && l.trim().ends_with(']'))
         && input.to_ascii_lowercase().contains("search")
@@ -2219,9 +2765,18 @@ fn parse_spl_paste(input: &str, default_name: Option<&str>) -> Vec<VendorRule> {
         let mut cur_name: Option<String> = None;
         let mut cur_search = String::new();
         let mut cur_desc: Option<String> = None;
-        let flush = |out: &mut Vec<VendorRule>, name: &mut Option<String>, search: &mut String, desc: &mut Option<String>| {
+        let flush = |out: &mut Vec<VendorRule>,
+                     name: &mut Option<String>,
+                     search: &mut String,
+                     desc: &mut Option<String>|
+         -> Result<(), PullError> {
             if let (Some(n), false) = (name.take(), search.trim().is_empty()) {
                 let s = search.trim().to_string();
+                if !is_plausible_spl(&s) {
+                    return Err(PullError::ParseError(format!(
+                        "Invalid Splunk SPL in stanza `{n}`: expected a search predicate (field=value) or SPL pipe command"
+                    )));
+                }
                 let id = format!("spl_{}", out.len() + 1);
                 out.push(VendorRule {
                     vendor: VendorKind::Splunk,
@@ -2240,11 +2795,12 @@ fn parse_spl_paste(input: &str, default_name: Option<&str>) -> Vec<VendorRule> {
             }
             search.clear();
             *desc = None;
+            Ok(())
         };
         for line in input.lines() {
             let t = line.trim();
             if t.starts_with('[') && t.ends_with(']') && t.len() > 2 {
-                flush(&mut out, &mut cur_name, &mut cur_search, &mut cur_desc);
+                flush(&mut out, &mut cur_name, &mut cur_search, &mut cur_desc)?;
                 cur_name = Some(t[1..t.len() - 1].trim().to_string());
             } else if let Some((k, v)) = t.split_once('=') {
                 match k.trim().to_ascii_lowercase().as_str() {
@@ -2254,133 +2810,140 @@ fn parse_spl_paste(input: &str, default_name: Option<&str>) -> Vec<VendorRule> {
                 }
             }
         }
-        flush(&mut out, &mut cur_name, &mut cur_search, &mut cur_desc);
+        flush(&mut out, &mut cur_name, &mut cur_search, &mut cur_desc)?;
         if !out.is_empty() {
-            return out;
+            return Ok(out);
         }
     }
 
-    input
-        .split("\n---\n")
-        .enumerate()
-        .filter_map(|(i, chunk)| {
-            let raw = chunk.trim();
-            if raw.is_empty() {
-                return None;
-            }
-            Some(VendorRule {
-                vendor: VendorKind::Splunk,
-                format: RuleFormat::Spl,
-                vendor_rule_id: format!("spl_paste_{}", i + 1),
-                name: default_name
-                    .map(|n| if i == 0 { n.to_string() } else { format!("{n} #{}", i + 1) })
-                    .unwrap_or_else(|| format!("Splunk SPL Rule #{}", i + 1)),
-                description: None,
-                severity: None,
-                enabled: true,
-                raw_rule: raw.to_string(),
-                metadata: json!({}),
-                mitre_tactics: Vec::new(),
-                mitre_techniques: extract_mitre_techniques_from_text(raw),
-                tags: vec!["splunk".into()],
-            })
-        })
-        .collect()
+    let chunks = split_rule_documents(input);
+    let mut rules = Vec::with_capacity(chunks.len());
+    for (i, raw) in chunks.into_iter().enumerate() {
+        if !is_plausible_spl(&raw) {
+            return Err(PullError::ParseError(
+                "Invalid Splunk SPL: expected a search predicate (e.g. `index=... field=value`), pipe command (`| stats`, `| tstats`), or savedsearches.conf stanza".into(),
+            ));
+        }
+        rules.push(VendorRule {
+            vendor: VendorKind::Splunk,
+            format: RuleFormat::Spl,
+            vendor_rule_id: format!("spl_paste_{}", i + 1),
+            name: default_name
+                .map(|n| if i == 0 { n.to_string() } else { format!("{n} #{}", i + 1) })
+                .unwrap_or_else(|| format!("Splunk SPL Rule #{}", i + 1)),
+            description: None,
+            severity: None,
+            enabled: true,
+            mitre_techniques: extract_mitre_techniques_from_text(&raw),
+            raw_rule: raw,
+            metadata: json!({}),
+            mitre_tactics: Vec::new(),
+            tags: vec!["splunk".into()],
+        });
+    }
+    Ok(rules)
 }
 
 fn parse_kql_paste(input: &str, default_name: Option<&str>) -> Result<Vec<VendorRule>, PullError> {
     // Allow pasting Sentinel ARM alertRules JSON OR raw KQL query blocks.
     if input.starts_with('{') || input.starts_with('[') {
-        if let Ok(v) = serde_json::from_str::<Value>(input) {
-            let items = if let Some(arr) = v.get("value").and_then(Value::as_array) {
-                arr.clone()
-            } else if let Some(arr) = v.as_array() {
-                arr.clone()
-            } else {
-                vec![v]
-            };
-            let mut out = Vec::new();
-            for (idx, item) in items.into_iter().enumerate() {
-                let props = item.get("properties").unwrap_or(&item);
-                let query = props
-                    .get("query")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .trim()
-                    .to_string();
-                if query.is_empty() {
-                    continue;
-                }
-                let name = props
-                    .get("displayName")
-                    .or_else(|| item.get("name"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("Sentinel KQL Rule")
-                    .to_string();
-                out.push(VendorRule {
-                    vendor: VendorKind::Sentinel,
-                    format: RuleFormat::Kql,
-                    vendor_rule_id: item
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .map(String::from)
-                        .unwrap_or_else(|| format!("sentinel_{}", idx + 1)),
-                    name,
-                    description: props.get("description").and_then(Value::as_str).map(String::from),
-                    severity: props.get("severity").and_then(Value::as_str).map(String::from),
-                    enabled: props.get("enabled").and_then(Value::as_bool).unwrap_or(true),
-                    raw_rule: query,
-                    metadata: props.clone(),
-                    mitre_tactics: props
-                        .get("tactics")
-                        .and_then(Value::as_array)
-                        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
-                        .unwrap_or_default(),
-                    mitre_techniques: props
-                        .get("techniques")
-                        .and_then(Value::as_array)
-                        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
-                        .unwrap_or_default(),
-                    tags: vec!["sentinel".into()],
-                });
+        let v: Value = serde_json::from_str(input)
+            .map_err(|e| PullError::ParseError(format!("invalid Microsoft Sentinel rule JSON: {e}")))?;
+        let items = if let Some(arr) = v.get("value").and_then(Value::as_array) {
+            arr.clone()
+        } else if let Some(arr) = v.as_array() {
+            arr.clone()
+        } else {
+            vec![v]
+        };
+        let mut out = Vec::new();
+        for (idx, item) in items.into_iter().enumerate() {
+            let props = item.get("properties").unwrap_or(&item);
+            let query = props
+                .get("query")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if query.is_empty() {
+                continue;
             }
-            if !out.is_empty() {
-                return Ok(out);
-            }
-        }
-    }
-
-    Ok(input
-        .split("\n---\n")
-        .enumerate()
-        .filter_map(|(i, chunk)| {
-            let raw = chunk.trim();
-            if raw.is_empty() {
-                return None;
-            }
-            Some(VendorRule {
+            let name = props
+                .get("displayName")
+                .or_else(|| item.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or("Sentinel KQL Rule")
+                .to_string();
+            out.push(VendorRule {
                 vendor: VendorKind::Sentinel,
                 format: RuleFormat::Kql,
-                vendor_rule_id: format!("kql_paste_{}", i + 1),
-                name: default_name
-                    .map(|n| if i == 0 { n.to_string() } else { format!("{n} #{}", i + 1) })
-                    .unwrap_or_else(|| format!("Sentinel KQL Rule #{}", i + 1)),
-                description: None,
-                severity: None,
-                enabled: true,
-                raw_rule: raw.to_string(),
-                metadata: json!({}),
-                mitre_tactics: Vec::new(),
-                mitre_techniques: extract_mitre_techniques_from_text(raw),
+                vendor_rule_id: item
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(String::from)
+                    .unwrap_or_else(|| format!("sentinel_{}", idx + 1)),
+                name,
+                description: props.get("description").and_then(Value::as_str).map(String::from),
+                severity: props.get("severity").and_then(Value::as_str).map(String::from),
+                enabled: props.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+                raw_rule: query,
+                metadata: props.clone(),
+                mitre_tactics: props
+                    .get("tactics")
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                    .unwrap_or_default(),
+                mitre_techniques: props
+                    .get("techniques")
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                    .unwrap_or_default(),
                 tags: vec!["sentinel".into()],
-            })
-        })
-        .collect())
+            });
+        }
+        if out.is_empty() {
+            return Err(PullError::ParseError(
+                "Invalid Microsoft Sentinel JSON: expected alertRules objects with a non-empty `query` field".into(),
+            ));
+        }
+        return Ok(out);
+    }
+
+    let chunks = split_rule_documents(input);
+    let mut rules = Vec::with_capacity(chunks.len());
+    for (i, raw) in chunks.into_iter().enumerate() {
+        if !is_plausible_kql(&raw) {
+            return Err(PullError::ParseError(
+                "Invalid KQL rule: expected a KQL query with pipe operators (e.g. `SecurityEvent | where ...`) or Sentinel ARM JSON".into(),
+            ));
+        }
+        rules.push(VendorRule {
+            vendor: VendorKind::Sentinel,
+            format: RuleFormat::Kql,
+            vendor_rule_id: format!("kql_paste_{}", i + 1),
+            name: default_name
+                .map(|n| if i == 0 { n.to_string() } else { format!("{n} #{}", i + 1) })
+                .unwrap_or_else(|| format!("Sentinel KQL Rule #{}", i + 1)),
+            description: None,
+            severity: None,
+            enabled: true,
+            mitre_techniques: extract_mitre_techniques_from_text(&raw),
+            raw_rule: raw,
+            metadata: json!({}),
+            mitre_tactics: Vec::new(),
+            tags: vec!["sentinel".into()],
+        });
+    }
+    Ok(rules)
 }
 
-fn parse_yaral_paste(input: &str, default_name: Option<&str>) -> Vec<VendorRule> {
+fn parse_yaral_paste(input: &str, _default_name: Option<&str>) -> Result<Vec<VendorRule>, PullError> {
     static RULE_START_RE: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?m)^rule\s+([A-Za-z0-9_]+)\s*\{").expect("static yaral regex"));
+        LazyLock::new(|| Regex::new(r"(?m)^\s*rule\s+([A-Za-z0-9_]+)\s*\{").expect("static yaral regex"));
+    static EVENTS_SECTION_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)\bevents\s*:").expect("static yaral events regex"));
+    static CONDITION_SECTION_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)\bcondition\s*:").expect("static yaral condition regex"));
     static DESC_RE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r#"description\s*=\s*"([^"]+)""#).expect("static desc regex"));
     static SEV_RE: LazyLock<Regex> =
@@ -2392,26 +2955,23 @@ fn parse_yaral_paste(input: &str, default_name: Option<&str>) -> Vec<VendorRule>
         .collect();
 
     if starts.is_empty() {
-        return vec![VendorRule {
-            vendor: VendorKind::Chronicle,
-            format: RuleFormat::Yaral,
-            vendor_rule_id: "yaral_paste_1".into(),
-            name: default_name.unwrap_or("Chronicle YARA-L Rule").to_string(),
-            description: None,
-            severity: None,
-            enabled: true,
-            raw_rule: input.to_string(),
-            metadata: json!({}),
-            mitre_tactics: Vec::new(),
-            mitre_techniques: extract_mitre_techniques_from_text(input),
-            tags: vec!["chronicle".into(), "yara-l".into()],
-        }];
+        return Err(PullError::ParseError(
+            "Invalid YARA-L 2.0 rule: expected `rule <name> { ... events: ... condition: ... }`".into(),
+        ));
     }
 
     let mut out = Vec::new();
     for (idx, (start, name)) in starts.iter().enumerate() {
         let end = starts.get(idx + 1).map(|(s, _)| *s).unwrap_or(input.len());
         let body = input[*start..end].trim();
+        if !body.contains('}')
+            || !EVENTS_SECTION_RE.is_match(body)
+            || !CONDITION_SECTION_RE.is_match(body)
+        {
+            return Err(PullError::ParseError(format!(
+                "Invalid YARA-L 2.0 rule `{name}`: each rule must contain `events:` and `condition:` blocks inside `{{ ... }}`"
+            )));
+        }
         let description = DESC_RE.captures(body).and_then(|c| c.get(1)).map(|m| m.as_str().to_string());
         let severity = SEV_RE.captures(body).and_then(|c| c.get(1)).map(|m| m.as_str().to_string());
         out.push(VendorRule {
@@ -2429,7 +2989,7 @@ fn parse_yaral_paste(input: &str, default_name: Option<&str>) -> Vec<VendorRule>
             tags: vec!["chronicle".into(), "yara-l".into()],
         });
     }
-    out
+    Ok(out)
 }
 
 fn parse_elastic_paste(input: &str) -> Result<Vec<VendorRule>, PullError> {
@@ -2444,7 +3004,7 @@ fn parse_elastic_paste(input: &str) -> Result<Vec<VendorRule>, PullError> {
         };
         return Ok(items
             .iter()
-            .filter(|v| v.get("name").is_some() || v.get("query").is_some())
+            .filter(|v| v.is_object() && (v.get("name").is_some() || v.get("query").is_some()))
             .map(elastic_json_to_vendor_rule)
             .collect());
     }
@@ -2459,6 +3019,11 @@ fn parse_elastic_paste(input: &str) -> Result<Vec<VendorRule>, PullError> {
         if val.get("exported_count").is_some() && val.get("name").is_none() {
             continue;
         }
+        if !val.is_object() || (val.get("name").is_none() && val.get("query").is_none()) {
+            return Err(PullError::ParseError(
+                "Invalid Elastic Security JSON: expected rule objects with `name` or `query`".into(),
+            ));
+        }
         rules.push(elastic_json_to_vendor_rule(&val));
     }
     Ok(rules)
@@ -2467,44 +3032,52 @@ fn parse_elastic_paste(input: &str) -> Result<Vec<VendorRule>, PullError> {
 fn parse_wazuh_xml(input: &str) -> Result<Vec<VendorRule>, PullError> {
     // Also accept Wazuh JSON output if pasted directly.
     if input.starts_with('{') || input.starts_with('[') {
-        if let Ok(val) = serde_json::from_str::<Value>(input) {
-            let items = val
-                .pointer("/data/affected_items")
-                .and_then(Value::as_array)
-                .cloned()
-                .or_else(|| val.as_array().cloned())
-                .unwrap_or_else(|| vec![val]);
-            let mut out = Vec::new();
-            for item in items {
-                let id = item
-                    .get("id")
-                    .map(|v| v.to_string().trim_matches('"').to_string())
-                    .unwrap_or_else(|| "wazuh".into());
-                let desc = item
-                    .get("description")
-                    .and_then(Value::as_str)
-                    .unwrap_or("Wazuh Rule")
-                    .to_string();
-                let level = item.get("level").and_then(Value::as_u64).unwrap_or(5);
-                out.push(VendorRule {
-                    vendor: VendorKind::Wazuh,
-                    format: RuleFormat::WazuhXml,
-                    vendor_rule_id: id.clone(),
-                    name: format!("Wazuh {id}: {desc}"),
-                    description: Some(desc),
-                    severity: Some(wazuh_level_to_severity(level).into()),
-                    enabled: true,
-                    raw_rule: serde_json::to_string_pretty(&item).unwrap_or_default(),
-                    metadata: item,
-                    mitre_tactics: Vec::new(),
-                    mitre_techniques: Vec::new(),
-                    tags: vec!["wazuh".into()],
-                });
+        let val: Value = serde_json::from_str(input)
+            .map_err(|e| PullError::ParseError(format!("invalid Wazuh rule JSON: {e}")))?;
+        let items = val
+            .pointer("/data/affected_items")
+            .and_then(Value::as_array)
+            .cloned()
+            .or_else(|| val.as_array().cloned())
+            .unwrap_or_else(|| vec![val]);
+        let mut out = Vec::new();
+        for item in items {
+            if !item.is_object()
+                || (item.get("id").is_none() && item.get("description").is_none())
+            {
+                continue;
             }
-            if !out.is_empty() {
-                return Ok(out);
-            }
+            let id = item
+                .get("id")
+                .map(|v| v.to_string().trim_matches('"').to_string())
+                .unwrap_or_else(|| "wazuh".into());
+            let desc = item
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or("Wazuh Rule")
+                .to_string();
+            let level = item.get("level").and_then(Value::as_u64).unwrap_or(5);
+            out.push(VendorRule {
+                vendor: VendorKind::Wazuh,
+                format: RuleFormat::WazuhXml,
+                vendor_rule_id: id.clone(),
+                name: format!("Wazuh {id}: {desc}"),
+                description: Some(desc),
+                severity: Some(wazuh_level_to_severity(level).into()),
+                enabled: true,
+                raw_rule: serde_json::to_string_pretty(&item).unwrap_or_default(),
+                metadata: item,
+                mitre_tactics: Vec::new(),
+                mitre_techniques: Vec::new(),
+                tags: vec!["wazuh".into()],
+            });
         }
+        if out.is_empty() {
+            return Err(PullError::ParseError(
+                "Invalid Wazuh JSON: expected rule object(s) with `id` or `description`".into(),
+            ));
+        }
+        return Ok(out);
     }
 
     static RULE_RE: LazyLock<Regex> =
@@ -2634,7 +3207,22 @@ fn parse_datadog_paste(input: &str) -> Result<Vec<VendorRule>, PullError> {
     } else {
         vec![val]
     };
-    Ok(items.iter().map(datadog_json_to_vendor_rule).collect())
+    let valid: Vec<VendorRule> = items
+        .iter()
+        .filter(|v| {
+            v.is_object()
+                && (v.get("attributes").is_some()
+                    || v.get("queries").is_some()
+                    || v.get("name").is_some())
+        })
+        .map(datadog_json_to_vendor_rule)
+        .collect();
+    if valid.is_empty() {
+        return Err(PullError::ParseError(
+            "Invalid Datadog rule JSON: expected rule object(s) with `name`, `queries`, or `attributes`".into(),
+        ));
+    }
+    Ok(valid)
 }
 
 fn parse_sumo_paste(input: &str) -> Result<Vec<VendorRule>, PullError> {
@@ -2647,36 +3235,51 @@ fn parse_sumo_paste(input: &str) -> Result<Vec<VendorRule>, PullError> {
         .cloned()
         .or_else(|| val.as_array().cloned())
         .unwrap_or_else(|| vec![val]);
-    Ok(items.iter().map(sumo_json_to_vendor_rule).collect())
+    let valid: Vec<VendorRule> = items
+        .iter()
+        .filter(|v| {
+            v.is_object()
+                && (v.get("expression").is_some()
+                    || v.get("name").is_some()
+                    || v.get("ruleType").is_some())
+        })
+        .map(sumo_json_to_vendor_rule)
+        .collect();
+    if valid.is_empty() {
+        return Err(PullError::ParseError(
+            "Invalid Sumo Logic rule JSON: expected CSE rule object(s) with `name`, `expression`, or `ruleType`".into(),
+        ));
+    }
+    Ok(valid)
 }
 
-fn parse_qradar_aql_paste(input: &str, default_name: Option<&str>) -> Vec<VendorRule> {
-    input
-        .split("\n---\n")
-        .enumerate()
-        .filter_map(|(i, chunk)| {
-            let raw = chunk.trim();
-            if raw.is_empty() {
-                return None;
-            }
-            Some(VendorRule {
-                vendor: VendorKind::Qradar,
-                format: RuleFormat::QradarAql,
-                vendor_rule_id: format!("qradar_aql_{}", i + 1),
-                name: default_name
-                    .map(|n| if i == 0 { n.to_string() } else { format!("{n} #{}", i + 1) })
-                    .unwrap_or_else(|| format!("QRadar AQL Rule #{}", i + 1)),
-                description: None,
-                severity: None,
-                enabled: true,
-                raw_rule: raw.to_string(),
-                metadata: json!({}),
-                mitre_tactics: Vec::new(),
-                mitre_techniques: extract_mitre_techniques_from_text(raw),
-                tags: vec!["qradar".into(), "aql".into()],
-            })
-        })
-        .collect()
+fn parse_qradar_aql_paste(input: &str, default_name: Option<&str>) -> Result<Vec<VendorRule>, PullError> {
+    let chunks = split_rule_documents(input);
+    let mut rules = Vec::with_capacity(chunks.len());
+    for (i, raw) in chunks.into_iter().enumerate() {
+        if !is_plausible_qradar_aql(&raw) {
+            return Err(PullError::ParseError(
+                "Invalid QRadar AQL: expected a `SELECT ... FROM events WHERE ...` query or QRadar rule predicate".into(),
+            ));
+        }
+        rules.push(VendorRule {
+            vendor: VendorKind::Qradar,
+            format: RuleFormat::QradarAql,
+            vendor_rule_id: format!("qradar_aql_{}", i + 1),
+            name: default_name
+                .map(|n| if i == 0 { n.to_string() } else { format!("{n} #{}", i + 1) })
+                .unwrap_or_else(|| format!("QRadar AQL Rule #{}", i + 1)),
+            description: None,
+            severity: None,
+            enabled: true,
+            mitre_techniques: extract_mitre_techniques_from_text(&raw),
+            raw_rule: raw,
+            metadata: json!({}),
+            mitre_tactics: Vec::new(),
+            tags: vec!["qradar".into(), "aql".into()],
+        });
+    }
+    Ok(rules)
 }
 
 fn extract_mitre_techniques_from_text(text: &str) -> Vec<String> {

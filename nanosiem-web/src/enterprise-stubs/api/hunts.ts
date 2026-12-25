@@ -20,7 +20,13 @@ export class HuntsApi {
     void _request;
   }
 
+  create(): Promise<never> {
+    return ENTERPRISE_ONLY();
+  }
   update(): Promise<never> {
+    return ENTERPRISE_ONLY();
+  }
+  setEscalationMode(): Promise<never> {
     return ENTERPRISE_ONLY();
   }
   funnel(): Promise<never> {
@@ -76,6 +82,9 @@ export class HuntsApi {
     return ENTERPRISE_ONLY();
   }
   dismiss(): Promise<never> {
+    return ENTERPRISE_ONLY();
+  }
+  recordRuling(): Promise<never> {
     return ENTERPRISE_ONLY();
   }
   suppressions(): Promise<never> {

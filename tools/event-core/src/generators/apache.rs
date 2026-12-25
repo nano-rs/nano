@@ -159,4 +159,40 @@ impl ApacheGenerator {
             display_label: format!("[apache] {} {} {} {}", src_ip, method, path, status),
         }
     }
+
+    /// Generate an explicit scripted Apache Combined Log Format event.
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_scripted(
+        &self,
+        timestamp: DateTime<Utc>,
+        src_ip: &str,
+        method: &str,
+        path: &str,
+        status: u16,
+        size: u32,
+        referrer: &str,
+        user_agent: &str,
+    ) -> Event {
+        let log_line = format!(
+            "{} - - [{}] \"{} {} HTTP/1.1\" {} {} \"{}\" \"{}\"",
+            src_ip,
+            timestamp.format("%d/%b/%Y:%H:%M:%S %z"),
+            method,
+            path,
+            status,
+            if size == 0 {
+                "-".to_string()
+            } else {
+                size.to_string()
+            },
+            referrer,
+            user_agent,
+        );
+        Event {
+            message: log_line,
+            timestamp: timestamp.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string(),
+            source_type: "apache_access".to_string(),
+            display_label: format!("[apache:script] {src_ip} {method} {path} {status}"),
+        }
+    }
 }

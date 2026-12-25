@@ -545,6 +545,10 @@ pub struct NanostoreGuardrailTelemetry {
     pub workload_pressure: WorkloadPressureGuardrail,
     pub rule_circuit_breaker: RuleCircuitBreakerGuardrail,
     pub storage_migration: StorageMigrationGuardrail,
+    /// Continuous baselines ledger & AI triage queue health (Opus P0-7, `nano/spool`-only).
+    /// Tenant-safe operational scalars only (zero entity names).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baselines: Option<nanosiem_core::siem_health::baseline_findings::BaselineHealthSnapshot>,
 }
 
 /// Probe Tier-0 ingest `/health` across all configured ingest nodes for `tier0_breaker` metrics.
@@ -831,11 +835,12 @@ async fn collect_nanostore_guardrail_telemetry(
         crate::handlers::parsers_forge::resolve_forge_ingest_base_urls_dynamic(pool).await;
     let local_pressure = nano.workload_monitor().pressure_state().as_str();
 
-    let (tier0_breaker, workload_pressure, open_breaker_events, storage_migration) = tokio::join!(
+    let (tier0_breaker, workload_pressure, open_breaker_events, storage_migration, baselines) = tokio::join!(
         probe_tier0_breaker_from_urls(&client, &ingest_urls),
         probe_search_workload_pressure(&client, None, local_pressure),
         count_open_rule_breaker_health_events(pool),
         load_latest_storage_migration_guardrail(pool),
+        nanosiem_core::siem_health::baseline_findings::collect(pool),
     );
     let rule_circuit_breaker = summarize_rule_circuit_breaker(rule_breaker, open_breaker_events);
 
@@ -844,6 +849,7 @@ async fn collect_nanostore_guardrail_telemetry(
         workload_pressure,
         rule_circuit_breaker,
         storage_migration,
+        baselines: Some(baselines),
     }
 }
 
@@ -914,10 +920,19 @@ pub(crate) async fn run_nano_siem_health_check(
             obj.insert("nanostore_guardrails".to_string(), guardrails_val);
         }
     }
-    let analysis = match ai_analyzer.analyze_with_ai(&metrics, &[]).await {
+    let mut analysis = match ai_analyzer.analyze_with_ai(&metrics, &[]).await {
         Ok(res) => res,
         Err(_) => nanosiem_core::siem_health::analyzer::fallback_report(&metrics),
     };
+    // Opus P0-7: surface deterministic continuous-baseline ledger, definitions
+    // sync, capacity/quota, and AI triage queue findings on every nano/spool
+    // SIEM Health report (both AI and heuristic fallback paths).
+    if let Some(ref baseline_health) = guardrails.baselines {
+        nanosiem_core::siem_health::baseline_findings::ensure_baseline_findings(
+            &mut analysis,
+            baseline_health,
+        );
+    }
     let recommendations_json =
         serde_json::to_value(&analysis.recommendations).unwrap_or_default();
     let details_json =
@@ -2140,16 +2155,26 @@ mod tests {
         // 4. filter_report_for_viewer preserves nanostore_guardrails on valid typed metrics
         //    without leaking denied source_types, and still fails closed on malformed payloads.
         let mut metrics = metrics_fixture();
+        let baseline_snap = nanosiem_core::siem_health::baseline_findings::build_snapshot(
+            Some(Ok(nanosiem_core::behavior::SpoolBaselineStatus::unknown())),
+            Some(2),
+            nanosiem_core::siem_health::baseline_findings::BaselineTriageQueueHealth::default(),
+        );
         metrics["nanostore_guardrails"] = serde_json::to_value(&NanostoreGuardrailTelemetry {
             tier0_breaker: tier0,
             workload_pressure: pressure,
             rule_circuit_breaker: cb_summary,
             storage_migration: active_mig,
+            baselines: Some(baseline_snap),
         })
         .unwrap();
         let mut valid_report = report(metrics);
         filter_report_for_viewer(&mut valid_report, &scope(&["insider_threat"]));
         assert!(valid_report.metrics.get("nanostore_guardrails").is_some());
+        assert_eq!(
+            valid_report.metrics["nanostore_guardrails"]["baselines"]["status"],
+            "unknown"
+        );
         assert_eq!(
             valid_report.metrics["nanostore_guardrails"]["tier0_breaker"]["active_throttled_rules"],
             2

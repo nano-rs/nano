@@ -2475,6 +2475,74 @@ pub fn create_router(state: AppState) -> Router {
     }
 
     app = app
+        // Continuous OCSF Baselines & Deviations (`2.7.3-rc.1`, `nano/spool`-only;
+        // fail closed with 501 DEVIATIONS_UNSUPPORTED_BACKEND on ClickHouse).
+        .route(
+            "/api/baselines/episodes",
+            get(handlers::baselines::list_baseline_episodes),
+        )
+        .route(
+            "/api/baselines/episodes/{id}",
+            get(handlers::baselines::get_baseline_episode),
+        )
+        .route(
+            "/api/baselines/episodes/{id}/promote-case",
+            post(handlers::baselines::promote_baseline_episode),
+        )
+        .route(
+            "/api/baselines/episodes/{id}/draft-rule",
+            post(handlers::baselines::draft_baseline_rule),
+        )
+        .route(
+            "/api/baselines/episodes/{id}/ruling",
+            post(handlers::baselines::record_baseline_ruling),
+        )
+        .route(
+            "/api/baselines/entity",
+            get(handlers::baselines::get_entity_baseline),
+        )
+        .route(
+            "/api/baselines/routes",
+            get(handlers::baselines::get_host_routes_baseline),
+        )
+        // v2.7.3-rc.5 Enterprise Baselining Maturity: calibration health, Tier-0/cohort tags, and change windows.
+        .route(
+            "/api/baselines/health",
+            get(handlers::baselines::get_baseline_health),
+        )
+        .route(
+            "/api/baselines/entity-tags",
+            get(handlers::baselines::list_baseline_entity_tags)
+                .post(handlers::baselines::upsert_baseline_entity_tag),
+        )
+        .route(
+            "/api/baselines/entity-tags/{id}",
+            delete(handlers::baselines::delete_baseline_entity_tag),
+        )
+        .route(
+            "/api/baselines/change-windows",
+            get(handlers::baselines::list_baseline_change_windows)
+                .post(handlers::baselines::create_baseline_change_window),
+        )
+        .route(
+            "/api/baselines/change-windows/{id}",
+            delete(handlers::baselines::cancel_baseline_change_window),
+        )
+        // 2.7.3 GA: Dynamic baseline definitions & `baselines.main` signed pack sync.
+        .route(
+            "/api/baselines/definitions",
+            get(handlers::baseline_definitions::list_baseline_definitions)
+                .post(handlers::baseline_definitions::create_baseline_definition),
+        )
+        .route(
+            "/api/baselines/definitions/sync",
+            post(handlers::baseline_definitions::sync_baseline_definitions),
+        )
+        .route(
+            "/api/baselines/definitions/{slug}",
+            patch(handlers::baseline_definitions::update_baseline_definition)
+                .delete(handlers::baseline_definitions::delete_baseline_definition),
+        )
         // Prevalence tracking
         .route(
             "/api/prevalence/hash/{hash}",

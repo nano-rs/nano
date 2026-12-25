@@ -462,6 +462,9 @@ pub async fn convert_and_prove_rule_with_skill(
         },
     };
 
+    let (mitre_tactics, mitre_techniques) =
+        crate::normalize_mitre_mappings(&candidate.mitre_tactics, &candidate.mitre_techniques);
+
     ConvertedRuleOutcome {
         vendor: rule.vendor,
         vendor_rule_id: rule.vendor_rule_id.clone(),
@@ -473,8 +476,8 @@ pub async fn convert_and_prove_rule_with_skill(
         detection_mode: candidate.detection_mode,
         schedule_cron: candidate.schedule_cron,
         lookback_minutes: candidate.lookback_minutes,
-        mitre_tactics: candidate.mitre_tactics,
-        mitre_techniques: candidate.mitre_techniques,
+        mitre_tactics,
+        mitre_techniques,
         classification,
         confidence,
         adaptation_notes: candidate.adaptation_notes,

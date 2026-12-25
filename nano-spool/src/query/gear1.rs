@@ -85,8 +85,9 @@ use crate::types::{
     canonical_public_ip, decode_uuidv8, extract_registered_domain,
     extract_rightmost_public_xff_from_str, format_parent_child_process,
     normalize_prevalence_domain, normalize_prevalence_hex_hash, normalize_process_basename,
-    FilterExpr, OcsfVersion, PrevalenceEntityKind, PrevalenceRecord, PrevalenceSnapshot, RbacScope,
-    SegmentMeta, SegmentRowMask, StripeRowMask,
+    FilterExpr, OcsfVersion, PrevalenceEntityKind, PrevalenceRecord, PrevalenceRuntimeSettings,
+    PrevalenceSnapshot, PrevalenceTrackingFlags, RbacScope, SegmentMeta, SegmentRowMask,
+    StripeRowMask,
 };
 use anyhow::{anyhow, bail, Result};
 use arc_swap::ArcSwap;
@@ -1713,6 +1714,9 @@ pub struct QueryEngine {
     /// Lock-free `ArcSwap` handle holding the immutable fleet-wide `PrevalenceSnapshot` for
     /// query-time `| prevalence [field]` (identical snapshot shared with ingest stamping!).
     prevalence: Arc<ArcSwap<Option<Arc<PrevalenceSnapshot>>>>,
+    /// Wait-free atomic packed [`PrevalenceRuntimeSettings`] (`rarity_threshold` + tracking flags)
+    /// applied to every Gear-1 and post-DuckDB `| prevalence` query.
+    prevalence_settings: AtomicU64,
     /// Monotonic generation bumped when auxiliary tables change so pooled DuckDB connections only
     /// reload auxiliary tables when modified.
     aux_generation: AtomicU64,
@@ -1858,6 +1862,7 @@ impl QueryEngine {
             identity_tables: HashMap::new(),
             extra_arrow_tables: HashMap::new(),
             prevalence: Arc::new(ArcSwap::from_pointee(None)),
+            prevalence_settings: AtomicU64::new(PrevalenceRuntimeSettings::default().pack()),
             aux_generation: AtomicU64::new(1),
             duckdb_gate: Arc::clone(global_duckdb_concurrency_gate()),
             unbounded_duckdb_wait: false,
@@ -1958,6 +1963,61 @@ impl QueryEngine {
     /// Load the currently active immutable `PrevalenceSnapshot` (if any).
     pub fn prevalence_snapshot(&self) -> Option<Arc<PrevalenceSnapshot>> {
         self.prevalence.load().as_ref().clone()
+    }
+
+    /// Builder-style configuration of query-time prevalence settings (`rarity_threshold` +
+    /// per-family tracking toggles).
+    pub fn with_prevalence_settings(self, settings: PrevalenceRuntimeSettings) -> Self {
+        self.set_prevalence_settings(settings);
+        self
+    }
+
+    /// Atomically update both `rarity_threshold` and per-family tracking toggles with zero
+    /// torn reads across concurrent queries.
+    pub fn set_prevalence_settings(&self, settings: PrevalenceRuntimeSettings) {
+        self.prevalence_settings
+            .store(settings.pack(), Ordering::Release);
+    }
+
+    /// Atomically update only `rarity_threshold` while preserving active tracking toggles.
+    pub fn set_prevalence_rarity_threshold(&self, rarity_threshold: u32) {
+        let mut cur = self.prevalence_settings.load(Ordering::Acquire);
+        loop {
+            let mut next = PrevalenceRuntimeSettings::unpack(cur);
+            next.rarity_threshold = rarity_threshold.max(1);
+            match self.prevalence_settings.compare_exchange_weak(
+                cur,
+                next.pack(),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    /// Atomically update only the tracking toggles while preserving active `rarity_threshold`.
+    pub fn set_prevalence_tracking_flags(&self, tracking: PrevalenceTrackingFlags) {
+        let mut cur = self.prevalence_settings.load(Ordering::Acquire);
+        loop {
+            let mut next = PrevalenceRuntimeSettings::unpack(cur);
+            next.tracking = tracking;
+            match self.prevalence_settings.compare_exchange_weak(
+                cur,
+                next.pack(),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    /// Load the currently active runtime prevalence settings (`rarity_threshold` + tracking flags).
+    pub fn prevalence_settings(&self) -> PrevalenceRuntimeSettings {
+        PrevalenceRuntimeSettings::unpack(self.prevalence_settings.load(Ordering::Acquire))
     }
 
     /// Cap maximum materialized result rows returned to Rust heap (default `DEFAULT_RESULT_LIMIT`).
@@ -2151,6 +2211,10 @@ impl QueryEngine {
         plan.validate_eval_functions()?;
         let compiled = CiCompiledFilter::compile(&plan.scan_filter)?;
         let prev_snap = self.prevalence_snapshot();
+        let prev_ctx = PrevalenceEvalContext {
+            snap: prev_snap.as_deref(),
+            settings: self.prevalence_settings(),
+        };
         let mut stats = ScanStats::default();
         let right_cols = self.collect_registered_right_columns(plan);
         let mut guard = self.acquire_duckdb_with_cancel(cancel, rbac.tenant_id.as_deref())?;
@@ -2166,7 +2230,7 @@ impl QueryEngine {
             None,
             rbac,
             &right_cols,
-            prev_snap.as_deref(),
+            prev_ctx,
             &mut stats,
             t0,
             telemetry,
@@ -2237,6 +2301,10 @@ impl QueryEngine {
         let t0 = Instant::now();
         check_cancel_ctx(cancel)?;
         let prev_snap = self.prevalence_snapshot();
+        let prev_ctx = PrevalenceEvalContext {
+            snap: prev_snap.as_deref(),
+            settings: self.prevalence_settings(),
+        };
         let mut stats = ScanStats::default();
 
         // Tier A: Header-Only Instant Stats (< 1 ms, 0 B column decompression, 100% RBAC-safe!)
@@ -2281,7 +2349,7 @@ impl QueryEngine {
                     None,
                     rbac,
                     self.result_limit,
-                    prev_snap.as_deref(),
+                    prev_ctx,
                     &mut stats,
                     t0,
                     telemetry.as_ref(),
@@ -2312,7 +2380,7 @@ impl QueryEngine {
                         None,
                         rbac,
                         self.result_limit,
-                        prev_snap.as_deref(),
+                        prev_ctx,
                         &mut stats,
                         t0,
                         telemetry.as_ref(),
@@ -2334,7 +2402,7 @@ impl QueryEngine {
                     None,
                     rbac,
                     self.result_limit,
-                    prev_snap.as_deref(),
+                    prev_ctx,
                     &mut stats,
                     telemetry.as_ref(),
                     cancel,
@@ -2382,7 +2450,7 @@ impl QueryEngine {
             None,
             rbac,
             &right_cols,
-            prev_snap.as_deref(),
+            prev_ctx,
             &mut stats,
             t0,
             telemetry,
@@ -2416,6 +2484,10 @@ impl QueryEngine {
         let t0 = Instant::now();
         check_cancel_ctx(cancel)?;
         let prev_snap = self.prevalence_snapshot();
+        let prev_ctx = PrevalenceEvalContext {
+            snap: prev_snap.as_deref(),
+            settings: self.prevalence_settings(),
+        };
         let mut stats = ScanStats::default();
 
         let mut hybrid_tier_a: Option<HeaderOnlyHybridPartition> = None;
@@ -2462,7 +2534,7 @@ impl QueryEngine {
                     None,
                     rbac,
                     self.result_limit,
-                    prev_snap.as_deref(),
+                    prev_ctx,
                     &mut stats,
                     t0,
                     telemetry.as_ref(),
@@ -2495,7 +2567,7 @@ impl QueryEngine {
                         None,
                         rbac,
                         self.result_limit,
-                        prev_snap.as_deref(),
+                        prev_ctx,
                         &mut stats,
                         t0,
                         telemetry.as_ref(),
@@ -2520,7 +2592,7 @@ impl QueryEngine {
                     None,
                     rbac,
                     self.result_limit,
-                    prev_snap.as_deref(),
+                    prev_ctx,
                     &mut stats,
                     telemetry.as_ref(),
                     cancel,
@@ -2656,6 +2728,10 @@ impl QueryEngine {
         plan.validate_eval_functions()?;
         let compiled = CiCompiledFilter::compile(&plan.scan_filter)?;
         let prev_snap = self.prevalence_snapshot();
+        let prev_ctx = PrevalenceEvalContext {
+            snap: prev_snap.as_deref(),
+            settings: self.prevalence_settings(),
+        };
         let mut stats = ScanStats::default();
         let mut open_failures = LiveSegmentOpenFailures::default();
 
@@ -2690,7 +2766,7 @@ impl QueryEngine {
             batch_size.max(1),
             rbac,
             &right_cols,
-            prev_snap.as_deref(),
+            prev_ctx,
             &mut stats,
             &mut open_failures,
             t0,
@@ -2745,6 +2821,10 @@ impl QueryEngine {
         let t0 = Instant::now();
         check_cancel_ctx(cancel)?;
         let prev_snap = self.prevalence_snapshot();
+        let prev_ctx = PrevalenceEvalContext {
+            snap: prev_snap.as_deref(),
+            settings: self.prevalence_settings(),
+        };
         let mut stats = ScanStats::default();
         let mut open_failures = LiveSegmentOpenFailures::default();
 
@@ -2845,7 +2925,7 @@ impl QueryEngine {
                     None,
                     rbac,
                     self.result_limit,
-                    prev_snap.as_deref(),
+                    prev_ctx,
                     &mut stats,
                     t0,
                     GroupedAggMode::Stats { aggs, by },
@@ -2868,7 +2948,7 @@ impl QueryEngine {
                     None,
                     rbac,
                     self.result_limit,
-                    prev_snap.as_deref(),
+                    prev_ctx,
                     &mut stats,
                     t0,
                     GroupedAggMode::Timechart {
@@ -2899,7 +2979,7 @@ impl QueryEngine {
                     None,
                     rbac,
                     self.result_limit,
-                    prev_snap.as_deref(),
+                    prev_ctx,
                     &mut stats,
                     t0,
                     GroupedAggMode::TopRare {
@@ -2927,7 +3007,7 @@ impl QueryEngine {
                     None,
                     rbac,
                     self.result_limit,
-                    prev_snap.as_deref(),
+                    prev_ctx,
                     &mut stats,
                     t0,
                     GroupedAggMode::TopRare {
@@ -2955,7 +3035,7 @@ impl QueryEngine {
                     None,
                     rbac,
                     self.result_limit,
-                    prev_snap.as_deref(),
+                    prev_ctx,
                     &mut stats,
                     t0,
                     aggs,
@@ -2977,7 +3057,7 @@ impl QueryEngine {
                     None,
                     rbac,
                     self.result_limit,
-                    prev_snap.as_deref(),
+                    prev_ctx,
                     &mut stats,
                     t0,
                     fields,
@@ -2998,7 +3078,7 @@ impl QueryEngine {
                     None,
                     rbac,
                     self.result_limit,
-                    prev_snap.as_deref(),
+                    prev_ctx,
                     &mut stats,
                     t0,
                     keys,
@@ -3033,7 +3113,7 @@ impl QueryEngine {
             None,
             rbac,
             self.result_limit,
-            prev_snap.as_deref(),
+            prev_ctx,
             &mut stats,
             telemetry.as_ref(),
             cancel,
@@ -3216,6 +3296,10 @@ impl QueryEngine {
 
         // 4. Scan ONLY the surviving stripes (skipping redundant segment-level filter GETs!).
         let prev_snap = self.prevalence_snapshot();
+        let prev_ctx = PrevalenceEvalContext {
+            snap: prev_snap.as_deref(),
+            settings: self.prevalence_settings(),
+        };
         if plan.gear == ExecutionGear::Gear1PureRust {
             if is_tier_b_fast_agg_plan(plan) {
                 let saved_stats = stats.clone();
@@ -3226,7 +3310,7 @@ impl QueryEngine {
                     Some(&allowed_stripes),
                     rbac,
                     self.result_limit,
-                    prev_snap.as_deref(),
+                    prev_ctx,
                     &mut stats,
                     t0,
                     None,
@@ -3248,7 +3332,7 @@ impl QueryEngine {
                     Some(&allowed_stripes),
                     rbac,
                     self.result_limit,
-                    prev_snap.as_deref(),
+                    prev_ctx,
                     &mut stats,
                     None,
                     None,
@@ -3291,7 +3375,7 @@ impl QueryEngine {
             Some(&allowed_stripes),
             rbac,
             &right_cols,
-            prev_snap.as_deref(),
+            prev_ctx,
             &mut stats,
             t0,
             None,
@@ -4053,7 +4137,7 @@ pub fn execute_gear1_scan_with_telemetry(
         None,
         rbac,
         DEFAULT_RESULT_LIMIT,
-        None,
+        PrevalenceEvalContext::NONE,
         &mut stats,
         telemetry.as_ref(),
         None,
@@ -4633,12 +4717,30 @@ enum CompiledPrefixOp {
     },
 }
 
+/// Query-time prevalence snapshot + runtime settings bundle threaded through Gear-1 and
+/// post-DuckDB `| prevalence` execution paths.
+#[derive(Clone, Copy)]
+struct PrevalenceEvalContext<'a> {
+    snap: Option<&'a PrevalenceSnapshot>,
+    settings: PrevalenceRuntimeSettings,
+}
+
+impl PrevalenceEvalContext<'static> {
+    const NONE: Self = Self {
+        snap: None,
+        settings: PrevalenceRuntimeSettings {
+            rarity_threshold: crate::types::DEFAULT_PREVALENCE_RARITY_THRESHOLD,
+            tracking: PrevalenceTrackingFlags::ALL,
+        },
+    };
+}
+
 /// Stripe-local prevalence lookup context supplied to [`CompiledPreAggPrefix`] when a pre-agg
 /// prefix contains `PipeStage::Prevalence` (`| prevalence <cond> | stats ...` native on Gear-1).
 #[derive(Clone, Copy)]
 struct PrevalencePrefixContext<'a> {
     tenant_id: &'a str,
-    snap: Option<&'a PrevalenceSnapshot>,
+    prevalence: PrevalenceEvalContext<'a>,
     now_ms: i64,
 }
 
@@ -5613,9 +5715,16 @@ impl CompiledPreAggPrefix {
                     }
                 }
                 CompiledPrefixOp::Prevalence { field, conditions } => {
-                    let (tenant_id, prev_snap, prev_now_ms) = match prevalence_ctx {
-                        Some(ctx) => (ctx.tenant_id, ctx.snap, ctx.now_ms),
-                        None => ("default", None, prevalence_query_now_ms()),
+                    let (tenant_id, prev_eval_ctx, prev_now_ms) = match prevalence_ctx {
+                        Some(ctx) => (ctx.tenant_id, ctx.prevalence, ctx.now_ms),
+                        None => (
+                            "default",
+                            PrevalenceEvalContext {
+                                snap: None,
+                                settings: PrevalenceRuntimeSettings::default(),
+                            },
+                            prevalence_query_now_ms(),
+                        ),
                     };
                     let mut next_surviving: Vec<(u32, u32)> = Vec::with_capacity(surviving.len());
                     let mut out_cols: Option<[Vec<TypedCell>; 8]> = None;
@@ -5632,7 +5741,7 @@ impl CompiledPreAggPrefix {
                                 field.as_deref(),
                                 conditions,
                                 tenant_id,
-                                prev_snap,
+                                prev_eval_ctx,
                                 prev_now_ms,
                             );
                             if !passes {
@@ -8616,7 +8725,7 @@ fn scan_segments_gear1(
     pre_pruned_stripes: Option<&HashMap<String, HashSet<u32>>>,
     rbac: &RbacScope,
     result_limit: usize,
-    prevalence_snap: Option<&PrevalenceSnapshot>,
+    prevalence_snap: PrevalenceEvalContext<'_>,
     stats: &mut ScanStats,
     telemetry: Option<&Arc<QueryTelemetry>>,
     cancel: Option<&QueryCancelContext>,
@@ -8647,7 +8756,7 @@ fn scan_segments_gear1_inner(
     pre_pruned_stripes: Option<&HashMap<String, HashSet<u32>>>,
     rbac: &RbacScope,
     result_limit: usize,
-    prevalence_snap: Option<&PrevalenceSnapshot>,
+    prevalence_snap: PrevalenceEvalContext<'_>,
     stats: &mut ScanStats,
     telemetry: Option<&Arc<QueryTelemetry>>,
     cancel: Option<&QueryCancelContext>,
@@ -11785,7 +11894,16 @@ pub(crate) fn apply_post_duckdb_prevalence_tail_pub(
     prevalence_snap: Option<&PrevalenceSnapshot>,
     result_limit: usize,
 ) -> Result<()> {
-    apply_post_duckdb_prevalence_tail(res, tail_stages, tenant_id, prevalence_snap, result_limit)
+    apply_post_duckdb_prevalence_tail(
+        res,
+        tail_stages,
+        tenant_id,
+        PrevalenceEvalContext {
+            snap: prevalence_snap,
+            settings: PrevalenceRuntimeSettings::default(),
+        },
+        result_limit,
+    )
 }
 
 /// Stream surviving stripes in bounded waves directly into a pooled Embedded MIT DuckDB instance
@@ -11800,7 +11918,7 @@ fn stream_segments_to_duckdb(
     pre_pruned_stripes: Option<&HashMap<String, HashSet<u32>>>,
     rbac: &RbacScope,
     right_table_cols: &HashSet<String>,
-    prevalence_snap: Option<&PrevalenceSnapshot>,
+    prevalence_snap: PrevalenceEvalContext<'_>,
     stats: &mut ScanStats,
     started_at: Instant,
     telemetry: Option<Arc<QueryTelemetry>>,
@@ -12014,7 +12132,7 @@ fn stream_live_segments_to_duckdb(
     batch_size: usize,
     rbac: &RbacScope,
     right_table_cols: &HashSet<String>,
-    prevalence_snap: Option<&PrevalenceSnapshot>,
+    prevalence_snap: PrevalenceEvalContext<'_>,
     stats: &mut ScanStats,
     open_failures: &mut LiveSegmentOpenFailures,
     started_at: Instant,
@@ -20180,7 +20298,7 @@ fn apply_post_agg_stages_columnar(
     trailing: &[PipeStage],
     result_limit: usize,
     tenant_id: &str,
-    prevalence_snap: Option<&PrevalenceSnapshot>,
+    prevalence_snap: PrevalenceEvalContext<'_>,
 ) -> Result<Option<(ColumnarResultTable, bool)>> {
     // Pair each row with its own cumulative `EvalStringBudget` so filtering, sorting,
     // head-truncation, and projections can never desync rows and budgets (f020 / P2 #1).
@@ -20967,7 +21085,7 @@ fn apply_post_agg_stages(
     trailing: &[PipeStage],
     result_limit: usize,
     tenant_id: &str,
-    prevalence_snap: Option<&PrevalenceSnapshot>,
+    prevalence_snap: PrevalenceEvalContext<'_>,
 ) -> Result<(Vec<String>, Vec<BTreeMap<String, Value>>, bool)> {
     let Some((table, truncated)) = apply_post_agg_stages_columnar(
         cols,
@@ -21814,7 +21932,7 @@ fn partition_header_only_stats(
         &plan.stages[1..],
         result_limit,
         "default",
-        None,
+        PrevalenceEvalContext::NONE,
     ) else {
         return HeaderOnlyPartitionOutcome::Fallback;
     };
@@ -22209,7 +22327,7 @@ fn try_execute_tier_b_fast_path(
     pre_pruned_stripes: Option<&HashMap<String, HashSet<u32>>>,
     rbac: &RbacScope,
     result_limit: usize,
-    prevalence_snap: Option<&PrevalenceSnapshot>,
+    prevalence_snap: PrevalenceEvalContext<'_>,
     stats: &mut ScanStats,
     started_at: Instant,
     telemetry: Option<&Arc<QueryTelemetry>>,
@@ -22241,7 +22359,7 @@ fn try_execute_tier_b_fast_path_with_seed(
     pre_pruned_stripes: Option<&HashMap<String, HashSet<u32>>>,
     rbac: &RbacScope,
     result_limit: usize,
-    prevalence_snap: Option<&PrevalenceSnapshot>,
+    prevalence_snap: PrevalenceEvalContext<'_>,
     stats: &mut ScanStats,
     started_at: Instant,
     telemetry: Option<&Arc<QueryTelemetry>>,
@@ -23982,7 +24100,7 @@ fn execute_gear1_grouped_agg(
     pre_pruned_stripes: Option<&HashMap<String, HashSet<u32>>>,
     rbac: &RbacScope,
     result_limit: usize,
-    prevalence_snap: Option<&PrevalenceSnapshot>,
+    prevalence_snap: PrevalenceEvalContext<'_>,
     stats: &mut ScanStats,
     started_at: Instant,
     mode: GroupedAggMode<'_>,
@@ -24022,7 +24140,7 @@ fn execute_gear1_grouped_agg_inner<S: SegmentSchemaSummary>(
     pre_pruned_stripes: Option<&HashMap<String, HashSet<u32>>>,
     rbac: &RbacScope,
     result_limit: usize,
-    prevalence_snap: Option<&PrevalenceSnapshot>,
+    prevalence_snap: PrevalenceEvalContext<'_>,
     stats: &mut ScanStats,
     started_at: Instant,
     mode: GroupedAggMode<'_>,
@@ -24044,7 +24162,7 @@ fn execute_gear1_grouped_agg_inner<S: SegmentSchemaSummary>(
     };
     let prefix_prev_ctx = PrevalencePrefixContext {
         tenant_id: rbac.tenant_id.as_deref().unwrap_or("default"),
-        snap: prevalence_snap,
+        prevalence: prevalence_snap,
         now_ms: prevalence_query_now_ms(),
     };
 
@@ -27354,7 +27472,7 @@ fn execute_gear1_dedup(
     pre_pruned_stripes: Option<&HashMap<String, HashSet<u32>>>,
     rbac: &RbacScope,
     result_limit: usize,
-    prevalence_snap: Option<&PrevalenceSnapshot>,
+    prevalence_snap: PrevalenceEvalContext<'_>,
     stats: &mut ScanStats,
     started_at: Instant,
     dedup_fields: &[String],
@@ -27391,7 +27509,7 @@ fn execute_gear1_dedup_inner<S: SegmentSchemaSummary>(
     pre_pruned_stripes: Option<&HashMap<String, HashSet<u32>>>,
     rbac: &RbacScope,
     result_limit: usize,
-    prevalence_snap: Option<&PrevalenceSnapshot>,
+    prevalence_snap: PrevalenceEvalContext<'_>,
     stats: &mut ScanStats,
     started_at: Instant,
     dedup_fields: &[String],
@@ -27418,7 +27536,7 @@ fn execute_gear1_dedup_inner<S: SegmentSchemaSummary>(
     };
     let prefix_prev_ctx = PrevalencePrefixContext {
         tenant_id: rbac.tenant_id.as_deref().unwrap_or("default"),
-        snap: prevalence_snap,
+        prevalence: prevalence_snap,
         now_ms: prevalence_query_now_ms(),
     };
     let trailing = &plan.stages[core_idx + 1..];
@@ -29800,7 +29918,7 @@ fn execute_gear1_bounded_sort_head(
     pre_pruned_stripes: Option<&HashMap<String, HashSet<u32>>>,
     rbac: &RbacScope,
     result_limit: usize,
-    prevalence_snap: Option<&PrevalenceSnapshot>,
+    prevalence_snap: PrevalenceEvalContext<'_>,
     stats: &mut ScanStats,
     started_at: Instant,
     sort_keys: &[SortKey],
@@ -29840,7 +29958,7 @@ fn execute_gear1_bounded_sort_head_inner<S: SegmentSchemaSummary>(
     pre_pruned_stripes: Option<&HashMap<String, HashSet<u32>>>,
     rbac: &RbacScope,
     result_limit: usize,
-    prevalence_snap: Option<&PrevalenceSnapshot>,
+    prevalence_snap: PrevalenceEvalContext<'_>,
     stats: &mut ScanStats,
     started_at: Instant,
     sort_keys: &[SortKey],
@@ -29861,7 +29979,7 @@ fn execute_gear1_bounded_sort_head_inner<S: SegmentSchemaSummary>(
     };
     let prefix_prev_ctx = PrevalencePrefixContext {
         tenant_id: rbac.tenant_id.as_deref().unwrap_or("default"),
-        snap: prevalence_snap,
+        prevalence: prevalence_snap,
         now_ms: prevalence_query_now_ms(),
     };
     let prefix_has_where = compiled_prefix.has_where();
@@ -31967,7 +32085,7 @@ fn execute_gear1_two_pass_eventstats(
     pre_pruned_stripes: Option<&HashMap<String, HashSet<u32>>>,
     rbac: &RbacScope,
     result_limit: usize,
-    prevalence_snap: Option<&PrevalenceSnapshot>,
+    prevalence_snap: PrevalenceEvalContext<'_>,
     stats: &mut ScanStats,
     started_at: Instant,
     aggs: &[AggSpec],
@@ -32006,7 +32124,7 @@ fn execute_gear1_two_pass_eventstats_inner<S: SegmentSchemaSummary>(
     pre_pruned_stripes: Option<&HashMap<String, HashSet<u32>>>,
     rbac: &RbacScope,
     result_limit: usize,
-    prevalence_snap: Option<&PrevalenceSnapshot>,
+    prevalence_snap: PrevalenceEvalContext<'_>,
     stats: &mut ScanStats,
     started_at: Instant,
     aggs: &[AggSpec],
@@ -32026,7 +32144,7 @@ fn execute_gear1_two_pass_eventstats_inner<S: SegmentSchemaSummary>(
     };
     let prefix_prev_ctx = PrevalencePrefixContext {
         tenant_id: rbac.tenant_id.as_deref().unwrap_or("default"),
-        snap: prevalence_snap,
+        prevalence: prevalence_snap,
         now_ms: prevalence_query_now_ms(),
     };
     let trailing = &plan.stages[core_idx + 1..];
@@ -32898,6 +33016,7 @@ struct PrevalenceEval {
     rarity: &'static str,
     event_count: u64,
     has_artifact: bool,
+    is_rare: bool,
 }
 
 impl PrevalenceEval {
@@ -32909,33 +33028,42 @@ impl PrevalenceEval {
         rarity: "unknown",
         event_count: 0,
         has_artifact: false,
+        is_rare: false,
     };
 
-    const NOVEL: Self = Self {
-        host_count: 1,
-        is_exact: true,
-        first_seen_ms: 0,
-        last_seen_ms: 0,
-        rarity: "novel",
-        event_count: 0,
-        has_artifact: true,
-    };
+    #[inline]
+    fn novel(rarity_threshold: u32) -> Self {
+        let threshold = rarity_threshold.max(1);
+        Self {
+            host_count: 1,
+            is_exact: true,
+            first_seen_ms: 0,
+            last_seen_ms: 0,
+            rarity: PrevalenceRecord::rarity_label_for_host_count(1, threshold),
+            event_count: 0,
+            has_artifact: true,
+            is_rare: 1 < threshold,
+        }
+    }
 
-    fn from_record(rec: &PrevalenceRecord) -> Self {
+    #[inline]
+    fn from_record(rec: &PrevalenceRecord, rarity_threshold: u32) -> Self {
+        let threshold = rarity_threshold.max(1);
         Self {
             host_count: rec.host_count,
             is_exact: rec.is_exact,
             first_seen_ms: rec.first_seen_ms,
             last_seen_ms: rec.last_seen_ms,
-            rarity: rec.rarity_label(),
+            rarity: rec.rarity_label_for_threshold(threshold),
             event_count: rec.event_count,
             has_artifact: true,
+            is_rare: rec.host_count < threshold,
         }
     }
 
     #[inline]
     fn is_rare(self) -> bool {
-        self.has_artifact && self.host_count < 5
+        self.has_artifact && self.is_rare
     }
 
     fn into_typed_cells(self) -> [TypedCell; 8] {
@@ -33199,21 +33327,22 @@ fn lookup_prevalence_entity_detail(
     raw_val: &str,
     tenant_id: &str,
     snap: &PrevalenceSnapshot,
+    settings: PrevalenceRuntimeSettings,
 ) -> Option<PerKindPrevalence> {
-    if !snap.tracks_kind(kind) {
+    if !settings.tracking.allows_kind(kind) || !snap.tracks_kind(kind) {
         return None;
     }
     let lookup_val = normalize_prevalence_lookup_value(kind, raw_val)?;
     // Two-tier (hot RAM + mmap `.prev` disk index), strictly tenant-scoped fail-closed lookup!
     if let Some(rec) = snap.lookup_record_for_tenant(tenant_id, kind, &lookup_val) {
         return Some(PerKindPrevalence {
-            eval: PrevalenceEval::from_record(&rec),
+            eval: PrevalenceEval::from_record(&rec, settings.rarity_threshold),
             record_first_seen_ms: Some(rec.first_seen_ms),
         });
     }
     // Valid tracked public/normalized entity not present in tenant's snapshot/disk index -> novel (1 host)!
     Some(PerKindPrevalence {
-        eval: PrevalenceEval::NOVEL,
+        eval: PrevalenceEval::novel(settings.rarity_threshold),
         record_first_seen_ms: None,
     })
 }
@@ -33287,14 +33416,17 @@ fn eval_prevalence_per_kind_and_filter<'a>(
     explicit_field: Option<&str>,
     conditions: &[PrevalenceStageCondition],
     tenant_id: &str,
-    snap: Option<&PrevalenceSnapshot>,
+    prevalence: PrevalenceEvalContext<'_>,
     now_ms: i64,
 ) -> (PrevalenceEval, bool) {
-    let Some(snap) = snap else {
+    let Some(snap) = prevalence.snap else {
         // Fail closed when filter conditions are present so missing/warming/RBAC-withheld
         // snapshots never cause detection alert storms.
         return (PrevalenceEval::UNKNOWN, conditions.is_empty());
     };
+    let settings = prevalence.settings;
+    let kind_enabled =
+        |k: PrevalenceEntityKind| settings.tracking.allows_kind(k) && snap.tracks_kind(k);
     let mut best: Option<PrevalenceEval> = None;
     let mut per_kind: [Option<PerKindPrevalence>; PrevalenceEntityKind::COUNT] =
         [None; PrevalenceEntityKind::COUNT];
@@ -33312,7 +33444,7 @@ fn eval_prevalence_per_kind_and_filter<'a>(
         // Explicit array-of-structs path (e.g. `file.hashes.value` / `process.file.hashes.value`)
         if let Some((arr_path, sub_col)) = split_prevalence_array_field(field) {
             probed_mask |= 1u8 << PrevalenceEntityKind::FileHash.wire_tag();
-            if snap.tracks_kind(PrevalenceEntityKind::FileHash) {
+            if kind_enabled(PrevalenceEntityKind::FileHash) {
                 let mut found_any = false;
                 if let Some((arrays, r)) = stripe_arrays {
                     let norm = normalize_array_path(arr_path);
@@ -33324,6 +33456,7 @@ fn eval_prevalence_per_kind_and_filter<'a>(
                                 &v,
                                 tenant_id,
                                 snap,
+                                settings,
                             ) {
                                 found_any = true;
                                 pick_rarest_prevalence_detail(
@@ -33350,6 +33483,7 @@ fn eval_prevalence_per_kind_and_filter<'a>(
                                     raw,
                                     tenant_id,
                                     snap,
+                                    settings,
                                 ) {
                                     found_any = true;
                                     pick_rarest_prevalence_detail(
@@ -33374,6 +33508,7 @@ fn eval_prevalence_per_kind_and_filter<'a>(
                             &sv,
                             tenant_id,
                             snap,
+                            settings,
                         ),
                     );
                 }
@@ -33384,25 +33519,28 @@ fn eval_prevalence_per_kind_and_filter<'a>(
             if kind == PrevalenceEntityKind::SrcIp {
                 // P1 #11a + #11e: On web rows, `src_endpoint.ip` belongs to `WebSrcIp` (never shadowed
                 // by a 1-host `SrcIp` hit); on non-web rows, it belongs strictly to `SrcIp` without
-                // conflating with `WebSrcIp`. Gate on `tracks_kind` so N-1 snapshots return UNKNOWN!
+                // conflating with `WebSrcIp`. Gate on `kind_enabled` so disabled toggles or N-1 snapshots return UNKNOWN!
                 let target_kind = if is_web_row() {
                     PrevalenceEntityKind::WebSrcIp
                 } else {
                     PrevalenceEntityKind::SrcIp
                 };
                 probed_mask |= 1u8 << target_kind.wire_tag();
-                if snap.tracks_kind(target_kind) {
+                if kind_enabled(target_kind) {
                     if let Some((_, canon)) = canonical_public_ip(sv.trim()) {
                         let hit =
                             if let Some(rec) = snap.lookup_record_for_tenant(tenant_id, target_kind, &canon)
                             {
                                 PerKindPrevalence {
-                                    eval: PrevalenceEval::from_record(&rec),
+                                    eval: PrevalenceEval::from_record(
+                                        &rec,
+                                        settings.rarity_threshold,
+                                    ),
                                     record_first_seen_ms: Some(rec.first_seen_ms),
                                 }
                             } else {
                                 PerKindPrevalence {
-                                    eval: PrevalenceEval::NOVEL,
+                                    eval: PrevalenceEval::novel(settings.rarity_threshold),
                                     record_first_seen_ms: None,
                                 }
                             };
@@ -33420,7 +33558,7 @@ fn eval_prevalence_per_kind_and_filter<'a>(
                     &mut best,
                     &mut per_kind,
                     kind,
-                    lookup_prevalence_entity_detail(kind, &sv, tenant_id, snap),
+                    lookup_prevalence_entity_detail(kind, &sv, tenant_id, snap, settings),
                 );
             }
         }
@@ -33442,7 +33580,7 @@ fn eval_prevalence_per_kind_and_filter<'a>(
 
     let want = |k: PrevalenceEntityKind| (needed_mask & (1u8 << k.wire_tag())) != 0;
 
-    if want(PrevalenceEntityKind::FileHash) && snap.tracks_kind(PrevalenceEntityKind::FileHash) {
+    if want(PrevalenceEntityKind::FileHash) && kind_enabled(PrevalenceEntityKind::FileHash) {
         if let Some((arrays, r)) = stripe_arrays {
             for arr_path in [
                 "process.file.hashes",
@@ -33461,6 +33599,7 @@ fn eval_prevalence_per_kind_and_filter<'a>(
                                 &v,
                                 tenant_id,
                                 snap,
+                                settings,
                             ),
                         );
                     }
@@ -33489,6 +33628,7 @@ fn eval_prevalence_per_kind_and_filter<'a>(
                                     raw,
                                     tenant_id,
                                     snap,
+                                    settings,
                                 ),
                             );
                         }
@@ -33513,6 +33653,7 @@ fn eval_prevalence_per_kind_and_filter<'a>(
                         &sv,
                         tenant_id,
                         snap,
+                        settings,
                     ),
                 );
             }
@@ -33520,9 +33661,9 @@ fn eval_prevalence_per_kind_and_filter<'a>(
     }
 
     let want_domain =
-        want(PrevalenceEntityKind::Domain) && snap.tracks_kind(PrevalenceEntityKind::Domain);
+        want(PrevalenceEntityKind::Domain) && kind_enabled(PrevalenceEntityKind::Domain);
     let want_reg_domain = want(PrevalenceEntityKind::RegisteredDomain)
-        && snap.tracks_kind(PrevalenceEntityKind::RegisteredDomain);
+        && kind_enabled(PrevalenceEntityKind::RegisteredDomain);
     if want_domain || want_reg_domain {
         for col in [
             "query.hostname",
@@ -33544,6 +33685,7 @@ fn eval_prevalence_per_kind_and_filter<'a>(
                         &sv,
                         tenant_id,
                         snap,
+                        settings,
                     ),
                 );
             }
@@ -33558,6 +33700,7 @@ fn eval_prevalence_per_kind_and_filter<'a>(
                             &reg,
                             tenant_id,
                             snap,
+                            settings,
                         ),
                     );
                 }
@@ -33565,22 +33708,28 @@ fn eval_prevalence_per_kind_and_filter<'a>(
         }
     }
 
-    if want(PrevalenceEntityKind::DestIp) && snap.tracks_kind(PrevalenceEntityKind::DestIp) {
+    if want(PrevalenceEntityKind::DestIp) && kind_enabled(PrevalenceEntityKind::DestIp) {
         let sv = get_scalar("dst_endpoint.ip");
         if !sv.is_empty() {
             pick_rarest_prevalence_detail(
                 &mut best,
                 &mut per_kind,
                 PrevalenceEntityKind::DestIp,
-                lookup_prevalence_entity_detail(PrevalenceEntityKind::DestIp, &sv, tenant_id, snap),
+                lookup_prevalence_entity_detail(
+                    PrevalenceEntityKind::DestIp,
+                    &sv,
+                    tenant_id,
+                    snap,
+                    settings,
+                ),
             );
         }
     }
 
     let want_web_src =
-        want(PrevalenceEntityKind::WebSrcIp) && snap.tracks_kind(PrevalenceEntityKind::WebSrcIp);
+        want(PrevalenceEntityKind::WebSrcIp) && kind_enabled(PrevalenceEntityKind::WebSrcIp);
     let want_src =
-        want(PrevalenceEntityKind::SrcIp) && snap.tracks_kind(PrevalenceEntityKind::SrcIp);
+        want(PrevalenceEntityKind::SrcIp) && kind_enabled(PrevalenceEntityKind::SrcIp);
     if want_web_src || want_src {
         if is_web_row() {
             if want_web_src {
@@ -33604,6 +33753,7 @@ fn eval_prevalence_per_kind_and_filter<'a>(
                             &ip,
                             tenant_id,
                             snap,
+                            settings,
                         ),
                     );
                 }
@@ -33620,6 +33770,7 @@ fn eval_prevalence_per_kind_and_filter<'a>(
                         &src_ip,
                         tenant_id,
                         snap,
+                        settings,
                     ),
                 );
             }
@@ -33627,9 +33778,9 @@ fn eval_prevalence_per_kind_and_filter<'a>(
     }
 
     let want_proc = want(PrevalenceEntityKind::ProcessName)
-        && snap.tracks_kind(PrevalenceEntityKind::ProcessName);
+        && kind_enabled(PrevalenceEntityKind::ProcessName);
     let want_parent_child = want(PrevalenceEntityKind::ParentChildProcess)
-        && snap.tracks_kind(PrevalenceEntityKind::ParentChildProcess);
+        && kind_enabled(PrevalenceEntityKind::ParentChildProcess);
     if want_proc || want_parent_child {
         let child_proc: Option<(String, String)> = [
             "process.name",
@@ -33653,6 +33804,7 @@ fn eval_prevalence_per_kind_and_filter<'a>(
                         &proc_name,
                         tenant_id,
                         snap,
+                        settings,
                     ),
                 );
             }
@@ -33680,6 +33832,7 @@ fn eval_prevalence_per_kind_and_filter<'a>(
                             &pair,
                             tenant_id,
                             snap,
+                            settings,
                         ),
                     );
                 }
@@ -33701,7 +33854,7 @@ fn eval_prevalence_for_row_map_and_filter(
     explicit_field: Option<&str>,
     conditions: &[PrevalenceStageCondition],
     tenant_id: &str,
-    snap: Option<&PrevalenceSnapshot>,
+    prevalence: PrevalenceEvalContext<'_>,
     now_ms: i64,
 ) -> (PrevalenceEval, bool) {
     eval_prevalence_per_kind_and_filter(
@@ -33716,7 +33869,7 @@ fn eval_prevalence_for_row_map_and_filter(
         explicit_field,
         conditions,
         tenant_id,
-        snap,
+        prevalence,
         now_ms,
     )
 }
@@ -33727,7 +33880,7 @@ fn eval_prevalence_for_typed_row_and_filter(
     explicit_field: Option<&str>,
     conditions: &[PrevalenceStageCondition],
     tenant_id: &str,
-    snap: Option<&PrevalenceSnapshot>,
+    prevalence: PrevalenceEvalContext<'_>,
     now_ms: i64,
 ) -> (PrevalenceEval, bool) {
     eval_prevalence_per_kind_and_filter(
@@ -33742,7 +33895,7 @@ fn eval_prevalence_for_typed_row_and_filter(
         explicit_field,
         conditions,
         tenant_id,
-        snap,
+        prevalence,
         now_ms,
     )
 }
@@ -33963,7 +34116,7 @@ fn apply_post_duckdb_prevalence_tail(
     res: &mut QueryResult,
     tail_stages: &[PipeStage],
     tenant_id: &str,
-    prevalence_snap: Option<&PrevalenceSnapshot>,
+    prevalence_snap: PrevalenceEvalContext<'_>,
     result_limit: usize,
 ) -> Result<()> {
     let mut cols = std::mem::take(&mut res.columns);
@@ -34671,7 +34824,7 @@ fn empty_result_columns_and_rows(
                 &plan.stages[1..],
                 result_limit,
                 "default",
-                None,
+                PrevalenceEvalContext::NONE,
             )
             .unwrap_or_else(|_| (cols, Vec::new(), false));
             return (out_cols, out_rows);
@@ -36291,6 +36444,193 @@ mod tests {
         assert_eq!(res_after_swap.rows[0]["prevalence_host_count"], json!(64));
         assert_eq!(res_after_swap.rows[0]["prevalence_is_exact"], json!(false));
         assert_eq!(res_after_swap.rows[0]["prevalence_rarity"], json!("common"));
+    }
+
+    #[test]
+    fn test_prevalence_gear1_honors_rarity_threshold_and_tracking_toggles() {
+        let hash_val = "a".repeat(64);
+        let recs = vec![
+            make_rec(
+                1_700_000_000_000,
+                1_700_000_000_000,
+                4003,
+                OcsfVersion::V1_9,
+                1,
+                "dns",
+                json!({
+                    "class_uid": 4003,
+                    "device": { "hostname": "host-1" },
+                    "query": { "hostname": "mid-tier.example.org" },
+                    "dst_endpoint": { "ip": "198.51.100.77" },
+                    "file": { "hash": hash_val }
+                }),
+                1,
+            ),
+            make_rec(
+                1_700_000_001_000,
+                1_700_000_001_000,
+                4003,
+                OcsfVersion::V1_9,
+                1,
+                "dns",
+                json!({
+                    "class_uid": 4003,
+                    "device": { "hostname": "host-2" },
+                    "query": { "hostname": "only-domain.example.org" }
+                }),
+                2,
+            ),
+        ];
+        let (bytes, _) = SegmentWriter::write_to_vec(recs, WriterConfig::default()).unwrap();
+        let seg =
+            Arc::new(SegmentReader::open_header(Arc::new(MemoryByteReader::new(bytes))).unwrap());
+
+        let mut entries = HashMap::new();
+        entries.insert(
+            (PrevalenceEntityKind::Domain, "mid-tier.example.org".into()),
+            PrevalenceRecord {
+                host_count: 7,
+                is_exact: true,
+                first_seen_ms: 1_699_000_000_000,
+                last_seen_ms: 1_700_000_000_000,
+                event_count: 21,
+            },
+        );
+        entries.insert(
+            (PrevalenceEntityKind::Domain, "only-domain.example.org".into()),
+            PrevalenceRecord {
+                host_count: 2,
+                is_exact: true,
+                first_seen_ms: 1_699_000_000_000,
+                last_seen_ms: 1_700_000_000_000,
+                event_count: 4,
+            },
+        );
+        entries.insert(
+            (PrevalenceEntityKind::DestIp, "198.51.100.77".into()),
+            PrevalenceRecord {
+                host_count: 7,
+                is_exact: true,
+                first_seen_ms: 1_699_000_000_000,
+                last_seen_ms: 1_700_000_000_000,
+                event_count: 30,
+            },
+        );
+        entries.insert(
+            (PrevalenceEntityKind::FileHash, hash_val.clone()),
+            PrevalenceRecord {
+                host_count: 4,
+                is_exact: true,
+                first_seen_ms: 1_699_000_000_000,
+                last_seen_ms: 1_700_000_000_000,
+                event_count: 9,
+            },
+        );
+        let snap = Arc::new(PrevalenceSnapshot {
+            snapshot_sha256: "sha-settings-parity".into(),
+            revision: "rev-settings-parity".into(),
+            built_at_ms: 1_700_000_010_000,
+            window_days: 30,
+            entries,
+            ..Default::default()
+        });
+
+        let engine = QueryEngine::default()
+            .with_prevalence_snapshot(snap)
+            .with_prevalence_settings(PrevalenceRuntimeSettings::new(
+                3,
+                PrevalenceTrackingFlags::ALL,
+            ));
+        let rbac = RbacScope::unrestricted();
+
+        // 1. At rarity_threshold = 3, host_count = 7 is NOT rare (`uncommon`).
+        let (res_t3, _) = engine
+            .execute_npl(
+                r#"device.hostname = "host-1" | prevalence query.hostname | table prevalence_host_count, is_rare, prevalence_rarity"#,
+                &[Arc::clone(&seg)],
+                &rbac,
+            )
+            .unwrap();
+        assert_eq!(res_t3.executed_gear, EXECUTED_GEAR_GEAR1_RUST);
+        assert_eq!(res_t3.rows[0]["prevalence_host_count"], json!(7));
+        assert_eq!(res_t3.rows[0]["is_rare"], json!(false));
+        assert_eq!(res_t3.rows[0]["prevalence_rarity"], json!("uncommon"));
+
+        // 2. Flipping rarity_threshold -> 10 flips host_count = 7 to `is_rare = true`, `rarity = "rare"`
+        //    on BOTH Gear-1 native AND Gear-2 post-DuckDB tail!
+        engine.set_prevalence_rarity_threshold(10);
+        let (res_t10, _) = engine
+            .execute_npl(
+                r#"device.hostname = "host-1" | prevalence query.hostname | table prevalence_host_count, is_rare, prevalence_rarity"#,
+                &[Arc::clone(&seg)],
+                &rbac,
+            )
+            .unwrap();
+        assert_eq!(res_t10.executed_gear, EXECUTED_GEAR_GEAR1_RUST);
+        assert_eq!(res_t10.rows[0]["prevalence_host_count"], json!(7));
+        assert_eq!(res_t10.rows[0]["is_rare"], json!(true));
+        assert_eq!(res_t10.rows[0]["prevalence_rarity"], json!("rare"));
+
+        let (res_t10_g2, _) = engine
+            .execute_npl(
+                r#"device.hostname = "host-1" | sort device.hostname | head 10001 | prevalence query.hostname | table prevalence_host_count, is_rare, prevalence_rarity"#,
+                &[Arc::clone(&seg)],
+                &rbac,
+            )
+            .unwrap();
+        assert_eq!(res_t10_g2.executed_gear, EXECUTED_GEAR_GEAR2_DUCKDB);
+        assert_eq!(res_t10_g2.rows[0]["prevalence_host_count"], json!(7));
+        assert_eq!(res_t10_g2.rows[0]["is_rare"], json!(true));
+        assert_eq!(res_t10_g2.rows[0]["prevalence_rarity"], json!("rare"));
+
+        // 3. Disabling domain tracking suppresses domain prevalence enrichment on BOTH explicit
+        //    `| prevalence query.hostname` AND bare `| prevalence`, while hash and IP keep working!
+        engine.set_prevalence_tracking_flags(PrevalenceTrackingFlags::new(true, false, true));
+
+        let (res_dom_off, _) = engine
+            .execute_npl(
+                r#"device.hostname = "host-2" | prevalence query.hostname | table prevalence_host_count, is_rare, prevalence_rarity"#,
+                &[Arc::clone(&seg)],
+                &rbac,
+            )
+            .unwrap();
+        assert_eq!(res_dom_off.rows[0]["prevalence_host_count"], json!(0));
+        assert_eq!(res_dom_off.rows[0]["is_rare"], json!(false));
+        assert_eq!(res_dom_off.rows[0]["prevalence_rarity"], json!("unknown"));
+
+        let (res_bare_dom_only, _) = engine
+            .execute_npl(
+                r#"device.hostname = "host-2" | prevalence | table prevalence_host_count, is_rare, prevalence_rarity"#,
+                &[Arc::clone(&seg)],
+                &rbac,
+            )
+            .unwrap();
+        assert_eq!(res_bare_dom_only.rows[0]["prevalence_host_count"], json!(0));
+        assert_eq!(res_bare_dom_only.rows[0]["is_rare"], json!(false));
+        assert_eq!(res_bare_dom_only.rows[0]["prevalence_rarity"], json!("unknown"));
+
+        // Hash & IP remain active when domain tracking is disabled!
+        let (res_hash_ok, _) = engine
+            .execute_npl(
+                r#"device.hostname = "host-1" | prevalence file.hash | table prevalence_host_count, is_rare, prevalence_rarity"#,
+                &[Arc::clone(&seg)],
+                &rbac,
+            )
+            .unwrap();
+        assert_eq!(res_hash_ok.rows[0]["prevalence_host_count"], json!(4));
+        assert_eq!(res_hash_ok.rows[0]["is_rare"], json!(true));
+        assert_eq!(res_hash_ok.rows[0]["prevalence_rarity"], json!("rare"));
+
+        let (res_ip_ok, _) = engine
+            .execute_npl(
+                r#"device.hostname = "host-1" | prevalence dst_endpoint.ip | table prevalence_host_count, is_rare, prevalence_rarity"#,
+                &[seg],
+                &rbac,
+            )
+            .unwrap();
+        assert_eq!(res_ip_ok.rows[0]["prevalence_host_count"], json!(7));
+        assert_eq!(res_ip_ok.rows[0]["is_rare"], json!(true));
+        assert_eq!(res_ip_ok.rows[0]["prevalence_rarity"], json!("rare"));
     }
 
     #[test]
@@ -39674,9 +40014,15 @@ mod tests {
                 TypedCell::Str(pad.clone()),
             ],
         ];
-        let (_, post_rows, _) =
-            apply_post_agg_stages(cols.clone(), typed_rows, &plan.stages, 100, "default", None)
-                .unwrap();
+        let (_, post_rows, _) = apply_post_agg_stages(
+            cols.clone(),
+            typed_rows,
+            &plan.stages,
+            100,
+            "default",
+            PrevalenceEvalContext::NONE,
+        )
+        .unwrap();
         assert_eq!(post_rows.len(), 2);
         assert_eq!(post_rows[0].get("id"), Some(&Value::String("a".into())));
         assert_eq!(
@@ -39715,7 +40061,14 @@ mod tests {
             generated_sql: None,
             truncated: false,
         };
-        apply_post_duckdb_prevalence_tail(&mut qr, &plan.stages, "default", None, 100).unwrap();
+        apply_post_duckdb_prevalence_tail(
+            &mut qr,
+            &plan.stages,
+            "default",
+            PrevalenceEvalContext::NONE,
+            100,
+        )
+        .unwrap();
         assert_eq!(qr.rows.len(), 2);
         assert_eq!(qr.rows[0].get("id"), Some(&Value::String("a".into())));
         assert_eq!(

@@ -46,6 +46,12 @@ pub(super) enum DatasetProvenance {
     /// `origin_source_types`, so the row's provenance is the union of its
     /// contributing findings' origins ([`risk_origin_stamp`]).
     RiskFindings,
+    /// `Deviations` — materialized single-source behavioral deviations
+    /// (`class_uid = 2099`, `nano/spool`-only). Provenance MUST be derived
+    /// strictly from persisted `deviation.origin_source_type` /
+    /// `metadata.log_source` (never falling back to `Logs` or open access;
+    /// fails closed to [`UNRESOLVED_SOURCE_SENTINEL`] when unresolved).
+    Deviations,
     /// `Signals` — refused at save time; no establishable provenance. Fail
     /// closed.
     Unknowable,
@@ -71,16 +77,98 @@ pub(super) enum DatasetProvenance {
 /// have always carried. Risk rows really can embed restricted-origin entities,
 /// so they are never stamped empty: NAN-5697 attributes them to their
 /// contributing findings' persisted origins, and fails closed when it cannot.
+/// Classify a rule's effective dataset (resolving inline leading
+/// `dataset=deviations` / `dataset=deviation` / `dataset=risk` / … selectors
+/// BEFORE inspecting provenance so inline selectors can never dodge
+/// `DatasetProvenance::Deviations` or `RiskFindings`).
+pub(super) fn dataset_provenance_for_rule(
+    dataset: Option<&str>,
+    rule_query: &str,
+) -> (String, DatasetProvenance) {
+    let (stripped, resolved_ds) =
+        crate::search::query_processing::resolve_dataset_selector(rule_query, dataset)
+            .unwrap_or_else(|_| (rule_query.to_string(), dataset.map(str::to_string)));
+    let parseable = if stripped.trim_start().starts_with('|') {
+        format!("* {stripped}")
+    } else {
+        stripped
+    };
+    let prov = dataset_provenance(resolved_ds.as_deref());
+    (parseable, prov)
+}
+
 pub(super) fn dataset_provenance(dataset: Option<&str>) -> DatasetProvenance {
-    match crate::query::Dataset::from_selector(dataset.unwrap_or("logs")) {
-        crate::query::Dataset::Logs => DatasetProvenance::SourceDerived,
-        crate::query::Dataset::Spans | crate::query::Dataset::Metrics => {
+    match crate::query::Dataset::parse_optional(dataset) {
+        Ok(crate::query::Dataset::Logs) => DatasetProvenance::SourceDerived,
+        Ok(crate::query::Dataset::Deviations) => DatasetProvenance::Deviations,
+        Ok(crate::query::Dataset::Spans | crate::query::Dataset::Metrics) => {
             DatasetProvenance::NotSourceDerived
         }
-        crate::query::Dataset::Risk => DatasetProvenance::RiskFindings,
+        Ok(crate::query::Dataset::Risk) => DatasetProvenance::RiskFindings,
         // NAN-5612: refused at save time (signal-on-signal loop); a stored rule
-        // that names it anyway has no establishable provenance.
-        crate::query::Dataset::Signals => DatasetProvenance::Unknowable,
+        // that names it anyway (or an unknown dataset) has no establishable
+        // provenance (fail closed).
+        Ok(crate::query::Dataset::Signals) | Err(_) => DatasetProvenance::Unknowable,
+    }
+}
+
+/// Extract persisted origin source type(s) from a single `dataset="deviations"`
+/// row (`deviation.origin_source_type` or `metadata.log_source`, supporting
+/// both nested JSON and flattened dotted keys). Drops reserved markers.
+pub(super) fn extract_deviation_row_origins(row: &serde_json::Value) -> Vec<String> {
+    let mut origins = std::collections::BTreeSet::new();
+    let candidates = [
+        row.get("deviation.origin_source_type"),
+        row.get("deviation").and_then(|d| d.get("origin_source_type")),
+        row.get("metadata.log_source"),
+        row.get("metadata").and_then(|m| m.get("log_source")),
+    ];
+    for val in candidates.into_iter().flatten() {
+        if let Some(s) = val.as_str() {
+            let norm = s.trim().to_ascii_lowercase();
+            if !norm.is_empty() && !crate::auth::is_reserved_source_type(&norm) {
+                origins.insert(norm);
+            }
+        }
+    }
+    origins.into_iter().collect()
+}
+
+/// Classify companion rows returned by `... | stats count by deviation.origin_source_type`.
+/// Fails closed (`Unresolved`) if empty or if any group lacks a valid origin.
+pub(super) fn classify_deviations_companion_rows(
+    rows: &[serde_json::Value],
+) -> CompanionProvenance {
+    let mut named: Vec<String> = Vec::new();
+    let mut any_unattributed = false;
+    for row in rows {
+        let extracted = row
+            .get("deviation.origin_source_type")
+            .or_else(|| row.get("deviation").and_then(|d| d.get("origin_source_type")))
+            .or_else(|| row.get("metadata.log_source"))
+            .or_else(|| row.get("metadata").and_then(|m| m.get("log_source")))
+            .or_else(|| row.get("source_type"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        match extracted {
+            Some(src) => named.push(src),
+            None => any_unattributed = true,
+        }
+    }
+    if any_unattributed || named.is_empty() {
+        return CompanionProvenance::Unresolved { any_unattributed };
+    }
+    let mut types: Vec<String> = named
+        .into_iter()
+        .filter(|s| !crate::auth::is_reserved_source_type(s))
+        .collect();
+    types.sort();
+    types.dedup();
+    if types.is_empty() {
+        CompanionProvenance::ReservedOnly
+    } else {
+        CompanionProvenance::Attributed(types)
     }
 }
 
@@ -452,6 +540,16 @@ impl DetectionService {
         // the tester as an unrestricted alternate search surface.
         scope: &crate::auth::ScopeSet,
     ) -> Result<Vec<serde_json::Value>, DetectionError> {
+        if Self::query_targets_deviations(dataset.as_deref(), query) {
+            if !self.search_service.supports_deviations_dataset() {
+                return Err(DetectionError::InvalidQuery(
+                    "DEVIATIONS_UNSUPPORTED_BACKEND: Continuous baselines and dataset=deviations \
+                     require the nano/spool storage engine."
+                        .to_string(),
+                ));
+            }
+            Self::validate_deviations_rule_query(dataset.as_deref(), query)?;
+        }
         let request = window_search_request(
             query,
             time_range,
@@ -493,6 +591,22 @@ impl DetectionService {
     /// OVER-inclusive (pre-aggregation filters could only narrow the set):
     /// over-stamping hides the alert from more scoped viewers, never fewer —
     /// the fail-closed direction.
+    pub(super) fn deviations_origin_companion_query(rule_query: &str) -> Option<String> {
+        let parsed = parse_query(rule_query).ok()?;
+        let mut node: &Query = &parsed;
+        loop {
+            match node {
+                Query::Piped { source, .. } => node = source,
+                Query::Search(expr) => {
+                    return Some(format!(
+                        "{} | stats count by deviation.origin_source_type",
+                        expr.pretty_print()
+                    ));
+                }
+            }
+        }
+    }
+
     fn source_type_companion_query(rule_query: &str) -> Option<String> {
         let parsed = parse_query(rule_query).ok()?;
         let mut node: &Query = &parsed;
@@ -546,23 +660,34 @@ impl DetectionService {
         results: &mut [serde_json::Value],
         time_range: &TimeRangeInput,
     ) {
+        // 2.7.3-rc.1 (L2-P0-1): resolve inline `dataset=deviations` /
+        // `dataset=deviation` BEFORE classifying dataset provenance or parsing
+        // pipeline stages so inline selectors cannot dodge `Deviations`.
+        let (parseable_query, ds_provenance) =
+            dataset_provenance_for_rule(rule.dataset.as_deref(), &rule.query);
+
         // NAN-5227: a row's `source_type` is its origin only while it is the
-        // base-search column. When a stage can write that field, the value is
-        // rule-controlled: move it aside so every reader falls back to the
-        // stamp below, and stamp every row.
-        let provenance = super::provenance::RowProvenance::for_rule_query(&rule.query);
-        if provenance.untrusted_source_type {
+        // base-search column. When a stage can write that field (or on
+        // `dataset="deviations"` where post-pipeline origins are untrusted),
+        // move it aside so every reader falls back to the engine stamp.
+        let provenance = super::provenance::RowProvenance::for_rule_query(&parseable_query);
+        if provenance.untrusted_source_type
+            || (ds_provenance == DatasetProvenance::Deviations
+                && !provenance.deviation_rows_origin_trusted)
+        {
             for event in results.iter_mut() {
                 super::provenance::demote_rule_source_type(event);
             }
         }
         let lacks_source_type = row_lacks_source_type;
-        if !results.iter().any(lacks_source_type) {
+        if ds_provenance != DatasetProvenance::Deviations
+            && !results.iter().any(lacks_source_type)
+        {
             return;
         }
         let apply = |results: &mut [serde_json::Value], stamp: &serde_json::Value| {
             for event in results.iter_mut() {
-                if lacks_source_type(event) {
+                if ds_provenance == DatasetProvenance::Deviations || lacks_source_type(event) {
                     if let Some(obj) = event.as_object_mut() {
                         obj.insert("_nano_source_types".to_string(), stamp.clone());
                     }
@@ -636,7 +761,7 @@ impl DetectionService {
         // `source_type` column — the query is UNKNOWN_IDENTIFIER (CH code 47) on
         // every cycle. Skip the doomed round-trip either way; NAN-2227 splits
         // WHAT the skip means (see `dataset_provenance`).
-        match dataset_provenance(rule.dataset.as_deref()) {
+        match ds_provenance {
             DatasetProvenance::NotSourceDerived => {
                 // Spans/metrics: absent provenance, not unknown provenance.
                 // An empty manifest is the read side's "known not source-derived"
@@ -695,6 +820,97 @@ impl DetectionService {
                         warn!(rule_id = %rule.id, error = %e,
                             "NAN-5697: risk finding-origin read failed; failing closed with the full restricted set");
                         apply(results, &restricted_stamp());
+                    }
+                }
+                return;
+            }
+            DatasetProvenance::Deviations => {
+                // 2.7.3-rc.1 (L2-P0-1): `dataset="deviations"` provenance derives
+                // strictly from persisted `deviation.origin_source_type` /
+                // `metadata.log_source`. Never falls back to `Logs` or open `'{}'`;
+                // fails closed with `UNRESOLVED_SOURCE_SENTINEL` when provenance
+                // cannot be proven.
+                if provenance.has_subsearch {
+                    debug!(rule_id = %rule.id,
+                        "Deviations rule contains a subsearch; failing closed with restricted provenance");
+                    apply(results, &restricted_stamp());
+                    return;
+                }
+                let mut any_needs_companion = !provenance.deviation_rows_origin_trusted;
+                if provenance.deviation_rows_origin_trusted {
+                    for event in results.iter_mut() {
+                        let row_origins = extract_deviation_row_origins(event);
+                        if !row_origins.is_empty() {
+                            if let Some(obj) = event.as_object_mut() {
+                                obj.insert(
+                                    "_nano_source_types".to_string(),
+                                    serde_json::Value::Array(
+                                        row_origins
+                                            .into_iter()
+                                            .map(serde_json::Value::String)
+                                            .collect(),
+                                    ),
+                                );
+                            }
+                        } else {
+                            any_needs_companion = true;
+                        }
+                    }
+                }
+                if !any_needs_companion {
+                    return;
+                }
+                // Untrusted / aggregated / projected rows: NEVER trust post-pipeline
+                // row `deviation.origin_source_type` or `metadata.log_source`!
+                // Query the deviations base search directly for contributing origins;
+                // fail closed if the companion cannot prove complete attribution.
+                let Some(companion) = Self::deviations_origin_companion_query(&parseable_query)
+                else {
+                    apply(results, &restricted_stamp());
+                    return;
+                };
+                match self
+                    .evaluate_window(
+                        &companion,
+                        time_range.clone(),
+                        Some("deviations".to_string()),
+                        &crate::auth::ScopeSet::unrestricted(),
+                    )
+                    .await
+                {
+                    Ok(rows) => {
+                        let stamp = match classify_deviations_companion_rows(&rows) {
+                            CompanionProvenance::Attributed(types) => serde_json::Value::Array(
+                                types.into_iter().map(serde_json::Value::String).collect(),
+                            ),
+                            CompanionProvenance::Unresolved { .. }
+                            | CompanionProvenance::ReservedOnly => restricted_stamp(),
+                        };
+                        for event in results.iter_mut() {
+                            if !provenance.deviation_rows_origin_trusted
+                                || event.get("_nano_source_types").is_none()
+                            {
+                                if let Some(obj) = event.as_object_mut() {
+                                    obj.insert("_nano_source_types".to_string(), stamp.clone());
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        warn!(rule_id = %rule.id, error = %e,
+                            "Deviations origin companion query failed; failing closed");
+                        for event in results.iter_mut() {
+                            if !provenance.deviation_rows_origin_trusted
+                                || event.get("_nano_source_types").is_none()
+                            {
+                                if let Some(obj) = event.as_object_mut() {
+                                    obj.insert(
+                                        "_nano_source_types".to_string(),
+                                        restricted_stamp(),
+                                    );
+                                }
+                            }
+                        }
                     }
                 }
                 return;
@@ -796,6 +1012,51 @@ impl DetectionService {
             debug!("Skipping execution of staging rule: {}", rule.name);
             return Ok(None);
         }
+
+        // 2.7.3-rc.1: When a `dataset="deviations"` rule is pinned to a
+        // `baseline_version` != `BEHAVIOR_BASELINE_VERSION`, surface a clear
+        // warning and auto-downgrade `Alerting -> Live` so baseline formula bumps
+        // bake in safely instead of silently alerting or matching 0 rows.
+        let mut effective_rule_owned: Option<DetectionRule> = None;
+        if let Some((pinned, current)) = Self::deviations_baseline_version_mismatch(
+            rule.dataset.as_deref(),
+            &rule.query,
+            rule.baseline_version,
+        ) {
+            warn!(
+                rule_id = %rule.id,
+                rule_name = %rule.name,
+                pinned_baseline_version = pinned,
+                current_baseline_version = current,
+                mode = %rule.mode,
+                "Behavioral detection rule baseline_version mismatch; running in bake-in mode instead of alerting"
+            );
+            if rule.mode == RuleMode::Alerting {
+                match self.rule_repo.demote_to_live(rule.id).await {
+                    Ok(demoted) => {
+                        warn!(
+                            rule_id = %rule.id,
+                            rule_name = %rule.name,
+                            pinned_baseline_version = pinned,
+                            current_baseline_version = current,
+                            "Auto-downgraded dataset=deviations rule from alerting to live due to baseline_version mismatch"
+                        );
+                        effective_rule_owned = Some(demoted);
+                    }
+                    Err(e) => {
+                        warn!(
+                            rule_id = %rule.id,
+                            error = %e,
+                            "Failed to persist Alerting->Live auto-downgrade for baseline_version mismatch; forcing Live mode in-memory for this execution"
+                        );
+                        let mut downgraded = rule.clone();
+                        downgraded.mode = RuleMode::Live;
+                        effective_rule_owned = Some(downgraded);
+                    }
+                }
+            }
+        }
+        let rule = effective_rule_owned.as_ref().unwrap_or(rule);
 
         // NAN-6091 (Part B): per-rule auto-throttle circuit breaker.
         // While a single spiraling rule is SoftPaused, skip ONLY that rule with a

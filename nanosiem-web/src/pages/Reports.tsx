@@ -29,6 +29,7 @@ import {
 import { LoadingIcon } from '@/components/icons/LoadingIcon';
 
 import { Button } from '@/components/ui/button';
+import { PageHeader } from '@/components/ui/page-header';
 import { Switch } from '@/components/ui/switch';
 import {
   DropdownMenu,
@@ -473,30 +474,25 @@ export function Reports() {
 
   return (
     <div className="flex-1 overflow-auto p-4 flex flex-col gap-4">
-      {/* Eyebrow + title row */}
-      <div className="flex items-start gap-4">
-        <div className="flex-1">
-          <div className="flex items-center gap-2 mb-2">
-            <CalendarClock className="w-[12px] h-[12px] text-primary" />
-            <span className="font-mono text-[10px] uppercase tracking-[0.14em] text-muted-foreground font-semibold">
-              <Term id="scheduled-report">Scheduled Reports</Term>
-            </span>
-          </div>
-          <div className="text-[22px] font-semibold text-foreground tracking-[-0.01em]">Reports</div>
-        </div>
-        <div className="flex items-center gap-2 pt-1">
-          <Button variant="outline" size="sm" className="h-[30px]" onClick={() => load()}>
-            <RefreshCw className="w-[12px] h-[12px]" />
-            Refresh
-          </Button>
-          {canExecuteSearch && (
-            <Button size="sm" className="h-[30px]" onClick={() => setCreateOpen(true)}>
-              <Plus className="w-[12px] h-[12px]" />
-              New report
+      {/* Page header */}
+      <PageHeader
+        title={<Term id="scheduled-report">Reports</Term>}
+        description="Schedule recurring CSV and HTML exports from saved searches and dashboards."
+        actions={
+          <>
+            <Button variant="outline" size="sm" className="h-[30px]" onClick={() => load()}>
+              <RefreshCw className="w-[12px] h-[12px]" />
+              Refresh
             </Button>
-          )}
-        </div>
-      </div>
+            {canExecuteSearch && (
+              <Button size="sm" className="h-[30px]" onClick={() => setCreateOpen(true)}>
+                <Plus className="w-[12px] h-[12px]" />
+                New report
+              </Button>
+            )}
+          </>
+        }
+      />
 
       {/* Filter tabs (All is admin-only) */}
       {isAdmin && (

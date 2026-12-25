@@ -256,3 +256,82 @@ describe('UDM', () => {
     expect(mocks.extended).not.toHaveBeenCalled();
   });
 });
+
+describe('Deviations dataset', () => {
+  beforeEach(() => {
+    mocks.schema.mockResolvedValue({ schema: 'ocsf', fields: [] });
+    mocks.ext.mockResolvedValue([]);
+    mocks.extended.mockResolvedValue([]);
+  });
+
+  it('pins dedicated deviation.* fields under Selected instead of falling back to log fields', async () => {
+    const deviationStats: FieldStat[] = [
+      { field: 'deviation.subject', count: 5, uniqueCount: 3, topValues: [{ value: 'ws-01', count: 3, percentage: 60 }] },
+      { field: 'deviation.relation', count: 5, uniqueCount: 2, topValues: [{ value: 'process.host_rare_parent_child', count: 3, percentage: 60 }] },
+      { field: 'deviation.object', count: 5, uniqueCount: 4, topValues: [] },
+      { field: 'deviation.family', count: 5, uniqueCount: 2, topValues: [] },
+      { field: 'deviation.surprise_bits', count: 5, uniqueCount: 5, topValues: [] },
+      { field: 'deviation.observed', count: 5, uniqueCount: 3, topValues: [] },
+      { field: 'deviation.expected', count: 5, uniqueCount: 3, topValues: [] },
+      { field: 'deviation.active_days', count: 5, uniqueCount: 2, topValues: [] },
+      { field: 'deviation.coverage', count: 5, uniqueCount: 2, topValues: [] },
+      { field: 'deviation.privileged', count: 5, uniqueCount: 2, topValues: [] },
+      { field: 'deviation.shadow', count: 5, uniqueCount: 1, topValues: [] },
+      { field: 'deviation.origin_source_type', count: 5, uniqueCount: 2, topValues: [] },
+      { field: 'deviation.definition_id', count: 5, uniqueCount: 2, topValues: [] },
+      { field: 'deviation.baseline_version', count: 5, uniqueCount: 1, topValues: [] },
+      // Log-only fields MUST NOT be pinned into Selected on dataset=deviations
+      { field: 'src_endpoint.ip', count: 2, uniqueCount: 1, topValues: [] },
+      { field: 'process.name', count: 2, uniqueCount: 1, topValues: [] },
+    ];
+
+    render(panel(props({ dataset: 'deviations', fieldStats: deviationStats, query: '*' })));
+
+    await waitFor(() => {
+      const selectedHeader = screen.getByText('Selected').parentElement;
+      expect(selectedHeader?.textContent).toContain('14');
+    });
+
+    const availableHeader = screen.getByText('Available').parentElement;
+    expect(availableHeader?.textContent).toContain('2');
+
+    // Verify DOM order: Selected header -> deviation.* rows -> Available header -> log fields
+    const allRows = screen.getAllByTestId('field-row').map((el) => el.getAttribute('data-field'));
+    const selectedFields = allRows.slice(0, 14);
+    const availableFields = allRows.slice(14);
+    expect(selectedFields).toEqual(
+      expect.arrayContaining([
+        'deviation.subject',
+        'deviation.relation',
+        'deviation.object',
+        'deviation.family',
+        'deviation.surprise_bits',
+        'deviation.observed',
+        'deviation.expected',
+        'deviation.active_days',
+        'deviation.coverage',
+        'deviation.privileged',
+        'deviation.shadow',
+        'deviation.origin_source_type',
+        'deviation.definition_id',
+        'deviation.baseline_version',
+      ]),
+    );
+    expect(availableFields).toEqual(expect.arrayContaining(['src_endpoint.ip', 'process.name']));
+    // Deviations fields are never misclassified as raw vendor fields
+    expect(screen.queryByTestId('vendor-field-badge')).toBeNull();
+  });
+
+  it('also uses the deviations Selected field set for singular dataset="deviation"', async () => {
+    const deviationStats: FieldStat[] = [
+      { field: 'deviation.subject', count: 2, uniqueCount: 2, topValues: [] },
+      { field: 'deviation.origin_source_type', count: 2, uniqueCount: 1, topValues: [] },
+      { field: 'src_endpoint.ip', count: 2, uniqueCount: 1, topValues: [] },
+    ];
+    render(panel(props({ dataset: 'deviation', fieldStats: deviationStats, query: '*' })));
+    await waitFor(() => {
+      expect(screen.getByText('Selected').parentElement?.textContent).toContain('2');
+    });
+    expect(screen.getByText('Available').parentElement?.textContent).toContain('1');
+  });
+});

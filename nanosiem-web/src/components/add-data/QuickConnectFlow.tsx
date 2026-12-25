@@ -14,7 +14,7 @@
  *      Auto-Parse        polls `connect-status` every 3s, fetches up to 15 raw events,
  *                        checks `api.parsersForge.status()` dynamically (zero hardcoded
  *                        LLM names), promotes via AI when active, or produces an honest
- *                        `Deterministic draft · no AI` with 1-click Promote Draft /
+ *                        `Deterministic draft (no AI)` with 1-click Promote Draft /
  *                        Finish in VRL editor / Finish with coding agent (`DetailSheet`).
  */
 
@@ -49,6 +49,9 @@ import { ForgeAgentBundleSheet } from '@/components/parser/ForgeAgentBundleSheet
 import { selectDiverseSamples } from '@/components/parser/forge-utils';
 import { Button } from '@/components/ui/button';
 import { Checkbox } from '@/components/ui/checkbox';
+import { MetaRow } from '@/components/ui/page-header';
+import { SectionLabel } from '@/components/ui/section-label';
+import { StatusText } from '@/components/ui/status-text';
 import { Term } from '@/components/ui/term';
 import { useAuth } from '@/contexts/AuthContext';
 import { useCapabilities } from '@/hooks/use-capabilities';
@@ -178,14 +181,14 @@ type ChecklistRowState = 'done' | 'active' | 'pending' | 'warn';
 function ChecklistIcon({ state }: { state: ChecklistRowState }) {
   if (state === 'done') {
     return (
-      <span className="w-4 h-4 rounded-full inline-flex items-center justify-center border border-emerald-500/60 text-emerald-500">
+      <span className="w-4 h-4 rounded-full inline-flex items-center justify-center border border-success/60 text-success">
         <Check className="w-2.5 h-2.5" strokeWidth={1.5} />
       </span>
     );
   }
   if (state === 'warn') {
     return (
-      <span className="w-4 h-4 rounded-full inline-flex items-center justify-center border border-amber-500/60 text-amber-500">
+      <span className="w-4 h-4 rounded-full inline-flex items-center justify-center border border-warning/60 text-warning">
         <AlertTriangle className="w-2.5 h-2.5" strokeWidth={1.5} />
       </span>
     );
@@ -202,7 +205,7 @@ function CompactGatePill({ label, ok }: { label: string; ok: boolean }) {
       className={cn(
         'inline-flex items-center gap-1 px-1.5 py-0.5 rounded border font-mono text-[10px] tabular-nums',
         ok
-          ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border-emerald-500/25'
+          ? 'bg-success/10 text-success border-success/25'
           : 'bg-destructive/10 text-destructive border-destructive/30',
       )}
     >
@@ -219,14 +222,10 @@ function CompactGatePill({ label, ok }: { label: string; ok: boolean }) {
 function CompactVerificationStrip({
   report,
   backendUsed,
-  hotswapUs,
-  promoted,
   upgrading = false,
 }: {
   report: ForgeVerificationReport;
   backendUsed?: string | null;
-  hotswapUs?: number | null;
-  promoted?: boolean;
   upgrading?: boolean;
 }) {
   return (
@@ -235,45 +234,34 @@ function CompactVerificationStrip({
       data-testid="quick-verification-strip"
     >
       <div className="flex flex-wrap items-center gap-1.5">
-        <span
-          className={cn(
-            'font-mono text-[10px] font-semibold uppercase tracking-[0.08em] px-1.5 py-0.5 rounded border',
-            report.passed
-              ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border-emerald-500/25'
-              : upgrading
-                ? 'bg-amber-500/10 text-amber-500 border-amber-500/30'
-                : 'bg-destructive/10 text-destructive border-destructive/30',
-          )}
+        <StatusText
+          tone={report.passed ? 'success' : upgrading ? 'warning' : 'danger'}
+          dot={!report.passed}
         >
-          {report.passed ? '5-Gate Pass' : upgrading ? 'Draft · upgrading' : '5-Gate Failed'}
-        </span>
+          {report.passed ? '5-Gate Pass' : upgrading ? 'Draft (upgrading)' : '5-Gate Failed'}
+        </StatusText>
         <CompactGatePill label="G1" ok={report.gate1_compile_ok} />
         <CompactGatePill label="G2" ok={report.gate2_runtime_ok} />
         <CompactGatePill label="G3" ok={report.gate3_contract_ok} />
         <CompactGatePill label="G4" ok={report.gate4_linter_ok} />
         <CompactGatePill label="G5" ok={report.gate5_coverage_ok} />
       </div>
-      <div className="flex flex-wrap items-center gap-x-3.5 gap-y-1 font-mono text-[10.5px] text-muted-foreground tabular-nums">
+      <MetaRow className="gap-x-3.5 text-[10.5px] tabular-nums">
         <span>
-          parsed <strong className="text-foreground">{report.samples_parsed_ok}/{report.samples_tested}</strong>
+          Parsed <strong className="font-mono text-foreground">{report.samples_parsed_ok}/{report.samples_tested}</strong>
         </span>
         <span>
-          coverage <strong className="text-foreground">{pct(report.entity_coverage_score)}</strong>
+          Coverage <strong className="font-mono text-foreground">{pct(report.entity_coverage_score)}</strong>
         </span>
         <span>
-          unmapped <strong className="text-foreground">{pct(report.unmapped_ratio)}</strong>
+          Unmapped <strong className="font-mono text-foreground">{pct(report.unmapped_ratio)}</strong>
         </span>
         {backendUsed && (
           <span>
-            backend <strong className="text-foreground">{backendUsed}</strong>
+            Backend <strong className="font-mono text-foreground">{backendUsed}</strong>
           </span>
         )}
-        {promoted && typeof hotswapUs === 'number' && (
-          <span>
-            hot-swap <strong className="text-emerald-700 dark:text-emerald-400">{hotswapUs} µs</strong>
-          </span>
-        )}
-      </div>
+      </MetaRow>
       {report.errors.length > 0 && (
         upgrading ? (
           <div className="pt-1.5 border-t border-border/60 font-mono text-[10.5px] text-muted-foreground">
@@ -283,7 +271,7 @@ function CompactVerificationStrip({
           <ul className="space-y-1 pt-1.5 border-t border-border/60">
             {report.errors.map((err, i) => (
               <li key={`${err.code}-${i}`} className="font-mono text-[10.5px] text-destructive leading-snug">
-                [{err.gate} · {err.code}] {err.attribute_path ? `${err.attribute_path}: ` : ''}
+                [{err.gate} / {err.code}] {err.attribute_path ? `${err.attribute_path}: ` : ''}
                 {err.message}
                 {err.suggestion ? ` — ${err.suggestion}` : ''}
               </li>
@@ -405,7 +393,6 @@ tls.key_file = "/etc/nano/${safeId}.key"`,
 
 function QuickStepCard({
   n,
-  eyebrow,
   title,
   state,
   summary,
@@ -413,7 +400,6 @@ function QuickStepCard({
   children,
 }: {
   n: number;
-  eyebrow: string;
   title: React.ReactNode;
   state: 'active' | 'done' | 'pending';
   summary?: React.ReactNode;
@@ -434,7 +420,7 @@ function QuickStepCard({
           className={cn(
             'shrink-0 w-6 h-6 rounded-full inline-flex items-center justify-center font-mono text-[11px] tabular-nums border',
             state === 'done'
-              ? 'bg-emerald-500/15 text-emerald-500 border-emerald-500/40'
+              ? 'bg-success/15 text-success border-success/40'
               : state === 'active'
                 ? 'bg-primary/15 text-primary border-primary/50'
                 : 'bg-muted text-muted-foreground border-border',
@@ -444,9 +430,7 @@ function QuickStepCard({
         </span>
         <div className="flex-1 min-w-0">
           <div className="flex items-center gap-1.5">
-            <span className="font-mono text-[9.5px] uppercase tracking-[0.14em] text-muted-foreground/70">
-              {eyebrow}
-            </span>
+            <SectionLabel as="div">Step {n}</SectionLabel>
             {state === 'active' && <span className="w-1 h-1 rounded-full bg-primary" />}
           </div>
           <div className="text-[13.5px] font-semibold tracking-[-0.005em] text-foreground leading-tight mt-0.5">
@@ -884,8 +868,8 @@ export function QuickConnectFlow({
         void queryClient.invalidateQueries({ queryKey: connectDetailQueryKey(sourceId) });
         void queryClient.invalidateQueries({ queryKey: ['add-data', 'log-sources'] });
         toast({
-          title: `Parser live · ${res.parser_name}`,
-          description: `OCSF ${res.ocsf_version} · gen ${res.generation ?? '—'} · ${res.hotswap_us} µs`,
+          title: `Parser live: ${res.parser_name}`,
+          description: `OCSF ${res.ocsf_version} parser is now live.`,
         });
       } else if (effectiveAiMode && res.verification.passed) {
         setPromoting(true);
@@ -905,15 +889,15 @@ export function QuickConnectFlow({
             void queryClient.invalidateQueries({ queryKey: connectDetailQueryKey(sourceId) });
             void queryClient.invalidateQueries({ queryKey: ['add-data', 'log-sources'] });
             toast({
-              title: `Parser live · ${promotedRes.parser_name}`,
-              description: `OCSF ${promotedRes.ocsf_version ?? res.ocsf_version} · gen ${promotedRes.generation ?? '—'} · ${promotedRes.hotswap_us} µs`,
+              title: `Parser live: ${promotedRes.parser_name}`,
+              description: `OCSF ${promotedRes.ocsf_version ?? res.ocsf_version} parser is now live.`,
             });
           }
         } catch (promoErr) {
           if (!mountedRef.current || runIdRef.current !== myRun) return;
           const msg = promoErr instanceof Error ? promoErr.message : 'Auto-promotion failed';
           toast({
-            title: 'Draft ready · auto-promote failed',
+            title: 'Draft ready — auto-promote failed',
             description: msg,
             variant: 'destructive',
           });
@@ -971,8 +955,8 @@ export function QuickConnectFlow({
         void queryClient.invalidateQueries({ queryKey: connectDetailQueryKey(sourceId) });
         void queryClient.invalidateQueries({ queryKey: ['add-data', 'log-sources'] });
         toast({
-          title: `Parser live · ${res.parser_name}`,
-          description: `OCSF ${res.ocsf_version ?? synthResult.ocsf_version} · gen ${res.generation ?? '—'} · ${res.hotswap_us} µs`,
+          title: `Parser live: ${res.parser_name}`,
+          description: `OCSF ${res.ocsf_version ?? synthResult.ocsf_version} parser is now live.`,
         });
       } else {
         toast({
@@ -1032,8 +1016,8 @@ export function QuickConnectFlow({
             void queryClient.invalidateQueries({ queryKey: connectDetailQueryKey(sourceId) });
             void queryClient.invalidateQueries({ queryKey: ['add-data', 'log-sources'] });
             toast({
-              title: `Parser refined with pivt · ${promotedRes.parser_name}`,
-              description: `OCSF ${promotedRes.ocsf_version ?? aiRes.ocsf_version} · gen ${promotedRes.generation ?? '—'} · ${promotedRes.hotswap_us} µs`,
+              title: `Parser refined with pivt: ${promotedRes.parser_name}`,
+              description: `OCSF ${promotedRes.ocsf_version ?? aiRes.ocsf_version} parser is now live.`,
             });
           }
         } finally {
@@ -1082,16 +1066,6 @@ export function QuickConnectFlow({
 
   const activeVerification = promoteResult?.verification ?? synthResult?.verification ?? null;
   const activeOcsfVersion = promoteResult?.ocsf_version ?? synthResult?.ocsf_version ?? '1.10.0';
-  const activeGeneration = promoteResult?.promoted
-    ? promoteResult.generation
-    : synthResult?.promoted
-      ? synthResult.generation
-      : null;
-  const activeHotswapUs = promoteResult?.promoted
-    ? promoteResult.hotswap_us
-    : synthResult?.promoted
-      ? synthResult.hotswap_us
-      : null;
   const providerSummary = forgeStatus ? formatForgeProviderSummary(forgeStatus) : null;
   const isDeterministicNoAi = usedAiMode === false;
 
@@ -1124,7 +1098,7 @@ export function QuickConnectFlow({
   const livePanelTitle = isParserLive
     ? 'Parser live'
     : aiUpgrading && synthResult
-      ? 'Instant preview ready · upgrading with pivt'
+      ? 'Instant preview ready — upgrading with pivt'
       : forgeRunning
         ? 'Auto-parsing with etch'
         : forgePhase === 'done' && isDeterministicNoAi
@@ -1137,7 +1111,7 @@ export function QuickConnectFlow({
 
   const previewSourceLabel = synthResult
     ? aiUpgrading
-      ? 'deterministic preview · upgrading with pivt'
+      ? 'deterministic preview (upgrading with pivt)'
       : isDeterministicNoAi
         ? 'deterministic offline'
         : 'pivt'
@@ -1154,19 +1128,19 @@ export function QuickConnectFlow({
 
   return (
     <div className={cn(READABLE_COLUMN, 'space-y-3')} data-testid="quick-connect-flow">
-      {/* STEP 1 · Name & Save */}
+      {/* Step 1: Name & Save */}
       <QuickStepCard
         n={1}
-        eyebrow="STEP 1 · Name & Save"
         title="Name your log source"
         state={step1Complete ? 'done' : 'active'}
         testId="quick-step-1"
         summary={
           step1Complete ? (
-            <span className="font-mono text-[10.5px] text-muted-foreground">
-              {name} · <span className="text-foreground/80">metadata.log_source={slug}</span> ·{' '}
-              {transport === 'syslog_vector' ? 'Syslog / Vector' : PROTOCOL_LABEL[transport]}
-            </span>
+            <MetaRow className="gap-x-3 text-[11px]">
+              <span>{name}</span>
+              <span className="font-mono text-foreground/80">metadata.log_source={slug}</span>
+              <span>{transport === 'syslog_vector' ? 'Syslog / Vector' : PROTOCOL_LABEL[transport]}</span>
+            </MetaRow>
           ) : undefined
         }
       >
@@ -1312,22 +1286,21 @@ export function QuickConnectFlow({
         )}
       </QuickStepCard>
 
-      {/* STEP 2 · Ship logs */}
+      {/* Step 2: Ship logs */}
       <QuickStepCard
         n={2}
-        eyebrow="STEP 2 · Ship logs"
         title="Send events to nano"
         state={!step1Complete ? 'pending' : eventsSearchable ? 'done' : 'active'}
         testId="quick-step-2"
         summary={
           !step1Complete ? (
-            <span className="font-mono text-[10.5px] text-muted-foreground/70">after step 1</span>
+            <span className="text-[11px] text-muted-foreground/70">After step 1</span>
           ) : eventsSearchable ? (
-            <span className="font-mono text-[10.5px] text-emerald-500 tabular-nums">
+            <span className="font-mono text-[10.5px] text-success tabular-nums">
               {events24h.toLocaleString()} events received
             </span>
           ) : (
-            <span className="font-mono text-[10.5px] text-muted-foreground">send now</span>
+            <span className="text-[11px] text-muted-foreground">Send now</span>
           )
         }
       >
@@ -1350,7 +1323,7 @@ export function QuickConnectFlow({
                   />
                 ) : (
                   <div className="flex items-center gap-2 rounded-md border border-border bg-background/60 px-3 h-8 font-mono text-[10.5px] text-muted-foreground">
-                    <KeyRound className="w-3 h-3 text-emerald-500 shrink-0" strokeWidth={1.5} />
+                    <KeyRound className="w-3 h-3 text-success shrink-0" strokeWidth={1.5} />
                     <span className="truncate">
                       Key <strong className="text-foreground">{credential.label}</strong> ({credential.tokenPrefix}…) saved.
                     </span>
@@ -1416,10 +1389,9 @@ export function QuickConnectFlow({
         )}
       </QuickStepCard>
 
-      {/* STEP 3 · Live ingest & Auto-Parse */}
+      {/* Step 3: Live ingest & Auto-Parse */}
       <QuickStepCard
         n={3}
-        eyebrow="STEP 3 · Live ingest & Auto-Parse"
         title={
           <>
             Verify stream &amp; auto-parse to <Term id="ocsf">OCSF</Term> 1.10.0
@@ -1429,14 +1401,14 @@ export function QuickConnectFlow({
         testId="quick-step-3"
         summary={
           !step1Complete ? (
-            <span className="font-mono text-[10.5px] text-muted-foreground/70">after step 1</span>
+            <span className="text-[11px] text-muted-foreground/70">After step 1</span>
           ) : isParserLive ? (
-            <span className="font-mono text-[10.5px] text-emerald-500 tabular-nums">
-              OCSF {activeOcsfVersion} · gen {activeGeneration ?? '—'} · {activeHotswapUs ?? 0} µs
-            </span>
+            <StatusText tone="success" dot={false} className="font-mono text-[10.5px]">
+              OCSF {activeOcsfVersion} live
+            </StatusText>
           ) : (
-            <span className="font-mono text-[10.5px] text-muted-foreground">
-              {forgeRunning ? 'auto-parsing' : eventsSearchable ? 'receiving' : 'listening'}
+            <span className="text-[11px] text-muted-foreground">
+              {forgeRunning ? 'Auto-parsing' : eventsSearchable ? 'Receiving' : 'Listening'}
             </span>
           )
         }
@@ -1579,31 +1551,32 @@ export function QuickConnectFlow({
                     Auto-parsing with etch
                   </span>
                   {forgeRunning && !aiUpgrading && !synthResult ? (
-                    <span className="inline-flex items-center gap-1 font-mono text-[10.5px] text-muted-foreground truncate">
+                    <span className="inline-flex items-center gap-1 text-[11px] text-muted-foreground truncate">
                       <span className="truncate">
-                        Deterministic offline · running 5-Gate check…
+                        Deterministic offline — running 5-Gate check…
                       </span>
                     </span>
                   ) : usedAiMode === false && !aiUpgrading ? (
-                    <span className="inline-flex items-center gap-1 font-mono text-[10.5px] text-muted-foreground truncate">
+                    <span className="inline-flex items-center gap-1 text-[11px] text-muted-foreground truncate">
                       <span className="truncate">
-                        Deterministic offline · {activeVerification?.passed ? '5-Gate verified' : 'no AI'}
+                        Deterministic offline ({activeVerification?.passed ? '5-Gate verified' : 'no AI'})
                       </span>
                     </span>
                   ) : providerSummary ? (
-                    <span className="inline-flex items-center gap-1 font-mono text-[10.5px] text-muted-foreground truncate">
-                      {!providerSummary.isOffline && (
-                        <PivtIcon
-                          className={cn(
-                            'w-3 h-3 shrink-0 text-primary',
-                            forgeRunning && 'animate-spin',
-                          )}
-                        />
-                      )}
-                      <span className="truncate">
-                        {providerSummary.modeLabel} · {providerSummary.detail}
+                    <MetaRow className="gap-x-2 text-[11px] truncate">
+                      <span className="inline-flex items-center gap-1">
+                        {!providerSummary.isOffline && (
+                          <PivtIcon
+                            className={cn(
+                              'w-3 h-3 shrink-0 text-primary',
+                              forgeRunning && 'animate-spin',
+                            )}
+                          />
+                        )}
+                        <span>{providerSummary.modeLabel}</span>
                       </span>
-                    </span>
+                      <span className="truncate">{providerSummary.detail}</span>
+                    </MetaRow>
                   ) : null}
                 </div>
                 <span className="font-mono text-[10.5px] text-muted-foreground tabular-nums">
@@ -1631,10 +1604,10 @@ export function QuickConnectFlow({
                   </span>
                   {isParserLive && (
                     <span
-                      className="font-mono text-[10.5px] text-emerald-500 tabular-nums truncate"
+                      className="font-mono text-[10.5px] text-success tabular-nums truncate"
                       data-testid="quick-parser-live-meta"
                     >
-                      OCSF {activeOcsfVersion} · gen {activeGeneration ?? '—'} · {activeHotswapUs ?? 0} µs
+                      OCSF {activeOcsfVersion} live
                     </span>
                   )}
                 </div>
@@ -1699,9 +1672,9 @@ export function QuickConnectFlow({
                   data-testid="quick-verification-pending"
                 >
                   <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="inline-flex items-center gap-1 font-mono text-[10px] font-semibold uppercase tracking-[0.08em] px-1.5 py-0.5 rounded border bg-primary/10 text-primary border-primary/25">
+                    <span className="inline-flex items-center gap-1 text-[11px] font-medium px-1.5 py-0.5 rounded border bg-primary/10 text-primary border-primary/25">
                       <LoadingIcon className="w-2.5 h-2.5 shrink-0" strokeWidth={1.5} />
-                      5-Gate Check
+                      5-Gate check
                     </span>
                     {(['G1', 'G2', 'G3', 'G4', 'G5'] as const).map((g) => (
                       <span
@@ -1713,8 +1686,8 @@ export function QuickConnectFlow({
                       </span>
                     ))}
                   </div>
-                  <div className="font-mono text-[10.5px] text-muted-foreground">
-                    Running deterministic offline 5-Gate check (G1 compile · G2 runtime · G3 OCSF 1.10 · G4 linter · G5 coverage)…
+                  <div className="text-[11px] text-muted-foreground">
+                    Running deterministic offline 5-Gate check (G1 compile, G2 runtime, G3 OCSF 1.10, G4 linter, G5 coverage)…
                   </div>
                 </div>
               </div>
@@ -1723,43 +1696,43 @@ export function QuickConnectFlow({
             {/* Verification strip (shown above sample preview so 5-Gate + coverage are immediately visible) */}
             {synthResult && (
               <div className="px-3 pb-2.5 space-y-2 border-t border-border/60 pt-2.5">
-                <div className="flex flex-wrap items-center gap-2 font-mono text-[10.5px]">
-                  <span className="font-semibold text-foreground">{synthResult.parser_name}</span>
+                <div className="flex flex-wrap items-center gap-2.5 text-[11px]">
+                  <span className="font-mono font-semibold text-foreground">{synthResult.parser_name}</span>
                   {aiUpgrading && !isParserLive && (
                     <span
                       data-testid="quick-ai-upgrading-badge"
-                      className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-primary/30 bg-primary/10 text-primary text-[10px]"
+                      className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-primary/30 bg-primary/10 text-primary text-[10.5px]"
                     >
                       <PivtIcon className="w-2.5 h-2.5 shrink-0 animate-spin" />
-                      Instant preview · upgrading with pivt…
+                      Instant preview — upgrading with pivt…
                     </span>
                   )}
                   {promoting && !isParserLive && (
-                    <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-primary/30 bg-primary/10 text-primary text-[10px]">
+                    <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-primary/30 bg-primary/10 text-primary text-[10.5px]">
                       <LoadingIcon className="w-2.5 h-2.5 shrink-0" strokeWidth={1.5} />
                       Promoting live…
                     </span>
                   )}
                   {!aiUpgrading && !promoting && isDeterministicNoAi && !isParserLive && (
-                    <span
+                    <StatusText
                       data-testid="quick-deterministic-badge"
-                      className="px-1.5 py-0.5 rounded border border-amber-500/35 bg-amber-500/10 text-amber-500 text-[10px]"
+                      tone="warning"
                     >
-                      Deterministic draft · no AI
-                    </span>
+                      Deterministic draft (no AI)
+                    </StatusText>
                   )}
                   {isParserLive && (
-                    <span
+                    <StatusText
                       data-testid="quick-promoted-badge"
-                      className="px-1.5 py-0.5 rounded border border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 text-[10px] tabular-nums"
+                      tone="success"
                     >
-                      LIVE · OCSF {activeOcsfVersion} · gen {activeGeneration ?? '—'} · {activeHotswapUs ?? 0} µs
-                    </span>
+                      Live (OCSF {activeOcsfVersion})
+                    </StatusText>
                   )}
                   {!aiUpgrading && !promoting && !isParserLive && !isDeterministicNoAi && (
-                    <span className="px-1.5 py-0.5 rounded border border-amber-500/35 bg-amber-500/10 text-amber-500 text-[10px]">
-                      Draft · promotion gated
-                    </span>
+                    <StatusText tone="warning">
+                      Draft (promotion gated)
+                    </StatusText>
                   )}
                   <span className="text-muted-foreground">{synthResult.backend_used}</span>
                 </div>
@@ -1771,8 +1744,8 @@ export function QuickConnectFlow({
                     className={cn(
                       'flex items-start gap-2 rounded-md border px-3 py-2 text-[11px]',
                       isParserLive
-                        ? 'border-emerald-500/35 bg-emerald-500/[0.04] text-emerald-500'
-                        : 'border-amber-500/40 bg-amber-500/[0.04] text-amber-500',
+                        ? 'border-success/35 bg-success/[0.04] text-success'
+                        : 'border-warning/40 bg-warning/[0.04] text-warning',
                     )}
                   >
                     {isParserLive ? (
@@ -1794,8 +1767,6 @@ export function QuickConnectFlow({
                   <CompactVerificationStrip
                     report={activeVerification}
                     backendUsed={synthResult.backend_used}
-                    hotswapUs={activeHotswapUs}
-                    promoted={isParserLive}
                     upgrading={aiUpgrading && !isParserLive}
                   />
                 )}

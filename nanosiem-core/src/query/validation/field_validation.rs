@@ -475,6 +475,29 @@ fn is_valid_field(
     }
     if let Some(p) = profile {
         reject_retired_field(field_name, p)?;
+        // `dataset="deviations"` (`SchemaId::Deviations`, class_uid = 2099) is a
+        // strict closed schema materialized by `nano/spool` with no `unmapped`/
+        // `ext` spill JSON: reject any non-derived field outside `DEVIATIONS_COLUMNS`
+        // (and the inline `dataset` selector) so hallucinated/typo/banned fields
+        // never silently pass validation.
+        if p.id() == crate::schema::SchemaId::Deviations {
+            if field_name.eq_ignore_ascii_case("dataset") || p.is_known_field(field_name) {
+                return Ok(());
+            }
+            let suggestions = suggest_similar_fields_in(
+                field_name,
+                p.fields().iter().map(|f| f.name),
+                5,
+            );
+            return Err(FieldValidationError {
+                field_name: field_name.to_string(),
+                message: format!(
+                    "Unknown field '{}' in dataset=\"deviations\" query.",
+                    field_name
+                ),
+                suggestions,
+            });
+        }
     }
 
     match validate_field_name(field_name) {

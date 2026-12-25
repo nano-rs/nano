@@ -201,6 +201,7 @@ export function IngestCredentials() {
       <LogSourcesPageHeader
         icon={KeyRound}
         title={<Term id="ingest-credential">Credentials</Term>}
+        description="Issue and rotate HEC tokens, mTLS certificates, and connector credentials for log ingestion."
         actions={
           <Button
             variant="outline"

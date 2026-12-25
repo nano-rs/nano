@@ -100,6 +100,26 @@ impl VendorKind {
             Self::Sigma,
         ]
     }
+
+    /// Whether this SIEM vendor is typically self-managed / on-prem
+    /// (Splunk, Elastic/Kibana, Wazuh, IBM QRadar), where management ports
+    /// commonly live on RFC 1918 private networks and/or use private corporate
+    /// CAs or self-signed TLS certificates.
+    pub fn is_self_managed(self) -> bool {
+        matches!(
+            self,
+            Self::Splunk | Self::Elastic | Self::Wazuh | Self::Qradar
+        )
+    }
+
+    /// Whether this SIEM vendor is a public cloud SaaS API whose endpoints
+    /// must always use publicly trusted TLS and public internet routing.
+    pub fn is_cloud_saas(self) -> bool {
+        matches!(
+            self,
+            Self::Sentinel | Self::Chronicle | Self::Datadog | Self::SumoLogic
+        )
+    }
 }
 
 /// Supported manual paste / file upload rule formats.
@@ -344,6 +364,27 @@ mod tests {
         assert_eq!(VendorKind::parse("splunk_es"), Some(VendorKind::Splunk));
         assert_eq!(VendorKind::parse("google_secops"), Some(VendorKind::Chronicle));
         assert_eq!(VendorKind::parse("unknown_siem"), None);
+
+        for v in [
+            VendorKind::Splunk,
+            VendorKind::Elastic,
+            VendorKind::Wazuh,
+            VendorKind::Qradar,
+        ] {
+            assert!(v.is_self_managed(), "{v:?} should be self-managed");
+            assert!(!v.is_cloud_saas(), "{v:?} should not be cloud SaaS");
+        }
+        for v in [
+            VendorKind::Sentinel,
+            VendorKind::Chronicle,
+            VendorKind::Datadog,
+            VendorKind::SumoLogic,
+        ] {
+            assert!(!v.is_self_managed(), "{v:?} should not be self-managed");
+            assert!(v.is_cloud_saas(), "{v:?} should be cloud SaaS");
+        }
+        assert!(!VendorKind::Sigma.is_self_managed());
+        assert!(!VendorKind::Sigma.is_cloud_saas());
     }
 
     #[test]

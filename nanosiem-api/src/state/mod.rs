@@ -6,6 +6,7 @@
 //! Supports dual database architecture with ClickHouse for log storage and PostgreSQL
 //! for metadata, configuration, and AI-related data.
 
+mod baseline_correlator;
 mod cleanup;
 mod constructors;
 mod credential_keys;
@@ -19,6 +20,7 @@ pub(crate) mod melod;
 #[cfg(feature = "enterprise")]
 pub(crate) mod mssp_projection_pusher;
 pub(crate) mod nano_search_executor;
+pub(crate) mod risk_signals;
 pub(crate) mod schedulers;
 mod vector_config;
 
@@ -392,6 +394,9 @@ pub struct AppState {
         Arc<std::sync::OnceLock<Arc<nanosiem_search::nano_ocsf::signals::NanoSignalProcessor>>>,
     /// Serializes Tier-0 rule hot-swaps behind an async mutex + monotonic revision check.
     pub(crate) tier0_rules_sync: Arc<schedulers::Tier0RulesSyncCoordinator>,
+    /// Serializes dynamic baseline definition pushes (`PUT /internal/baseline/definitions`)
+    /// behind an async mutex + monotonic revision check.
+    pub(crate) baseline_definitions_sync: Arc<schedulers::BaselineDefinitionsSyncCoordinator>,
     /// Shared semaphore capping combined concurrent `nano/spool` metric-monitor + SLO
     /// evaluations so coinciding 30s/60s ticks share ONE jobs PG pool budget (`Fable R1 P1-5`).
     pub(crate) nanostore_obs_eval_sem: Arc<tokio::sync::Semaphore>,

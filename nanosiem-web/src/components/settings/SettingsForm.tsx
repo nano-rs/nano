@@ -3,27 +3,28 @@
 /**
  * The house settings-form layout, as components (NAN-5881).
  *
- * Settings > Search, Risk Scoring, Prevalence and Case Management · General
- * share one structure; these components are that structure (Rarity
- * Thresholds and SOAR are built from them), so a page built from them matches
- * those pages exactly:
+ * Settings > Search, Risk Scoring, Prevalence, SOAR, and Case Management share
+ * one flat, single-border structure built on PageHeader, MetaRow, and
+ * SectionLabel:
  *
- *   Title (18px)                                       ← SettingsPageHeader
- *   One-line description (11.5px), or meta · meta (mono 11px)
+ *   Title (20px)                                      ← SettingsPageHeader
+ *   One-line description (12px), or gap-spaced meta (11px)
  *
- *   EYEBROW (10px uppercase)                           ← SettingsGroup
- *   One-line description (11.5px, max 720px)
+ *   Section heading (11px sentence-case)              ← SettingsGroup
+ *   One-line description (12px)
  *   ───────────────────────────────────────────────
- *   Label                                  [control]   ← SettingsRow
+ *   Label                                  [control]  ← SettingsRow
  *   hint (11px)
  *   ───────────────────────────────────────────────
- *                          Unsaved · [Save something] ← SettingsActions
+ *                         Unsaved  [Save something]   ← SettingsActions
  *
  * Full width of the settings content area, 1px rules, no cards or shadows.
  * Lists inside a group use SettingsListHeader + rows with the same rules.
  */
 
 import { useId, type ReactNode } from 'react';
+import { MetaRow, PageHeader } from '@/components/ui/page-header';
+import { SectionLabel } from '@/components/ui/section-label';
 import { cn } from '@/lib/utils';
 
 export function SettingsPageHeader({
@@ -35,32 +36,24 @@ export function SettingsPageHeader({
   title: ReactNode;
   /** A plain line under the title, saying what the page covers. */
   description?: ReactNode;
-  /** Short mono facts under the title, joined with dots. */
+  /** Short actionable facts under the title, spaced by gaps (no dots). */
   meta?: ReactNode[];
   actions?: ReactNode;
 }) {
-  const items = (meta ?? []).filter((m) => m !== null && m !== undefined && m !== false);
+  const items = (meta ?? []).filter(
+    (m) => m !== null && m !== undefined && m !== false && m !== '',
+  );
   return (
-    <div className="flex flex-wrap items-start gap-x-3 gap-y-2">
-      <div className="min-w-0 flex-1 basis-[280px]">
-        <h1 className="text-[18px] font-semibold tracking-tight text-foreground">{title}</h1>
-        {description && <p className="mt-0.5 text-[11.5px] text-muted-foreground">{description}</p>}
-        {items.length > 0 && (
-          <div
-            className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[11px] text-muted-foreground"
-            data-testid="settings-meta"
-          >
-            {items.map((m, i) => (
-              <span key={i} className="inline-flex items-center gap-2 whitespace-nowrap">
-                {i > 0 && <span aria-hidden>·</span>}
-                {m}
-              </span>
-            ))}
-          </div>
-        )}
-      </div>
-      {actions && <div className="flex flex-wrap items-center gap-1.5">{actions}</div>}
-    </div>
+    <PageHeader
+      title={title}
+      description={description}
+      meta={
+        items.length > 0 ? (
+          <MetaRow items={items} data-testid="settings-meta" />
+        ) : undefined
+      }
+      actions={actions}
+    />
   );
 }
 
@@ -76,7 +69,7 @@ export function SettingsDividedGroups({ children }: { children: ReactNode }) {
   );
 }
 
-/** One titled group of settings: a small uppercase title, an optional one-line description, then rows. */
+/** One titled group of settings: a sentence-case section label, an optional description, then rows. */
 export function SettingsGroup({
   title,
   description,
@@ -87,7 +80,7 @@ export function SettingsGroup({
 }: {
   title: ReactNode;
   description?: ReactNode;
-  /** Small controls on the eyebrow line, such as "+ Add". */
+  /** Small controls aligned with the section heading, such as "+ Add". */
   actions?: ReactNode;
   children: ReactNode;
   testId?: string;
@@ -102,10 +95,20 @@ export function SettingsGroup({
     >
       <div className="flex flex-wrap items-start gap-x-3 gap-y-1">
         <div className="min-w-0 flex-1">
-          <h2 id={headingId} className="mb-1 text-[10px] font-medium uppercase tracking-[0.12em] text-muted-foreground">{title}</h2>
-          {description && <div className="mb-3 max-w-[720px] text-[11.5px] text-muted-foreground">{description}</div>}
+          <SectionLabel as="h2" id={headingId} className="mb-1">
+            {title}
+          </SectionLabel>
+          {description && (
+            <div className="mb-3 text-[12px] leading-[1.45] text-muted-foreground">
+              {description}
+            </div>
+          )}
         </div>
-        {actions && <div className="flex shrink-0 flex-wrap items-center gap-2">{actions}</div>}
+        {actions && (
+          <div className="flex shrink-0 flex-wrap items-center gap-2">
+            {actions}
+          </div>
+        )}
       </div>
       {children}
     </section>
@@ -140,7 +143,13 @@ export function SettingsRow({
       data-testid={testId}
     >
       <div className="min-w-0 flex-1">
-        <Label htmlFor={htmlFor} className={cn('text-[12.5px] font-medium text-foreground', htmlFor && 'cursor-pointer')}>
+        <Label
+          htmlFor={htmlFor}
+          className={cn(
+            'text-[12px] font-medium text-foreground',
+            htmlFor && 'cursor-pointer',
+          )}
+        >
           {label}
         </Label>
         {hint && (
@@ -150,18 +159,26 @@ export function SettingsRow({
         )}
       </div>
       {children !== undefined && (
-        <div className="flex min-w-0 flex-wrap items-center gap-2 sm:shrink-0 sm:justify-end">{children}</div>
+        <div className="flex min-w-0 flex-wrap items-center gap-2 sm:shrink-0 sm:justify-end">
+          {children}
+        </div>
       )}
     </div>
   );
 }
 
 /** The column header line above a list of rows (Search > Resource budgets). */
-export function SettingsListHeader({ children, className }: { children: ReactNode; className?: string }) {
+export function SettingsListHeader({
+  children,
+  className,
+}: {
+  children: ReactNode;
+  className?: string;
+}) {
   return (
     <div
       className={cn(
-        'border-y border-border bg-card/50 px-3 py-1.5 text-[10px] font-medium uppercase tracking-[0.08em] text-muted-foreground',
+        'border-y border-border bg-card/50 px-3 py-1.5 text-[11px] font-medium text-muted-foreground',
         className,
       )}
     >
@@ -171,10 +188,20 @@ export function SettingsListHeader({ children, className }: { children: ReactNod
 }
 
 /** Save buttons for the group above, right-aligned. */
-export function SettingsActions({ children, note }: { children: ReactNode; note?: ReactNode }) {
+export function SettingsActions({
+  children,
+  note,
+}: {
+  children: ReactNode;
+  note?: ReactNode;
+}) {
   return (
     <div className="flex flex-wrap items-center justify-end gap-2 pt-3">
-      {note && <span className="mr-auto font-mono text-[10.5px] text-muted-foreground sm:mr-0">{note}</span>}
+      {note && (
+        <span className="mr-auto text-[11px] text-muted-foreground sm:mr-0">
+          {note}
+        </span>
+      )}
       {children}
     </div>
   );

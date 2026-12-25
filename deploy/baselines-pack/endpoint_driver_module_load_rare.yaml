@@ -1,0 +1,35 @@
+slug: endpoint_driver_module_load_rare
+name: Rare endpoint driver or module load
+description: Baselines habitual kernel drivers and kernel modules (.sys, .ko, .kext, .drv) loaded per endpoint to surface BYOVD drivers and rootkits without exhausting caps on routine user-mode DLLs.
+family: process
+mode: categorical
+privileged: false
+default_enabled: true
+default_shadow: true
+spec:
+  match:
+    class_uids: [1005]
+    source_types: []
+    where:
+      - field: activity_id
+        op: eq
+        value: "1"
+      - field: module.file.path
+        op: contains_any
+        values: [".sys", ".ko", ".kext", ".drv"]
+  subject:
+    fields:
+      - device.hostname
+      - device.name
+    kind: host
+    normalizer: lower
+  object:
+    fields:
+      - module.file.path|driver.file.path|module.file.name|driver.file.name
+    normalizer: file_path
+  thresholds:
+    min_active_days: 3
+    surprise_floor_bits: 6.5
+    fleet_common_damping: true
+  limits:
+    max_edges_per_tenant: 50000

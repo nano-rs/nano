@@ -81,8 +81,8 @@ export const CURATED_OCSF_FIELDS: RankableField[] = [
   { value: 'enrichments.value', description: 'OCSF enrichment value', category: 'Enrichment', dataType: 'string' },
 ];
 
-/** Canonical fields for non-log datasets (Traces / Metrics / Risk / Signals). */
-export const CURATED_DATASET_FIELDS: Record<'spans' | 'metrics' | 'risk' | 'signals', RankableField[]> = {
+/** Canonical fields for non-log datasets (Traces / Metrics / Risk / Signals / Deviations). */
+export const CURATED_DATASET_FIELDS: Record<'spans' | 'metrics' | 'risk' | 'signals' | 'deviations', RankableField[]> = {
   spans: [
     { value: 'service_name', description: 'Service name', category: 'Traces', dataType: 'string' },
     { value: 'span_name', description: 'Span operation name', category: 'Traces', dataType: 'string' },
@@ -122,6 +122,45 @@ export const CURATED_DATASET_FIELDS: Record<'spans' | 'metrics' | 'risk' | 'sign
     { value: 'class_uid', description: 'OCSF finding class (2004)', category: 'Signals', dataType: 'integer' },
     { value: 'metadata.log_source', description: 'Originating log source', category: 'Signals', dataType: 'string' },
     { value: 'timestamp', description: 'Signal timestamp', category: 'Signals', dataType: 'timestamp' },
+  ],
+  deviations: [
+    // Matches 100% of `DEVIATIONS_COLUMNS` in `nanosiem-core/src/schema/deviations.rs`
+    // (never exposes banned `deviation.rank` or `deviation.priority_score`).
+    { value: 'deviation.relation', description: 'Behavioral relation kind', category: 'Deviations', dataType: 'string' },
+    { value: 'deviation.subject', description: 'Observed subject (principal, host, route)', category: 'Deviations', dataType: 'string' },
+    { value: 'deviation.object', description: 'Observed object or target behavior', category: 'Deviations', dataType: 'string' },
+    { value: 'deviation.family', description: 'Behavioral family (cloud_iam, identity, process, file, registry, network, web_api)', category: 'Deviations', dataType: 'string' },
+    { value: 'deviation.privileged', description: 'Whether deviation involves a privileged or sensitive operation', category: 'Deviations', dataType: 'boolean' },
+    { value: 'deviation.observed', description: 'Observed measurement value', category: 'Deviations', dataType: 'float' },
+    { value: 'deviation.expected', description: 'Entity baseline expected value', category: 'Deviations', dataType: 'float' },
+    { value: 'deviation.peer_expected', description: 'Peer cohort expected value', category: 'Deviations', dataType: 'float' },
+    { value: 'deviation.surprise_bits', description: 'Statistical surprise in bits (-log2 P)', category: 'Deviations', dataType: 'float' },
+    { value: 'deviation.active_days', description: 'Subject active baseline days', category: 'Deviations', dataType: 'integer' },
+    { value: 'deviation.coverage', description: 'Baseline coverage (none, thin, warming, established)', category: 'Deviations', dataType: 'string' },
+    { value: 'deviation.baseline_version', description: 'Baseline semantics version', category: 'Deviations', dataType: 'integer' },
+    { value: 'deviation.shadow', description: 'Whether emitted in shadow soak mode', category: 'Deviations', dataType: 'boolean' },
+    { value: 'deviation.origin_source_type', description: 'Originating log source type', category: 'Deviations', dataType: 'string' },
+    { value: 'deviation.definition_id', description: 'Baseline definition slug or ID', category: 'Deviations', dataType: 'string' },
+    { value: 'deviation.definition_version', description: 'Baseline definition revision number', category: 'Deviations', dataType: 'integer' },
+    { value: 'deviation.parser_quarantined', description: 'Whether source parser changed recently and is quarantined', category: 'Deviations', dataType: 'boolean' },
+    { value: 'deviation.fast_lane_ewma', description: '5-minute seasonal EWMA fast-lane score', category: 'Deviations', dataType: 'float' },
+    { value: 'deviation.lexical_perplexity_bits', description: '3-gram Markov lexical perplexity (bits)', category: 'Deviations', dataType: 'float' },
+    { value: 'deviation.privileged_budget_30d', description: '30-day distinct privileged novelty count', category: 'Deviations', dataType: 'integer' },
+    { value: 'deviation.exemplar_event_uids', description: 'Exemplar raw event UIDs supporting this deviation', category: 'Deviations', dataType: 'array' },
+    { value: 'deviation.tenant_id', description: 'Tenant identifier', category: 'Deviations', dataType: 'string' },
+    { value: 'metadata.log_source', description: 'Originating log source', category: 'Deviations', dataType: 'string' },
+    { value: 'source_type', description: 'Originating log source type', category: 'Deviations', dataType: 'string' },
+    { value: 'timestamp', description: 'Deviation event timestamp', category: 'Deviations', dataType: 'timestamp' },
+    { value: 'time', description: 'Deviation event epoch timestamp (ms)', category: 'Deviations', dataType: 'timestamp' },
+    { value: 'class_uid', description: 'OCSF class UID (2099)', category: 'Deviations', dataType: 'integer' },
+    { value: 'category_uid', description: 'OCSF category UID (2)', category: 'Deviations', dataType: 'integer' },
+    { value: 'activity_id', description: 'OCSF activity ID', category: 'Deviations', dataType: 'integer' },
+    { value: 'type_uid', description: 'OCSF type UID (209901)', category: 'Deviations', dataType: 'integer' },
+    { value: 'metadata.uid', description: 'Unique deviation record UID', category: 'Deviations', dataType: 'string' },
+    { value: 'metadata.version', description: 'OCSF schema version', category: 'Deviations', dataType: 'string' },
+    { value: 'metadata.product.name', description: 'Producer product name', category: 'Deviations', dataType: 'string' },
+    { value: 'metadata.product.vendor_name', description: 'Producer vendor name', category: 'Deviations', dataType: 'string' },
+    { value: 'metadata.product.version', description: 'Producer baseline version tag', category: 'Deviations', dataType: 'string' },
   ],
 };
 

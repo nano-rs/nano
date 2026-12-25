@@ -13,7 +13,8 @@ import { useUserPreferences } from '@/contexts/UserPreferencesContext';
 import { useDocumentTitle } from '@/hooks/useDocumentTitle';
 import { Card, CardContent } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
-import { Badge } from '@/components/ui/badge';
+import { SectionLabel } from '@/components/ui/section-label';
+import { StatusText } from '@/components/ui/status-text';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuShortcut, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
 import { DateTimeRangePicker } from '@/components/ui/date-time-range-picker';
 import { formatTimelineLabel, parseUTCTimestamp } from '@/lib/date-utils';
@@ -68,7 +69,6 @@ import {
   useCreateSavedSearch,
   useDeleteSavedSearch,
   useUpdateSavedSearch,
-  useShareSavedSearch,
   useCreateSharedSearch,
   useGetSharedSearch,
   useMelodStatus,
@@ -671,7 +671,7 @@ export function Search() {
   const [liveRun, setLiveRun] = useState(false);
   
   // Query cost score (for display in error messages)
-  const [_queryCostScore, setQueryCostScore] = useState<number | null>(null);
+  const [, setQueryCostScore] = useState<number | null>(null);
 
   // Cached results banner (shown when serving from back-navigation cache)
   const [cachedResultsTimestamp, setCachedResultsTimestamp] = useState<number | null>(null);
@@ -699,7 +699,7 @@ export function Search() {
   // branches on the (asset-excluded) TimelineVisualization; the asset render
   // path needs its own re-wiring to drive this. Prefixed to silence TS6133
   // until that lands.
-  const [assetPrevalenceFilter, _setAssetPrevalenceFilter] = useState<{
+  const [assetPrevalenceFilter] = useState<{
     artifacts: string[];
     filterType: 'include' | 'rare';
     timestamp?: number;
@@ -774,11 +774,11 @@ export function Search() {
   const handleError = (err: unknown, fallbackMessage: string): ApiError => {
     // Handle ApiClientError instances (check by name since instanceof may not work with imports)
     if (err instanceof Error && err.name === 'ApiClientError') {
-      const apiClientError = err as any; // Cast to access ApiClientError properties
+      const apiClientError = err as Error & { code?: string; details?: ParseErrorDetails };
       return {
         code: apiClientError.code || 'UNKNOWN_ERROR',
         message: apiClientError.message,
-        details: apiClientError.details as ParseErrorDetails,
+        details: apiClientError.details,
       };
     }
     
@@ -1138,7 +1138,6 @@ export function Search() {
   const { mutate: createSavedSearch, loading: saving } = useCreateSavedSearch();
   const { mutate: deleteSavedSearch } = useDeleteSavedSearch();
   const { mutate: updateSavedSearch } = useUpdateSavedSearch();
-  const { mutate: _shareSavedSearch } = useShareSavedSearch();
   const { mutate: createSharedSearch } = useCreateSharedSearch();
   const { mutate: getSharedSearch } = useGetSharedSearch();
   const buildQueryJob = useMelodJob<MelodApiResponse>();
@@ -3500,7 +3499,7 @@ export function Search() {
   }, []);
 
   // Handle single-bar click - now handled in mouseUp to distinguish from drag
-  const handleTimelineClick = useCallback((_data: { activePayload?: Array<{ payload: { timestamp?: number } }> }) => {
+  const handleTimelineClick = useCallback(() => {
     // Click is now handled in handleChartMouseUp to properly distinguish clicks from drags
   }, []);
 
@@ -4312,31 +4311,16 @@ export function Search() {
       <div ref={searchBarRef} data-testid="search-console-sticky" className="search-console-sticky md:sticky md:-top-3 md:z-30">
       <Card className={`search-console-card relative border transition-colors duration-300 ease-out ${
         showAiSuggestion || aiLoading || showAiThinking
-          ? 'bg-gradient-to-r from-ai-bg to-ai-bg-subtle border-ai-border'
+          ? 'bg-ai-bg-subtle border-ai-border'
           : 'bg-card border-border'
       } ${
         showErrorOrWarning
-          ? 'rounded-t-lg rounded-b-none'
-          : 'rounded-lg'
+          ? 'rounded-t-md rounded-b-none'
+          : 'rounded-md'
       }`}>
-        <CardContent className="p-3 px-3.5 flex flex-col gap-2.5">
-          <div className="search-console-header flex items-center justify-between gap-2 whitespace-nowrap font-mono text-[11px] tracking-[0.14em] uppercase font-semibold leading-none mb-1">
-            <div className="flex items-center gap-2">
-              <span className="text-foreground/85">Search</span>
-              {queryMode === 'sql' && (
-                <span className="px-1.5 py-0.5 rounded bg-[color-mix(in_srgb,var(--accent-orange)_14%,transparent)] text-[var(--accent-orange)] text-[9.5px] tracking-[0.1em]">
-                  SQL
-                </span>
-              )}
-            </div>
-            <span className="hidden md:inline text-muted-foreground/80 font-medium search-console-time tabular-nums">
-              UTC {new Date().toLocaleTimeString('en-US', { timeZone: 'UTC', hour: '2-digit', minute: '2-digit', hour12: false })}
-            </span>
-          </div>
-
-          {/* NAN-1555: the dataset selector moved into the footer chip row as a
-              compact dropdown card (DatasetSelector), next to Rarity — it no
-              longer consumes a full segmented row above the search bar. */}
+        <CardContent className="p-3 px-3.5 flex flex-col gap-2">
+          {/* NAN-1555: the dataset selector lives in the footer row as a compact
+              dropdown (DatasetSelector). */}
 
           {/* Unified search bar with auto-detect query language.
               NOTE: the old "pivt — natural language in, query out" banner
@@ -4434,65 +4418,71 @@ export function Search() {
               <span className="text-xs text-muted-foreground font-mono truncate max-w-md">
                 {previousQuery}
               </span>
-              <Badge variant="outline" className="border-emerald-500/30 text-emerald-700 dark:text-emerald-400 text-xs">
-                <GitBranch className="w-3 h-3 mr-1" />
-                Tree Trace
-              </Badge>
+              <span className="inline-flex items-center gap-1 text-[11px] font-medium text-muted-foreground">
+                <GitBranch className="w-3 h-3" strokeWidth={1.5} />
+                Tree trace
+              </span>
             </div>
           )}
 
-          {/* Footer chip row — mockup-style chips */}
-          <div className="flex items-center gap-2 font-mono text-[11px] text-muted-foreground tracking-wide flex-wrap">
-            {/* Saved queries — opens the new SavedQueriesPalette */}
+          {/* Footer row — calm gap-spaced actions; box only errors, active limits, or non-default modes */}
+          <div className="flex items-center gap-x-3.5 gap-y-1 text-[11px] leading-4 text-muted-foreground flex-wrap">
+            {queryMode === 'sql' && (
+              <span className="inline-flex items-center px-1.5 py-0.5 rounded-sm border border-warning/35 bg-warning/10 text-warning font-mono text-[10.5px] font-medium whitespace-nowrap shrink-0">
+                SQL
+              </span>
+            )}
+
+            {/* Saved queries — opens the SavedQueriesPalette */}
             <button
               type="button"
               onClick={() => setSavedQueriesOpen(true)}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-border bg-foreground/[0.02] text-muted-foreground hover:border-border/80 hover:text-foreground transition-colors whitespace-nowrap shrink-0"
+              className="inline-flex items-center gap-1.5 py-0.5 rounded-sm text-muted-foreground hover:text-foreground transition-colors whitespace-nowrap shrink-0"
             >
-              <LayoutGrid className="w-[11px] h-[11px]" />
+              <LayoutGrid className="w-3 h-3" strokeWidth={1.5} />
               Saved queries
             </button>
 
             {/* Tail -f with interval dropdown */}
             {hasSearched && query?.trim() && (
               <div
-                className={`inline-flex items-stretch rounded-md border transition-colors whitespace-nowrap shrink-0 overflow-hidden ${
+                className={`inline-flex items-center whitespace-nowrap shrink-0 ${
                   tailActive
-                    ? 'border-emerald-600/60 bg-emerald-600/15 text-emerald-800 dark:border-emerald-500/40 dark:bg-emerald-500/10 dark:text-emerald-400'
-                    : 'border-border bg-foreground/[0.02] text-muted-foreground hover:border-border/80'
+                    ? 'rounded-sm border border-success/35 bg-success/10 text-success px-1.5 py-0.5 gap-1'
+                    : 'gap-0.5 text-muted-foreground'
                 }`}
               >
                 <button
                   type="button"
+                  aria-pressed={tailActive}
                   onClick={() => setTailActive(prev => !prev)}
-                  className={`inline-flex items-center gap-1.5 pl-2.5 pr-2 py-1 ${!tailActive ? 'hover:text-foreground' : ''}`}
+                  className={`inline-flex items-center gap-1.5 py-0.5 transition-colors ${!tailActive ? 'hover:text-foreground' : ''}`}
                 >
                   {tailActive ? (
-                    <span className="relative flex w-[9px] h-[9px] items-center justify-center">
-                      <span className="absolute inset-0 rounded-full bg-emerald-600/60 dark:bg-emerald-400/60 animate-ping" />
-                      <span className="relative w-[5px] h-[5px] rounded-full bg-emerald-600 dark:bg-emerald-400" />
-                    </span>
+                    <span
+                      aria-hidden="true"
+                      className="h-1.5 w-1.5 shrink-0 rounded-full bg-success"
+                    />
                   ) : (
-                    <Menu className="w-[11px] h-[11px]" />
+                    <Menu className="w-3 h-3" strokeWidth={1.5} />
                   )}
-                  tail -f
+                  <span className="font-mono">tail -f</span>
                   <span
-                    className={`font-mono tabular-nums text-[10.5px] tracking-tight rounded-sm px-1 py-px ${
-                      tailActive ? 'bg-emerald-700/15 text-emerald-900 dark:bg-emerald-400/15 dark:text-emerald-300' : 'text-muted-foreground/70'
+                    className={`font-mono tabular-nums text-[10.5px] ${
+                      tailActive ? 'text-success' : 'text-muted-foreground/75'
                     }`}
                   >
                     {TAIL_INTERVALS.find(t => t.ms === tailInterval)?.label ?? '15s'}
                   </span>
                 </button>
-                <span aria-hidden className={`w-px my-1 ${tailActive ? 'bg-emerald-700/35 dark:bg-emerald-500/30' : 'bg-border'}`} />
                 <DropdownMenu>
                   <DropdownMenuTrigger asChild>
                     <button
                       type="button"
                       aria-label="Tail interval"
-                      className={`px-1.5 flex items-center ${!tailActive ? 'hover:text-foreground' : ''}`}
+                      className={`p-0.5 rounded-sm inline-flex items-center transition-colors ${!tailActive ? 'hover:text-foreground' : 'hover:opacity-80'}`}
                     >
-                      <ChevronDown className="w-[10px] h-[10px]" />
+                      <ChevronDown className="w-3 h-3" strokeWidth={1.5} />
                     </button>
                   </DropdownMenuTrigger>
                   <DropdownMenuContent side="bottom" sideOffset={6} align="end" className="min-w-[140px] p-1">
@@ -4515,41 +4505,41 @@ export function Search() {
               <span
                 role="status"
                 data-testid="linked-query-run-prompt"
-                className="inline-flex items-center gap-1.5 font-mono text-[10.5px] text-muted-foreground whitespace-nowrap shrink-0"
+                className="inline-flex items-center gap-2 text-[11px] text-warning whitespace-nowrap shrink-0"
               >
-                linked query · review, then
+                <span>Linked query — review, then</span>
                 <button
                   type="button"
                   onClick={() => {
                     setLinkedRunPending(false);
                     handleSearch(1, false, query, queryMode, timeRange);
                   }}
-                  className="px-1.5 py-0.5 rounded border border-border text-foreground hover:bg-foreground/[0.04]"
+                  className="px-1.5 py-0.5 rounded-sm border border-warning/40 bg-warning/10 text-warning font-medium hover:bg-warning/15 transition-colors"
                 >
                   Run
                 </button>
               </span>
             )}
             {!tailActive && tailStoppedForRange && hasSearched && query?.trim() && (
-              <span
+              <StatusText
                 role="status"
-                className="font-mono text-[10.5px] text-muted-foreground whitespace-nowrap shrink-0"
+                tone="warning"
+                dot={false}
+                className="shrink-0"
                 title="A fixed range that ends in the past cannot be tailed. Pick a relative range and turn tail -f back on to follow it."
               >
-                tail stopped · fixed range
-              </span>
+                Tail stopped (fixed range)
+              </StatusText>
             )}
-
-            <span aria-hidden className="mx-1.5 w-1 h-1 rounded-full bg-border shrink-0" />
 
             {/* Save */}
             {canSave && (
               <button
                 type="button"
                 onClick={() => setSaveDialogOpen(true)}
-                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-border bg-foreground/[0.02] text-muted-foreground hover:border-border/80 hover:text-foreground transition-colors whitespace-nowrap shrink-0"
+                className="inline-flex items-center gap-1.5 py-0.5 rounded-sm text-muted-foreground hover:text-foreground transition-colors whitespace-nowrap shrink-0"
               >
-                <Save className="w-[11px] h-[11px]" />
+                <Save className="w-3 h-3" strokeWidth={1.5} />
                 Save
               </button>
             )}
@@ -4560,9 +4550,9 @@ export function Search() {
                 <DropdownMenuTrigger asChild>
                   <button
                     type="button"
-                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-border bg-foreground/[0.02] text-muted-foreground hover:border-border/80 hover:text-foreground transition-colors whitespace-nowrap shrink-0"
+                    className="inline-flex items-center gap-1.5 py-0.5 rounded-sm text-muted-foreground hover:text-foreground transition-colors whitespace-nowrap shrink-0"
                   >
-                    <Share2 className="w-[11px] h-[11px]" />
+                    <Share2 className="w-3 h-3" strokeWidth={1.5} />
                     Share
                   </button>
                 </DropdownMenuTrigger>
@@ -4571,7 +4561,7 @@ export function Search() {
                     Share this query
                   </DropdownMenuLabel>
                   <DropdownMenuItem onSelect={() => copyShareableUrl()} className="gap-1.5 px-2 py-1 text-[12px]">
-                    {copiedUrl ? <Check className="w-[13px] h-[13px] text-green-700 dark:text-green-400" /> : <Copy className="w-[13px] h-[13px]" />}
+                    {copiedUrl ? <Check className="w-[13px] h-[13px] text-success" /> : <Copy className="w-[13px] h-[13px]" />}
                     <span>{copiedUrl ? 'Copied!' : 'Copy link'}</span>
                     <DropdownMenuShortcut>⌘L</DropdownMenuShortcut>
                   </DropdownMenuItem>
@@ -4590,43 +4580,39 @@ export function Search() {
 
             {/* Event Stream restore — only when chart is collapsed */}
             {timelineCollapsed && hasSearched && showEventStream && (
-              <>
-                <span aria-hidden className="mx-1.5 w-1 h-1 rounded-full bg-border shrink-0" />
-                <button
-                  type="button"
-                  onClick={() => setTimelineCollapsed(false)}
-                  className="inline-flex items-center gap-2 pl-2 pr-2.5 py-1 rounded-md border border-border bg-foreground/[0.02] hover:border-border/80 hover:text-foreground text-muted-foreground transition-colors shrink-0 whitespace-nowrap"
-                >
-                  <Activity className="w-[12px] h-[12px] text-primary/70" />
-                  <span>Event Stream</span>
-                  {typeof histogramEventCount === 'number' && histogramEventCount > 0 && (
-                    <span className="text-muted-foreground/60 tabular-nums">
-                      {histogramEventCount.toLocaleString()}
-                    </span>
-                  )}
-                  <ChevronDown className="w-[10px] h-[10px] rotate-180" />
-                </button>
-              </>
+              <button
+                type="button"
+                onClick={() => setTimelineCollapsed(false)}
+                className="inline-flex items-center gap-1.5 py-0.5 rounded-sm text-muted-foreground hover:text-foreground transition-colors shrink-0 whitespace-nowrap"
+              >
+                <Activity className="w-3 h-3 text-primary/70" strokeWidth={1.5} />
+                <span>Event stream</span>
+                {typeof histogramEventCount === 'number' && histogramEventCount > 0 && (
+                  <span className="font-mono text-[10.5px] text-muted-foreground/75 tabular-nums">
+                    {histogramEventCount.toLocaleString()}
+                  </span>
+                )}
+                <ChevronDown className="w-3 h-3 rotate-180" strokeWidth={1.5} />
+              </button>
             )}
 
-            {/* Dataset selector — compact dropdown card (NAN-1555). */}
-            <span aria-hidden className="mx-1.5 w-1 h-1 rounded-full bg-border shrink-0" />
+            {/* Dataset selector — compact dropdown (NAN-1555). */}
             <DatasetSelector value={dataset} onChange={setDataset} disabled={isSearching} />
 
-            {/* Dismissible badge if a shared/saved URL carried a legacy prevalence filter */}
+            {/* Dismissible limit indicator if a shared/saved URL carried a legacy prevalence filter */}
             {queryMode === 'piped' && prevalenceMax < 100 && (
               <button
                 type="button"
                 onClick={() => setPrevalenceMax(100)}
-                className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-primary/25 bg-primary/8 text-primary hover:bg-primary/14 transition-colors shrink-0 whitespace-nowrap font-mono text-[10.5px]"
+                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-sm border border-warning/35 bg-warning/10 text-warning hover:bg-warning/15 transition-colors shrink-0 whitespace-nowrap text-[10.5px] font-medium"
                 title="Active rarity filter from URL — click to clear"
               >
-                <span>Rarity ≤ {prevalenceMax}%</span>
-                <X className="w-[10px] h-[10px]" />
+                <span>Rarity ≤ <span className="font-mono tabular-nums">{prevalenceMax}%</span></span>
+                <X className="w-3 h-3" strokeWidth={1.5} />
               </button>
             )}
 
-            {/* Short URL badge (when one exists for this query) */}
+            {/* Short URL link (when one exists for this query) */}
             {shortUrlId && (
               <button
                 type="button"
@@ -4637,10 +4623,10 @@ export function Search() {
                     setTimeout(() => setCopiedShortUrl(false), 2000);
                   }
                 }}
-                className="inline-flex items-center gap-1.5 px-2 py-1 rounded-md border border-primary/25 bg-primary/8 text-primary hover:bg-primary/14 transition-colors shrink-0 whitespace-nowrap"
+                className="inline-flex items-center gap-1 py-0.5 text-primary hover:underline transition-colors shrink-0 whitespace-nowrap"
                 title="Click to copy short URL"
               >
-                {copiedShortUrl ? <Check className="w-[11px] h-[11px]" /> : <Link2 className="w-[11px] h-[11px]" />}
+                {copiedShortUrl ? <Check className="w-3 h-3 text-success" strokeWidth={1.5} /> : <Link2 className="w-3 h-3" strokeWidth={1.5} />}
                 <span className="font-mono tabular-nums">{shortUrlId}</span>
               </button>
             )}
@@ -4654,9 +4640,9 @@ export function Search() {
                 onClick={() => navigate(`/rules/editor/new?query=${encodeURIComponent(query)}`)}
                 title="Promote to Rule"
                 aria-label="Promote to Rule"
-                className="inline-flex items-center justify-center w-6 h-6 rounded-md border border-border bg-foreground/[0.02] text-muted-foreground hover:border-border/80 hover:text-foreground transition-colors shrink-0"
+                className="inline-flex items-center justify-center w-6 h-6 rounded-sm text-muted-foreground hover:bg-foreground/5 hover:text-foreground transition-colors shrink-0"
               >
-                <Shield className="w-[11px] h-[11px]" />
+                <Shield className="w-3.5 h-3.5" strokeWidth={1.5} />
               </button>
             )}
             {hasSearched && query?.trim() && (
@@ -4667,9 +4653,9 @@ export function Search() {
                     onClick={() => setShowAddToDashboardDialog(true)}
                     title="Pin to Dashboard"
                     aria-label="Pin to Dashboard"
-                    className="inline-flex items-center justify-center w-6 h-6 rounded-md border border-border bg-foreground/[0.02] text-muted-foreground hover:border-border/80 hover:text-foreground transition-colors shrink-0"
+                    className="inline-flex items-center justify-center w-6 h-6 rounded-sm text-muted-foreground hover:bg-foreground/5 hover:text-foreground transition-colors shrink-0"
                   >
-                    <LayoutDashboard className="w-[11px] h-[11px]" />
+                    <LayoutDashboard className="w-3.5 h-3.5" strokeWidth={1.5} />
                   </button>
                 )}
                 {canScheduleReport && (
@@ -4680,9 +4666,9 @@ export function Search() {
                     }
                     title="Schedule report"
                     aria-label="Schedule report"
-                    className="inline-flex items-center justify-center w-6 h-6 rounded-md border border-border bg-foreground/[0.02] text-muted-foreground hover:border-border/80 hover:text-foreground transition-colors shrink-0"
+                    className="inline-flex items-center justify-center w-6 h-6 rounded-sm text-muted-foreground hover:bg-foreground/5 hover:text-foreground transition-colors shrink-0"
                   >
-                    <CalendarClock className="w-[11px] h-[11px]" />
+                    <CalendarClock className="w-3.5 h-3.5" strokeWidth={1.5} />
                   </button>
                 )}
               </>
@@ -4692,15 +4678,15 @@ export function Search() {
             <button
               type="button"
               onClick={() => setJobsModalOpen(true)}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-border bg-foreground/[0.02] text-muted-foreground hover:border-border/80 hover:text-foreground transition-colors whitespace-nowrap shrink-0"
+              className="inline-flex items-center gap-1.5 py-0.5 rounded-sm text-muted-foreground hover:text-foreground transition-colors whitespace-nowrap shrink-0"
               title="Search jobs"
             >
-              <Activity className="w-[11px] h-[11px]" />
+              <Activity className="w-3 h-3" strokeWidth={1.5} />
               <span>Jobs</span>
               {activeJobCount > 0 && (
                 <span
                   aria-label={`${activeJobCount} active job${activeJobCount === 1 ? '' : 's'}`}
-                  className="rounded-sm bg-primary/15 text-primary text-[9.5px] px-1 font-semibold tabular-nums"
+                  className="font-mono text-[10.5px] font-semibold text-primary tabular-nums"
                 >
                   {activeJobCount}
                 </span>
@@ -4731,7 +4717,7 @@ export function Search() {
           data-testid={showErrorOrWarning ? 'search-error-drawer' : undefined}
           data-error-code={searchError?.code}
           data-severity={searchError ? (searchError.warningSeverity ?? 'error') : 'warning'}
-          className="px-5 py-2.5 rounded-b-xl border-t border-border/40 flex items-center gap-3"
+          className="px-5 py-2.5 rounded-b-md border-t border-border/40 flex items-center gap-3"
           style={{
             background: `color-mix(in srgb, ${
               searchError?.code === 'PARSE_ERROR' || searchError?.code === 'EMPTY_QUERY' || searchError?.code === 'VALIDATION_ERROR'
@@ -4791,13 +4777,12 @@ export function Search() {
                           {aiSuggestion.replacement}
                         </button>
                         {aiSuggestion.unverified && (
-                          <Badge
-                            variant="outline"
-                            className="px-1.5 py-0 text-[10px] font-mono uppercase tracking-wide text-amber-700 dark:text-amber-400 border-amber-500/40"
+                          <span
+                            className="inline-flex items-center rounded-sm border border-warning/40 bg-warning/10 px-1.5 py-0.5 text-[10.5px] font-medium text-warning"
                             title="nano could not check this fix against your fields. Read it before you run it."
                           >
-                            unverified
-                          </Badge>
+                            Unverified
+                          </span>
                         )}
                         <span className="text-xs text-muted-foreground/60">{aiSuggestion.description}</span>
                       </div>
@@ -4912,13 +4897,13 @@ export function Search() {
                     <div className="flex items-center gap-2">
                       <span className="text-ai">→</span> Searching for matching data sources
                     </div>
-                    <div className="flex items-center gap-2 animate-pulse">
+                    <div className="flex items-center gap-2 text-muted-foreground">
                       <span className="text-ai">→</span> Generating optimized query...
                     </div>
                   </div>
                 </div>
               ) : aiError ? (
-                <div className="text-sm text-red-700 dark:text-red-400 whitespace-pre-wrap pt-2">{aiError}</div>
+                <div className="text-sm text-destructive whitespace-pre-wrap pt-2">{aiError}</div>
               ) : aiResponse ? (
                 <div className="space-y-3 pt-2">
                   {/* Reasoning Steps */}
@@ -5063,7 +5048,7 @@ export function Search() {
 
       {/* AI Query Best Practices Suggestions */}
       {(queryReviewSuggestions.length > 0 || isReviewingQuery) && (
-        <div className="flex items-start gap-3 px-4 py-3 bg-violet-500/5 border border-violet-500/20 rounded-xl text-sm">
+        <div className="flex items-start gap-3 px-4 py-3 bg-violet-500/5 border border-violet-500/20 rounded-md text-sm">
           <PivtIcon className="w-4 h-4 text-violet-700 dark:text-violet-400 mt-0.5 flex-shrink-0" />
           <div className="flex-1 min-w-0">
             {isReviewingQuery ? (
@@ -5151,9 +5136,9 @@ export function Search() {
             >
               <span className="search-console-section-header"><List />Field Index</span>
               {fieldStats.length > 0 && (
-                <Badge variant="outline" className="h-4 px-1.5 text-[10px] border-border">
+                <span className="font-mono text-[10.5px] text-muted-foreground tabular-nums">
                   {fieldStats.length}
-                </Badge>
+                </span>
               )}
             </button>
           </div>
@@ -5218,12 +5203,13 @@ export function Search() {
                   <button
                     type="button"
                     onClick={showBufferedTailRows}
-                    className="mb-1.5 inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] rounded-md border border-emerald-600/50 bg-emerald-600/10 text-emerald-800 hover:bg-emerald-600/15 dark:border-emerald-500/35 dark:bg-emerald-500/10 dark:text-emerald-400 transition-colors"
+                    className="mb-1.5 inline-flex items-center gap-2 px-2.5 py-1 text-[11px] rounded-md border border-success/40 bg-success/10 text-success hover:bg-success/15 transition-colors"
                   >
-                    <span className="w-[5px] h-[5px] rounded-full bg-emerald-600 dark:bg-emerald-400" />
-                    <span className="font-mono tabular-nums">{tailState.buffered.length.toLocaleString()}</span>
-                    <span>new events</span>
-                    <span className="text-emerald-700/70 dark:text-emerald-400/60">· show</span>
+                    <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-success" />
+                    <span>
+                      <span className="font-mono tabular-nums">{tailState.buffered.length.toLocaleString()}</span> new events
+                    </span>
+                    <span className="underline">Show</span>
                   </button>
                 )}
                 <div className="w-full min-w-0 [overflow-x:clip]">
@@ -5415,7 +5401,7 @@ export function Search() {
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="w-[480px] max-w-[92%] bg-card border border-border rounded-xl shadow-[0_40px_100px_rgba(0,0,0,0.6)] overflow-hidden"
+            className="w-[480px] max-w-[92%] bg-card border border-border rounded-md shadow-[0_40px_100px_rgba(0,0,0,0.6)] overflow-hidden"
           >
             <div className="px-4 py-3 border-b border-border flex items-center gap-2">
               <Save className="w-[14px] h-[14px] text-primary" />
@@ -5431,8 +5417,9 @@ export function Search() {
             </div>
             <div className="px-4 py-4 space-y-3.5">
               <div>
-                <label className="block font-mono text-[10px] tracking-[0.14em] uppercase text-muted-foreground font-semibold mb-1.5">Name</label>
+                <SectionLabel as="label" htmlFor="save-query-name" className="block mb-1.5">Name</SectionLabel>
                 <input
+                  id="save-query-name"
                   autoFocus
                   value={saveSearchName}
                   onChange={(e) => setSaveSearchName(e.target.value)}
@@ -5447,10 +5434,11 @@ export function Search() {
                 />
               </div>
               <div>
-                <label className="block font-mono text-[10px] tracking-[0.14em] uppercase text-muted-foreground font-semibold mb-1.5">
-                  Description <span className="text-muted-foreground/60 normal-case tracking-normal">(optional)</span>
-                </label>
+                <SectionLabel as="label" htmlFor="save-query-description" className="block mb-1.5">
+                  Description <span className="text-muted-foreground/60 font-normal">(optional)</span>
+                </SectionLabel>
                 <textarea
+                  id="save-query-description"
                   value={saveSearchDescription}
                   onChange={(e) => setSaveSearchDescription(e.target.value)}
                   rows={2}

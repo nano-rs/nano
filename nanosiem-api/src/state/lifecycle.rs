@@ -331,9 +331,11 @@ impl AppState {
             handles.push(self.start_nano_ocsf_realtime_signal_processor(signal_processor));
             // Round 3 #7: physical GDPR erasure on every nanostore node, retried until verified.
             handles.push(self.start_nanostore_gdpr_erasure_worker());
+            // 2.7.3-rc.1 WS-D: continuous baseline non-transitive episode correlator (`nano/spool` only).
+            handles.push(self.start_baseline_episode_correlator());
             tracing::info!(
                 node_id = %self.node_id,
-                "Nanostore Tier-0 real-time signal processor started (leader-only, fenced)"
+                "Nanostore Tier-0 real-time signal processor and baseline episode correlator started (leader-only, fenced)"
             );
         } else {
             let processor = Arc::clone(&self.signal_processor);

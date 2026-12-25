@@ -397,6 +397,7 @@ async fn create_nano_retro_hunt_rule(
         source_path: None,
         source_repo_url: None,
         alert_cooldown_minutes: None,
+        baseline_version: None,
     };
 
     let rule_repo = DetectionRuleRepository::new(state.pool.clone());
@@ -2303,6 +2304,7 @@ mod nano_retro_hunt_tests {
             source_repo_url: None,
             kind: "retro_hunt".to_string(),
             alert_cooldown_minutes: None,
+            baseline_version: None,
             consecutive_failures: 0,
             failing_since: None,
             last_error: None,

@@ -209,3 +209,20 @@ async fn interactive_batch_vrl_compiles_once_and_respects_validate_ocsf() {
             .starts_with("OCSF validation failed:"));
     }
 }
+
+#[test]
+fn missing_receipt_error_names_ocsf_sample_logs_field() {
+    let first = missing_receipt_error_message(true);
+    assert!(
+        first.contains("ocsf_sample_logs"),
+        "first-publish error must name ocsf_sample_logs: {first}"
+    );
+    assert!(first.contains("unattested first publish"), "{first}");
+
+    let update = missing_receipt_error_message(false);
+    assert!(
+        update.contains("ocsf_sample_logs"),
+        "change error must name ocsf_sample_logs: {update}"
+    );
+    assert!(!update.contains("unattested first publish"), "{update}");
+}

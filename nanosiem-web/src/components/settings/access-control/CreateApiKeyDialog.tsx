@@ -247,7 +247,7 @@ export function CreateApiKeyDialog({ open, permissions, onClose, onCreated }: Cr
                     <span className="truncate">Agent Lane (AI)</span>
                   </div>
                   <div className="text-[10.5px] text-muted-foreground leading-tight mt-0.5">
-                    read-only nPL + SQL · isolated pool
+                    read-only <Term id="npl">nPL</Term> + SQL · isolated pool
                   </div>
                 </button>
               )}

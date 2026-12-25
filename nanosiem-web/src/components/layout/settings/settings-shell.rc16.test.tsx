@@ -5,9 +5,11 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  SETTINGS_GROUPS,
   SETTINGS_SECTIONS,
   isSectionChildVisible,
   isSectionVisible,
+  resolveActiveSection,
   type SectionVisibilityContext,
 } from './sections';
 
@@ -117,6 +119,14 @@ describe('sections.ts RBAC & copy alignment (P1)', () => {
     expect(isSectionChildVisible(sessionsChild, ctx(new Set(['sessions:admin'])))).toBe(true);
   });
 
+  it('places Administration first in Settings groups and registers Automation under Workspace', () => {
+    expect(SETTINGS_GROUPS.map((g) => g.id)).toEqual(['admin', 'workspace', 'detection']);
+    const soar = SETTINGS_SECTIONS.find((s) => s.id === 'soar');
+    expect(soar?.group).toBe('workspace');
+    expect(soar?.href).toBe('/settings/soar');
+    expect(soar?.label).toBe('Automation');
+  });
+
   it('aligns AI Providers/Models permissions, drops Monitoring/Postgres/Airgap sidebar entries, and uses nano/spool copy', () => {
     const ai = SETTINGS_SECTIONS.find((s) => s.id === 'ai')!;
     const providers = ai.children!.find((c) => c.id === 'ai-providers')!;
@@ -135,6 +145,33 @@ describe('sections.ts RBAC & copy alignment (P1)', () => {
     const sourceScopes = SETTINGS_SECTIONS.find((s) => s.id === 'source-scopes')!;
     expect(sourceScopes.desc).toContain('metadata.log_source');
     expect(sourceScopes.desc).not.toContain('source_type');
+
+    // Queues & Routing live inside Case Management (no standalone queues section).
+    expect(SETTINGS_SECTIONS.find((s) => s.id === 'queues')).toBeUndefined();
+    const caseMgmt = SETTINGS_SECTIONS.find((s) => s.id === 'case-mgmt')!;
+    expect(caseMgmt.children?.map((c) => [c.id, c.href])).toEqual([
+      ['case-mgmt-general', '/settings/cases?tab=general'],
+      ['case-mgmt-grouping', '/settings/cases?tab=grouping'],
+      ['case-mgmt-sla', '/settings/cases?tab=sla'],
+      ['case-mgmt-queues', '/settings/cases?tab=queues'],
+      ['case-mgmt-routing', '/settings/cases?tab=routing'],
+    ]);
+    expect(resolveActiveSection('/settings/cases', '?tab=queues')).toEqual({
+      sectionId: 'case-mgmt-queues',
+      parentId: 'case-mgmt',
+    });
+    expect(resolveActiveSection('/settings/cases', '?tab=routing')).toEqual({
+      sectionId: 'case-mgmt-routing',
+      parentId: 'case-mgmt',
+    });
+    expect(resolveActiveSection('/settings/cases/queues', '')).toEqual({
+      sectionId: 'case-mgmt-queues',
+      parentId: 'case-mgmt',
+    });
+    expect(resolveActiveSection('/settings/cases/queues', '?tab=routing')).toEqual({
+      sectionId: 'case-mgmt-routing',
+      parentId: 'case-mgmt',
+    });
   });
 });
 
@@ -173,6 +210,8 @@ describe('SettingsLanding, SettingsRail, SettingsTopbar & RecentChangesDrawer (P
     );
     const profileLink = screen.getByText('Alice').closest('a');
     expect(profileLink?.getAttribute('href')).toBe('/settings/user');
+    expect(screen.getByTestId('settings-rail').className).toContain('nano-left-nav');
+    expect(profileLink?.className).toContain('nano-nav-user');
     expect(screen.getByText('Account')).toBeTruthy();
   });
 

@@ -6,6 +6,7 @@ import { useBreadcrumbTitle } from '@/hooks/useBreadcrumbTitle';
 import { usePivtPage } from '@/contexts/pivt-page';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
+import { PageHeader } from '@/components/ui/page-header';
 import { Textarea } from '@/components/ui/textarea';
 import {
   Select,
@@ -222,14 +223,14 @@ export function GdprAnonymizationPage() {
 
   return (
     <div className="px-6 py-5 space-y-7">
-      <div>
-        <h1 className="text-[18px] font-semibold tracking-tight text-foreground">
-          GDPR &amp; Compliance
-        </h1>
-        <p className="text-[11.5px] text-muted-foreground mt-0.5">
-          Remove a person's details from nano when they ask (<Term id="gdpr-anonymization">anonymization</Term> requests).
-        </p>
-      </div>
+      <PageHeader
+        title="GDPR & Compliance"
+        description={
+          <>
+            Remove a person&apos;s details from nano when they ask (<Term id="gdpr-anonymization">anonymization</Term> requests).
+          </>
+        }
+      />
 
       {/* SUBMIT REQUEST */}
       <section>

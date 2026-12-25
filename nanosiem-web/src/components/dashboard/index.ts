@@ -47,17 +47,3 @@ export {
   buildSearchUrl,
   type DrilldownContext,
 } from './drilldown';
-
-// Home dashboard components
-export { AnimatedCounter } from './AnimatedCounter';
-export { QuickEntitySearch } from './QuickEntitySearch';
-export { QuickActions } from './QuickActions';
-export { MiniStats } from './MiniStats';
-export { TopFiringRules } from './TopFiringRules';
-// RiskLeaderboard lifted to @/enterprise/components/dashboard/RiskLeaderboard (NAN-745).
-// MyCases lifted to @/enterprise/components/dashboard/MyCases (NAN-745).
-export { AlertSummary } from './AlertSummary';
-// RecentCases lifted to @/enterprise/components/dashboard/RecentCases (NAN-745).
-export { UnassignedAlerts } from './UnassignedAlerts';
-// UnassignedCases lifted to @/enterprise/components/dashboard/UnassignedCases (NAN-745).
-export { PickUpWhereYouLeftOff } from './PickUpWhereYouLeftOff';

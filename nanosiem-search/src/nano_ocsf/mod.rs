@@ -20,10 +20,10 @@ pub mod pipes;
 pub mod fields;
 pub mod workload_monitor;
 
-pub use adapter::expand_source_type_alias_positive;
+pub use adapter::{expand_source_type_alias_positive, DEVIATION_CLASS_UID};
 pub use backend::{
     CancelTokenDropGuard, NanoMetadataSnapshot, NanoOcsfBackend, NanoOcsfHealthSummary,
-    NanoSegmentMetaSummary,
+    NanoSegmentMetaSummary, SearchServiceDeviationsExt,
 };
 pub use lanes::{
     LaneHeadroomSnapshot, LaneStatusSnapshot, QueryLane, QueryLaneConfig, QueryLaneController,

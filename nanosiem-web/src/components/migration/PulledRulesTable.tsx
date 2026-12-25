@@ -5,11 +5,13 @@ import { Link } from 'react-router-dom';
 import { AlertTriangle, ArrowLeft, Play } from 'lucide-react';
 import { PivtIcon } from '@/components/icons/PivtIcon';
 import type { PulledRuleItem } from '@/lib/api';
-import { severityBadgeClass } from './types';
 import { Button } from '@/components/ui/button';
 import { Checkbox } from '@/components/ui/checkbox';
 import { Input } from '@/components/ui/input';
+import { MetaRow } from '@/components/ui/page-header';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
+import { Term } from '@/components/ui/term';
+import { SeverityBadge } from '@/components/ui/status-text';
 import { LoadingIcon } from '@/components/icons/LoadingIcon';
 import { cn } from '@/lib/utils';
 
@@ -95,12 +97,17 @@ export function PulledRulesTable({
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
           <h2 className="text-[13px] font-semibold text-foreground">
-            2. Select rules to convert &amp; prove
+            2. Select rules to convert &amp; verify
           </h2>
-          <div className="font-mono text-[10.5px] text-muted-foreground tabular-nums mt-0.5">
-            {vendorName} · {rules.length} pulled · session {sessionId}
-            {redactedEndpoint ? ` · ${redactedEndpoint}` : ''}
-          </div>
+          <MetaRow
+            className="mt-0.5 gap-x-3 text-[11px]"
+            items={[
+              vendorName,
+              `${rules.length} pulled`,
+              <span key="session" className="font-mono">session {sessionId}</span>,
+              redactedEndpoint ? <span key="ep" className="font-mono">{redactedEndpoint}</span> : null,
+            ]}
+          />
         </div>
         <Button
           type="button"
@@ -118,7 +125,7 @@ export function PulledRulesTable({
       {warnings.length > 0 && (
         <div
           role="status"
-          className="rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11.5px] text-amber-800 dark:text-amber-300 space-y-1"
+          className="rounded-md border border-warning/30 bg-warning/10 px-3 py-2 text-[11.5px] text-warning space-y-1"
         >
           <div className="flex items-center gap-1.5 font-medium">
             <AlertTriangle className="w-3.5 h-3.5 shrink-0" strokeWidth={1.5} aria-hidden="true" />
@@ -136,7 +143,7 @@ export function PulledRulesTable({
         <div
           role="alert"
           data-testid="byo-ai-required-banner"
-          className="rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2.5 text-[11.5px] flex flex-wrap items-center justify-between gap-2"
+          className="rounded-md border border-warning/40 bg-warning/10 px-3 py-2.5 text-[11.5px] flex flex-wrap items-center justify-between gap-2"
         >
           <div className="space-y-0.5">
             <div className="font-medium text-foreground">
@@ -153,7 +160,7 @@ export function PulledRulesTable({
                   </Link>
                 </>
               ) : null}{' '}
-              or run the built-in deterministic OCSF 1.10 translator now.
+              or run the built-in deterministic <Term id="ocsf">OCSF</Term> 1.10 translator now.
             </div>
           </div>
           <Button
@@ -227,14 +234,14 @@ export function PulledRulesTable({
                 data-testid="use-ai-conversion-checkbox"
               />
               <PivtIcon className="w-3 h-3 text-primary" aria-hidden="true" />
-              <span>AI-assisted CEGIS</span>
+              <span>AI-assisted conversion</span>
             </label>
           ) : (
             <span
               data-testid="deterministic-mode-note"
-              className="font-mono text-[10.5px] text-muted-foreground ml-1"
+              className="text-[11px] text-muted-foreground ml-1"
             >
-              Deterministic OCSF 1.10 engine
+              Built-in OCSF 1.10 translator
             </span>
           )}
 
@@ -262,7 +269,7 @@ export function PulledRulesTable({
 
         <div className="overflow-x-auto">
           <table className="w-full min-w-[900px] text-left border-collapse text-[12px]">
-            <thead className="bg-muted/30 font-mono text-[10px] uppercase tracking-wider text-muted-foreground">
+            <thead className="bg-muted/30 text-[11px] font-medium text-muted-foreground">
               <tr>
                 <th className="w-9 px-3 py-2">
                   <Checkbox
@@ -301,34 +308,18 @@ export function PulledRulesTable({
                     </td>
                     <td className="px-2 py-2 align-top max-w-[280px]">
                       <div className="font-medium text-foreground truncate">{rule.name}</div>
-                      <div className="flex items-center gap-1.5 flex-wrap mt-0.5 font-mono text-[10px] text-muted-foreground">
-                        <span>{rule.vendorRuleId}</span>
-                        {rule.mitreTechniques.slice(0, 3).map((t) => (
-                          <span
-                            key={t}
-                            className="border border-border rounded-sm px-1 bg-muted/30"
-                          >
-                            {t}
-                          </span>
-                        ))}
-                      </div>
+                      <MetaRow
+                        className="mt-0.5 gap-x-2 text-[10.5px] font-mono"
+                        items={[rule.vendorRuleId, ...rule.mitreTechniques.slice(0, 3)]}
+                      />
                     </td>
                     <td className="px-2 py-2 align-top">
-                      <span
-                        className={cn(
-                          'inline-flex items-center rounded-sm border px-1.5 py-0.5 font-mono text-[10px] uppercase',
-                          severityBadgeClass(rule.severity),
-                        )}
-                      >
-                        {rule.severity ?? 'medium'}
-                      </span>
+                      <SeverityBadge severity={rule.severity ?? 'medium'} />
                     </td>
-                    <td className="px-2 py-2 align-top font-mono text-[10.5px]">
+                    <td className="px-2 py-2 align-top text-[11px]">
                       <span
                         className={cn(
-                          rule.enabled
-                            ? 'text-emerald-600 dark:text-emerald-400'
-                            : 'text-muted-foreground',
+                          rule.enabled ? 'text-foreground' : 'text-muted-foreground',
                         )}
                       >
                         {rule.enabled ? 'Enabled' : 'Disabled'}

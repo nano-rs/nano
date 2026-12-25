@@ -194,7 +194,7 @@ pub const OCSF_FILE_PREDICATE: &str = crate::schema::ocsf_predicates::FILE_EVENT
 /// returns [`EVENT_KIND_SQL`] byte-identical; OCSF returns [`OCSF_EVENT_KIND_SQL`].
 pub fn event_kind_sql(profile: &dyn crate::schema::SchemaProfile) -> &'static str {
     match profile.id() {
-        crate::schema::SchemaId::Ocsf => OCSF_EVENT_KIND_SQL,
+        crate::schema::SchemaId::Ocsf | crate::schema::SchemaId::Deviations => OCSF_EVENT_KIND_SQL,
         crate::schema::SchemaId::Udm
         | crate::schema::SchemaId::Spans
         | crate::schema::SchemaId::Metrics
@@ -205,7 +205,7 @@ pub fn event_kind_sql(profile: &dyn crate::schema::SchemaProfile) -> &'static st
 /// Lane-index CASE expression for the active schema profile.
 pub fn lane_sql(profile: &dyn crate::schema::SchemaProfile) -> &'static str {
     match profile.id() {
-        crate::schema::SchemaId::Ocsf => OCSF_LANE_SQL,
+        crate::schema::SchemaId::Ocsf | crate::schema::SchemaId::Deviations => OCSF_LANE_SQL,
         crate::schema::SchemaId::Udm
         | crate::schema::SchemaId::Spans
         | crate::schema::SchemaId::Metrics
@@ -216,7 +216,7 @@ pub fn lane_sql(profile: &dyn crate::schema::SchemaProfile) -> &'static str {
 /// Auth predicate for the active schema profile.
 pub fn auth_predicate(profile: &dyn crate::schema::SchemaProfile) -> &'static str {
     match profile.id() {
-        crate::schema::SchemaId::Ocsf => OCSF_AUTH_PREDICATE,
+        crate::schema::SchemaId::Ocsf | crate::schema::SchemaId::Deviations => OCSF_AUTH_PREDICATE,
         crate::schema::SchemaId::Udm
         | crate::schema::SchemaId::Spans
         | crate::schema::SchemaId::Metrics
@@ -227,7 +227,7 @@ pub fn auth_predicate(profile: &dyn crate::schema::SchemaProfile) -> &'static st
 /// File predicate for the active schema profile.
 pub fn file_predicate(profile: &dyn crate::schema::SchemaProfile) -> &'static str {
     match profile.id() {
-        crate::schema::SchemaId::Ocsf => OCSF_FILE_PREDICATE,
+        crate::schema::SchemaId::Ocsf | crate::schema::SchemaId::Deviations => OCSF_FILE_PREDICATE,
         crate::schema::SchemaId::Udm
         | crate::schema::SchemaId::Spans
         | crate::schema::SchemaId::Metrics

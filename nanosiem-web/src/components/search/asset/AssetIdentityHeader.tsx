@@ -112,7 +112,7 @@ export function AssetIdentityHeader({
                   k="Last seen"
                   v={
                     <span className="flex items-center gap-1.5">
-                      <span className="w-1.5 h-1.5 rounded-full bg-[oklch(72%_0.16_160)] animate-pulse" />
+                      <span aria-hidden="true" className="w-1.5 h-1.5 rounded-full bg-success" />
                       {formatTimeRelative(identity.last_seen_in_range) || '—'}
                     </span>
                   }
@@ -146,7 +146,7 @@ export function AssetIdentityHeader({
                   k="Last seen"
                   v={
                     <span className="flex items-center gap-1.5">
-                      <span className="w-1.5 h-1.5 rounded-full bg-[oklch(72%_0.16_160)] animate-pulse" />
+                      <span aria-hidden="true" className="w-1.5 h-1.5 rounded-full bg-success" />
                       {formatTimeRelative(identity.last_seen_in_range) || '—'}
                     </span>
                   }

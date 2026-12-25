@@ -177,4 +177,72 @@ describe('curated field data types', () => {
     expect(byName['class_uid']).toBe('UInt32');
     expect(byName['src_endpoint.ip']).toBe('string');
   });
+
+  it('CURATED_DATASET_FIELDS.deviations covers all DEVIATIONS_COLUMNS and excludes banned rank fields', () => {
+    const expectedColumns = [
+      'time',
+      'timestamp',
+      'class_uid',
+      'category_uid',
+      'activity_id',
+      'type_uid',
+      'source_type',
+      'metadata.uid',
+      'metadata.version',
+      'metadata.log_source',
+      'metadata.product.name',
+      'metadata.product.vendor_name',
+      'metadata.product.version',
+      'deviation.relation',
+      'deviation.subject',
+      'deviation.object',
+      'deviation.observed',
+      'deviation.expected',
+      'deviation.peer_expected',
+      'deviation.surprise_bits',
+      'deviation.active_days',
+      'deviation.coverage',
+      'deviation.baseline_version',
+      'deviation.shadow',
+      'deviation.origin_source_type',
+      'deviation.parser_quarantined',
+      'deviation.fast_lane_ewma',
+      'deviation.lexical_perplexity_bits',
+      'deviation.privileged_budget_30d',
+      'deviation.exemplar_event_uids',
+      'deviation.definition_id',
+      'deviation.definition_version',
+      'deviation.family',
+      'deviation.privileged',
+      'deviation.tenant_id',
+    ];
+    const devFields = CURATED_DATASET_FIELDS.deviations;
+    const names = devFields.map((f) => f.value);
+    expect(new Set(names).size).toBe(names.length);
+    for (const col of expectedColumns) {
+      expect(names, `missing DEVIATIONS_COLUMNS entry ${col}`).toContain(col);
+    }
+    for (const banned of ['rank', 'priority_score', 'deviation.rank', 'deviation.priority_score']) {
+      expect(names).not.toContain(banned);
+    }
+
+    // Prefix ranking for `deviation.` surfaces all 22 `deviation.*` columns
+    const devUniverse = new Map(devFields.map((f) => [f.value, f]));
+    const ranked = rankFieldSuggestions({
+      partial: 'deviation.',
+      universe: devUniverse,
+      universeComplete: true,
+      usage: null,
+      curated: devFields,
+    });
+    const rankedNames = ranked.map((r) => r.value);
+    for (const col of expectedColumns.filter((c) => c.startsWith('deviation.'))) {
+      expect(rankedNames).toContain(col);
+    }
+    const byName = Object.fromEntries(devFields.map((f) => [f.value, f.dataType]));
+    expect(byName['deviation.definition_version']).toBe('integer');
+    expect(byName['deviation.privileged']).toBe('boolean');
+    expect(byName['deviation.exemplar_event_uids']).toBe('array');
+    expect(byName['deviation.surprise_bits']).toBe('float');
+  });
 });

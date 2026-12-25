@@ -142,6 +142,7 @@ const PAGE_ROUTES: ReadonlyArray<readonly [pattern: string, pageKey: string]> = 
 
   ['/marketplace', 'marketplace'],
   ['/enrichments/*', 'enrichments'],
+  ['/baselines', 'baselines'],
   ['/prevalence', 'prevalence'],
   ['/risk', 'risk'],
   ['/risk/watchlists', 'risk-watchlists'],

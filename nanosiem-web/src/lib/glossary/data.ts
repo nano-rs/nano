@@ -29,9 +29,7 @@ const DATA_SURFACES = [
   'components/marketplace/',
   'components/prevalence/',
   'components/connector-feeds/',
-  'components/source-configs/',
   'components/routing/',
-  'components/upload/',
 ] as const;
 
 export const DATA_GLOSSARY = {
@@ -93,7 +91,7 @@ export const DATA_GLOSSARY = {
     term: 'Input',
     short: 'An input is one way data reaches a log source: a sender pushing with a credential, or a feed nano pulls.',
     guard: /\binputs?\b/i,
-    guardIn: ['pages/SourceConfigurationDetail', 'components/parser-repositories/', 'components/source-configs/'],
+    guardIn: ['pages/SourceConfigurationDetail', 'components/parser-repositories/'],
   },
   transport: {
     term: 'Transport',

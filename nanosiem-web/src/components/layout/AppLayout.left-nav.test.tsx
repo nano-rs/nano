@@ -193,7 +193,7 @@ describe('Left nav redesign structure, interactions, and readouts', () => {
     // Detect section items
     expect(within(nav).getByRole('button', { name: 'Rules' })).toBeTruthy();
     expect(within(nav).getByRole('link', { name: 'Risk' })).toBeTruthy();
-    expect(within(nav).getByRole('link', { name: 'Prevalence' })).toBeTruthy();
+    expect(within(nav).getByRole('link', { name: 'Baselines' })).toBeTruthy();
 
     // Platform section items
     expect(within(nav).getByRole('link', { name: 'Observability' })).toBeTruthy();
@@ -359,20 +359,50 @@ describe('Left nav redesign structure, interactions, and readouts', () => {
     expect(mock.setTheme).toHaveBeenCalledWith('light');
   });
 
-  test('collapse toggle switches rail between 244px and 60px with dots on active readouts', () => {
+  test('collapse toggle supports 244px, 60px icon rail, and full-hidden mode with top-bar restore pill', () => {
     mock.readouts = { alertsChip: '12', tuningPendingCount: 2, tuningPendingLabel: '2' };
     renderShell('/search');
     const rail = screen.getByTestId('app-rail');
+    expect(rail.getAttribute('data-mode')).toBe('expanded');
     expect(rail.getAttribute('data-collapsed')).toBe('false');
+    expect(screen.queryByTestId('nav-restore-pill')).toBeNull();
 
+    // Expanded (244px) → collapsed icon rail (60px)
     fireEvent.click(screen.getByRole('button', { name: 'Collapse navigation' }));
+    expect(rail.getAttribute('data-mode')).toBe('collapsed');
     expect(rail.getAttribute('data-collapsed')).toBe('true');
     expect(rail.className).toContain('w-[60px]');
-    // Collapsed rail retains the small "n" nano logo above the expand toggle
+    expect(screen.queryByTestId('nav-restore-pill')).toBeNull();
+    // Collapsed rail retains the small "n" nano logo plus both Expand and Hide controls
     const collapsedLogo = within(rail).getByTestId('nav-collapsed-logo');
     expect(collapsedLogo.querySelector('svg')?.getAttribute('viewBox')).toBe('0 0 110.53 110.53');
+    expect(within(rail).getByRole('button', { name: 'Expand navigation' })).toBeTruthy();
     // Collapsed rail shows indicator dots (Alerts chip + Rules yellow count)
     expect(rail.querySelectorAll('.nano-nav-dot').length).toBeGreaterThanOrEqual(2);
+
+    // Collapsed (60px) → hidden (0px) with top-bar restore pill
+    fireEvent.click(within(rail).getByRole('button', { name: 'Hide navigation' }));
+    expect(rail.getAttribute('data-mode')).toBe('hidden');
+    expect(rail.className).toContain('is-hidden');
+    expect(rail.className).toContain('w-0');
+    expect(rail.getAttribute('aria-hidden')).toBe('true');
+    const pill = screen.getByTestId('nav-restore-pill');
+    expect(pill.getAttribute('aria-label')).toBe('Expand navigation');
+
+    // Click restore pill: hidden → expanded (244px), pill removed
+    fireEvent.click(pill);
+    expect(rail.getAttribute('data-mode')).toBe('expanded');
+    expect(rail.getAttribute('data-collapsed')).toBe('false');
+    expect(rail.className).toContain('w-[244px]');
+    expect(screen.queryByTestId('nav-restore-pill')).toBeNull();
+
+    // Cmd/Ctrl+Shift+B toggles directly between expanded and hidden
+    fireEvent.keyDown(document.body, { key: 'B', metaKey: true, shiftKey: true });
+    expect(rail.getAttribute('data-mode')).toBe('hidden');
+    expect(screen.getByTestId('nav-restore-pill')).toBeTruthy();
+    fireEvent.keyDown(document.body, { key: 'B', metaKey: true, shiftKey: true });
+    expect(rail.getAttribute('data-mode')).toBe('expanded');
+    expect(screen.queryByTestId('nav-restore-pill')).toBeNull();
   });
 
   test('TopBar renders AppBreadcrumbs before the current page title (UI-031)', () => {
@@ -446,11 +476,13 @@ describe('use-nav-readouts pure helpers', () => {
     const path = await import('node:path');
     const indexCss = fs.readFileSync(path.resolve(__dirname, '../../index.css'), 'utf8');
     const appLayoutSrc = fs.readFileSync(path.resolve(__dirname, './AppLayout.tsx'), 'utf8');
+    const settingsRailSrc = fs.readFileSync(path.resolve(__dirname, './settings/SettingsRail.tsx'), 'utf8');
     const tailwindPos = indexCss.indexOf('@import "tailwindcss"');
     const leftNavPos = indexCss.indexOf('@import "./components/layout/left-nav.css"');
     expect(tailwindPos).toBeGreaterThanOrEqual(0);
     expect(leftNavPos).toBeGreaterThan(tailwindPos);
     expect(appLayoutSrc).not.toContain("import './left-nav.css'");
+    expect(settingsRailSrc).not.toMatch(/import\s+['"][^'"]*left-nav\.css['"]/);
   });
 
   test.each(['/playbooks', '/playbooks/new', '/playbooks/repositories', '/automation/playbooks'])(
@@ -481,4 +513,15 @@ describe('use-nav-readouts pure helpers', () => {
     renderShell('/playbooks');
     expect(mock.navReadoutCalls.at(-1)?.automationEnabled).toBe(false);
   });
+
+  test.each(['/baselines', '/prevalence'])(
+    'route %s highlights Baselines in the left nav',
+    (path) => {
+      renderShell(path);
+      const nav = screen.getByRole('navigation', { name: 'Main' });
+      const baselinesLink = within(nav).getByRole('link', { name: 'Baselines' });
+      expect(baselinesLink.getAttribute('href')).toBe('/baselines');
+      expect(baselinesLink.getAttribute('aria-current')).toBe('page');
+    },
+  );
 });

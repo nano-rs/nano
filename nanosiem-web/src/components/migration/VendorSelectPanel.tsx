@@ -2,6 +2,8 @@
 
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ChevronDown,
+  ChevronRight,
   Download,
   Eye,
   EyeOff,
@@ -14,6 +16,7 @@ import {
 import {
   ALLOWED_DATADOG_SITES,
   ALLOWED_SUMO_REGIONS,
+  isSelfManagedVendor,
   type PullCredentials,
   type PullMigrationRulesRequest,
   type VendorCatalogEntry,
@@ -265,6 +268,12 @@ export interface VendorSelectPanelProps {
   pulling: boolean;
   canPull: boolean;
   error?: string | null;
+  /** True on hosted enclaves where self-signed TLS bypass and RFC 1918 pulls are disabled. */
+  hostedEnclave?: boolean;
+  /** Whether server policy permits opt-in `allowInsecureTls` for self-managed vendors. */
+  allowInsecureTlsPermitted?: boolean;
+  /** Whether server policy permits RFC 1918 private-network pulls for self-managed vendors. */
+  privateNetworksPermitted?: boolean;
 }
 
 export function VendorSelectPanel({
@@ -275,15 +284,23 @@ export function VendorSelectPanel({
   pulling,
   canPull,
   error,
+  hostedEnclave = false,
+  allowInsecureTlsPermitted = !hostedEnclave,
+  privateNetworksPermitted = !hostedEnclave,
 }: VendorSelectPanelProps) {
   const selectedVendor =
     vendors.find((v) => v.vendor === selectedVendorId) ?? vendors[0] ?? null;
+  const selfManagedSelected = Boolean(selectedVendor && isSelfManagedVendor(selectedVendor.vendor));
+  const canAllowInsecureTls = allowInsecureTlsPermitted && !hostedEnclave;
 
   // Ephemeral in-memory form state ONLY — never written to localStorage / sessionStorage.
   const [mode, setMode] = useState<UiPullMode>('api');
   const [authMode, setAuthMode] = useState<string>('');
   const [values, setValues] = useState<Record<string, string>>({});
   const [correlationOnly, setCorrelationOnly] = useState(false);
+  const [tlsSectionOpen, setTlsSectionOpen] = useState(false);
+  const [caPem, setCaPem] = useState('');
+  const [allowInsecureTls, setAllowInsecureTls] = useState(false);
   const [revealedSecrets, setRevealedSecrets] = useState<Record<string, boolean>>({});
   const [rawContent, setRawContent] = useState('');
   const [uploadedFileName, setUploadedFileName] = useState<string | null>(null);
@@ -292,10 +309,13 @@ export function VendorSelectPanel({
 
   const authModesKey = selectedVendor?.authModes.join(',') ?? '';
 
-  // Reset ephemeral credentials and choose defaults whenever vendor changes.
+  // Reset ephemeral credentials and TLS overrides whenever vendor changes.
   useEffect(() => {
     setValues({});
     setCorrelationOnly(false);
+    setTlsSectionOpen(false);
+    setCaPem('');
+    setAllowInsecureTls(false);
     setRevealedSecrets({});
     setRawContent('');
     setUploadedFileName(null);
@@ -311,10 +331,23 @@ export function VendorSelectPanel({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedVendor?.vendor, selectedVendor?.supportsApiPull, authModesKey]);
 
-  // Clear ephemeral credentials on unmount.
+  // Auto-open the on-prem TLS & Network disclosure when a TLS or private-network error occurs.
+  useEffect(() => {
+    if (
+      selfManagedSelected &&
+      error &&
+      /tls|certificate|ca pem|self-signed|rfc 1918|private/i.test(error)
+    ) {
+      setTlsSectionOpen(true);
+    }
+  }, [error, selfManagedSelected]);
+
+  // Clear ephemeral credentials and custom CA PEM on unmount.
   useEffect(() => {
     return () => {
       setValues({});
+      setCaPem('');
+      setAllowInsecureTls(false);
     };
   }, []);
 
@@ -383,12 +416,18 @@ export function VendorSelectPanel({
         }
       }
 
+      const trimmedCaPem = selfManagedSelected ? caPem.trim() : '';
+      const effectiveInsecureTls =
+        selfManagedSelected && canAllowInsecureTls && allowInsecureTls;
+
       onPull({
         vendor: selectedVendor.vendor,
         mode: 'api_pull',
         ...(endpointUrl ? { endpointUrl } : {}),
         credentials,
         options,
+        ...(trimmedCaPem ? { caPem: trimmedCaPem } : {}),
+        ...(effectiveInsecureTls ? { allowInsecureTls: true } : {}),
       });
     } else {
       if (!canSubmitPaste) return;
@@ -416,7 +455,7 @@ export function VendorSelectPanel({
           </div>
           <span
             data-testid="readonly-scope-badge"
-            className="inline-flex items-center gap-1.5 rounded-sm border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 font-mono text-[10.5px] text-emerald-700 dark:text-emerald-400"
+            className="inline-flex items-center gap-1.5 text-[11px] text-success"
           >
             <ShieldCheck className="w-3.5 h-3.5 shrink-0" strokeWidth={1.5} aria-hidden="true" />
             Read-only: pulls rules only, never logs
@@ -524,7 +563,7 @@ export function VendorSelectPanel({
             {/* Read-only scope notice */}
             <div className="rounded-sm border border-border bg-muted/25 px-3 py-2 text-[11.5px] space-y-1">
               <div className="flex items-start gap-2">
-                <Lock className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" strokeWidth={1.5} aria-hidden="true" />
+                <Lock className="w-3.5 h-3.5 text-success shrink-0 mt-0.5" strokeWidth={1.5} aria-hidden="true" />
                 <div className="space-y-0.5 min-w-0">
                   <div className="font-medium text-foreground">
                     Read-only rule metadata scope
@@ -543,7 +582,7 @@ export function VendorSelectPanel({
               <div className="space-y-3" data-testid="vendor-api-form">
                 {selectedVendor.authModes.length > 1 && (
                   <div className="flex items-center gap-2 flex-wrap">
-                    <Label htmlFor="migration-auth-mode" className="font-mono text-[10.5px] uppercase tracking-wider text-muted-foreground">
+                    <Label htmlFor="migration-auth-mode" className="text-[11px] font-medium text-muted-foreground">
                       Auth mode
                     </Label>
                     <Select
@@ -588,7 +627,7 @@ export function VendorSelectPanel({
                         >
                           <span>{field.label}</span>
                           {field.required && (
-                            <span className="text-red-500" aria-hidden="true">*</span>
+                            <span className="text-destructive" aria-hidden="true">*</span>
                           )}
                         </Label>
 
@@ -671,6 +710,115 @@ export function VendorSelectPanel({
                     />
                     <span>Pull Splunk ES correlation searches only (notable actions / SA-* / DA-*)</span>
                   </label>
+                )}
+
+                {selfManagedSelected && (
+                  <div
+                    className="border border-border rounded-sm bg-background"
+                    data-testid="migration-tls-network-section"
+                  >
+                    <button
+                      type="button"
+                      aria-expanded={tlsSectionOpen}
+                      aria-controls="migration-tls-network-panel"
+                      data-testid="migration-tls-network-toggle"
+                      onClick={() => setTlsSectionOpen((prev) => !prev)}
+                      className="w-full flex items-center gap-2 px-3 py-2 text-left hover:bg-muted/25 transition-colors"
+                    >
+                      {tlsSectionOpen ? (
+                        <ChevronDown className="w-3.5 h-3.5 text-muted-foreground shrink-0" strokeWidth={1.5} aria-hidden="true" />
+                      ) : (
+                        <ChevronRight className="w-3.5 h-3.5 text-muted-foreground shrink-0" strokeWidth={1.5} aria-hidden="true" />
+                      )}
+                      <span className="text-[11.5px] font-medium text-foreground">
+                        TLS &amp; Network (on-prem)
+                      </span>
+                      <span className="flex-1" />
+                      <span className="font-mono text-[10.5px] text-muted-foreground">
+                        {caPem.trim()
+                          ? 'custom CA set'
+                          : allowInsecureTls && canAllowInsecureTls
+                            ? 'self-signed TLS enabled'
+                            : hostedEnclave
+                              ? 'public HTTPS · strict TLS'
+                              : privateNetworksPermitted
+                                ? 'RFC 1918 enabled · HTTPS'
+                                : 'public HTTPS only'}
+                      </span>
+                    </button>
+
+                    {tlsSectionOpen && (
+                      <div
+                        id="migration-tls-network-panel"
+                        data-testid="migration-tls-network-panel"
+                        className="border-t border-border px-3 py-3 space-y-3"
+                      >
+                        <p className="font-mono text-[10.5px] text-muted-foreground">
+                          {hostedEnclave
+                            ? 'Hosted enclave: public HTTPS with valid TLS verification required. RFC 1918 private networks and self-signed TLS bypass are disabled.'
+                            : privateNetworksPermitted
+                              ? 'Self-hosted: RFC 1918 private networks permitted for on-prem SIEMs. HTTPS required; loopback, link-local, and cloud metadata remain blocked.'
+                              : 'Private RFC 1918 pulls are disabled by server policy (NANO_SIEM_MIGRATION_ALLOW_PRIVATE_NETWORKS=false).'}
+                        </p>
+
+                        <div className="space-y-1">
+                          <Label
+                            htmlFor="migration-tls-ca-pem"
+                            className="text-[11.5px] font-normal text-muted-foreground"
+                          >
+                            Custom CA Certificate (PEM, optional)
+                          </Label>
+                          <Textarea
+                            id="migration-tls-ca-pem"
+                            name="caPem"
+                            rows={4}
+                            autoComplete="off"
+                            spellCheck={false}
+                            aria-describedby="migration-tls-ca-pem-help"
+                            data-testid="migration-ca-pem-input"
+                            placeholder={'-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----'}
+                            value={caPem}
+                            onChange={(e) => setCaPem(e.target.value)}
+                            className="font-mono text-[11px] leading-snug"
+                          />
+                          <p
+                            id="migration-tls-ca-pem-help"
+                            className="font-mono text-[10.5px] text-muted-foreground"
+                          >
+                            Paste one or more X.509 CA certificates (≤ 64 KiB) to verify an internal corporate CA without disabling TLS validation. Ephemeral; never logged or stored.
+                          </p>
+                        </div>
+
+                        {canAllowInsecureTls ? (
+                          <div className="space-y-1">
+                            <label className="inline-flex items-center gap-2 text-[11.5px] text-foreground cursor-pointer">
+                              <Checkbox
+                                checked={allowInsecureTls}
+                                onCheckedChange={(v) => setAllowInsecureTls(v === true)}
+                                data-testid="migration-allow-insecure-tls-checkbox"
+                              />
+                              <span>Allow self-signed TLS certificate</span>
+                            </label>
+                            {allowInsecureTls && (
+                              <p
+                                role="status"
+                                className="font-mono text-[10.5px] text-amber-700 dark:text-amber-400 pl-6"
+                              >
+                                TLS certificate verification will be skipped for this pull only. Prefer providing your internal CA PEM above when available.
+                              </p>
+                            )}
+                          </div>
+                        ) : (
+                          <p
+                            data-testid="migration-hosted-tls-notice"
+                            className="font-mono text-[10.5px] text-muted-foreground border border-border rounded-sm bg-muted/20 px-2.5 py-1.5"
+                          >
+                            Self-signed TLS bypass is disabled on hosted enclaves. Provide your internal CA certificate (PEM) above, or use Paste / Upload Export.
+                          </p>
+                        )}
+                      </div>
+                    )}
+                  </div>
                 )}
 
                 <p className="font-mono text-[10.5px] text-muted-foreground">

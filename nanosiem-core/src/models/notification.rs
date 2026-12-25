@@ -42,6 +42,8 @@ pub enum NotificationType {
     ReportReady,
     /// A cancelled ClickHouse query is still running and holding a CPU core.
     StuckQueryDetected,
+    /// A continuous baseline anomaly episode escalated for analyst triage.
+    BaselineEpisodeEscalated,
 }
 
 impl std::fmt::Display for NotificationType {
@@ -73,6 +75,7 @@ impl std::fmt::Display for NotificationType {
             NotificationType::CaseEscalated => write!(f, "case_escalated"),
             NotificationType::ReportReady => write!(f, "report_ready"),
             NotificationType::StuckQueryDetected => write!(f, "stuck_query_detected"),
+            NotificationType::BaselineEpisodeEscalated => write!(f, "baseline_episode_escalated"),
         }
     }
 }
@@ -117,4 +120,20 @@ pub struct NewNotification {
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct UnreadCountResponse {
     pub count: i64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn baseline_episode_escalated_notification_type_round_trips_snake_case() {
+        let kind = NotificationType::BaselineEpisodeEscalated;
+        assert_eq!(kind.to_string(), "baseline_episode_escalated");
+        let serialized = serde_json::to_string(&kind).expect("serialize notification type");
+        assert_eq!(serialized, "\"baseline_episode_escalated\"");
+        let parsed: NotificationType =
+            serde_json::from_str(&serialized).expect("deserialize notification type");
+        assert_eq!(parsed, NotificationType::BaselineEpisodeEscalated);
+    }
 }

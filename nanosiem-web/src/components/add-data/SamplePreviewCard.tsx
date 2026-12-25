@@ -18,6 +18,8 @@ import {
   expandEventLeaves,
   splitFieldKey,
 } from '@/components/search/event-flatten';
+import { CodeBlock } from '@/components/ui/code-block';
+import { SectionLabel } from '@/components/ui/section-label';
 import { Term } from '@/components/ui/term';
 import { copyText } from '@/lib/clipboard';
 import { cn } from '@/lib/utils';
@@ -167,7 +169,7 @@ export function SamplePreviewCard({
   return (
     <div className="rounded-md border border-border bg-background/60 overflow-hidden" data-testid={testId}>
       <div className="flex items-center gap-2 px-2.5 h-7 border-b border-border/60 bg-card/40">
-        <span className="font-mono text-[10px] uppercase tracking-[0.06em] text-muted-foreground">
+        <SectionLabel as="div">
           {effectiveMode === 'parsed' ? (
             <>
               Parsed <Term id="ocsf">OCSF</Term> ({parsedSamples.length} previewed)
@@ -175,7 +177,7 @@ export function SamplePreviewCard({
           ) : (
             `Incoming logs (${rawSamples.length} sampled)`
           )}
-        </span>
+        </SectionLabel>
 
         {hasParsed && (
           <div
@@ -207,7 +209,7 @@ export function SamplePreviewCard({
               className={cn(
                 'px-1.5 py-0.5 rounded-sm transition-colors',
                 effectiveMode === 'parsed'
-                  ? 'bg-emerald-500/15 text-emerald-400 font-medium'
+                  ? 'bg-success/15 text-success font-medium'
                   : 'text-muted-foreground hover:text-foreground',
               )}
             >
@@ -272,10 +274,10 @@ export function SamplePreviewCard({
 
             return (
               <div key={i} className="px-2.5 py-1.5 space-y-1">
-                <div className="flex flex-wrap items-center gap-1.5 font-mono text-[10.5px]">
-                  <span className="px-1.5 py-0.25 rounded border border-emerald-500/30 bg-emerald-500/10 text-emerald-400 text-[10px] tabular-nums">
-                    {className}
-                    {classUid !== null ? ` · ${classUid}` : ''}
+                <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                  <span className="inline-flex items-center gap-1.5 font-mono text-[10.5px] text-success tabular-nums">
+                    <span>{className}</span>
+                    {classUid !== null && <span className="text-muted-foreground">({classUid})</span>}
                   </span>
                   {severity && (
                     <span className="px-1.5 py-0.25 rounded border border-border bg-card text-foreground/85 text-[10px]">
@@ -362,7 +364,7 @@ export function SamplePreviewCard({
                             <div className="py-0.5">
                               <span
                                 className={cn(
-                                  'text-[10px] font-semibold uppercase tracking-wider',
+                                  'text-[11px] font-medium',
                                   category.color,
                                 )}
                               >
@@ -407,7 +409,7 @@ export function SamplePreviewCard({
                                         title="Copy value"
                                       >
                                         {copiedKey === copyId ? (
-                                          <Check className="w-3 h-3 text-emerald-400" strokeWidth={1.5} />
+                                          <Check className="w-3 h-3 text-success" strokeWidth={1.5} />
                                         ) : (
                                           <Copy className="w-3 h-3 text-muted-foreground hover:text-foreground" strokeWidth={1.5} />
                                         )}
@@ -424,9 +426,7 @@ export function SamplePreviewCard({
                         ))}
                       </div>
                     ) : (
-                      <pre className="rounded border border-border/70 bg-card/60 p-2 font-mono text-[10px] text-foreground/90 overflow-x-auto max-h-56 whitespace-pre-wrap">
-                        {JSON.stringify(evt, null, 2)}
-                      </pre>
+                      <CodeBlock language="json" value={evt} copyable maxHeightClassName="max-h-56" />
                     )}
                   </div>
                 )}

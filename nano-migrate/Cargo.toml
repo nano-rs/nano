@@ -43,3 +43,7 @@ zeroize = "1.8"
 nano-migrate = { path = ".", features = ["test-support"] }
 wiremock = "0.6"
 tokio = { workspace = true, features = ["test-util"] }
+# Real ephemeral X.509 certificate + rustls HTTPS server tests for custom CA / self-signed TLS.
+rcgen = "0.14"
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "aws_lc_rs"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["tls12", "aws_lc_rs"] }

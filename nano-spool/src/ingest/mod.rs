@@ -81,9 +81,10 @@ pub use registry::{
 };
 pub use server::{
     build_router, build_router_with_config, build_router_with_enricher,
-    control_state_dir_for_data_dir, load_persisted_dynamic_tokens, load_persisted_tier0_rules,
-    load_persisted_source_timezones, persist_dynamic_tokens_atomic, persist_source_timezones_atomic,
-    persist_tier0_rules_atomic, serve, serve_with_config,
+    control_state_dir_for_data_dir, load_persisted_baseline_definitions,
+    load_persisted_dynamic_tokens, load_persisted_source_timezones, load_persisted_tier0_rules,
+    persist_baseline_definitions_atomic, persist_dynamic_tokens_atomic,
+    persist_source_timezones_atomic, persist_tier0_rules_atomic, serve, serve_with_config,
     serve_with_enricher, DynamicIngestToken, DynamicIngestTokenStore, DynamicIngestTokensRequest,
     DynamicIngestTokensResponse, FallibleIngestSink, ForgeProfileRequest, ForgeProfileResponse,
     ForgePromoteRequest, ForgeRepairRequest, ForgeStatusResponse, ForgeSynthRequest,
@@ -94,10 +95,10 @@ pub use server::{
     RetentionPolicyUpdateRequest, RetentionRunHandler, RetentionRunHttpRequest,
     RetentionUpdateHandler, WalCommitGenProbe, WalFlushNowHandler, WalIngestBatchItem,
     WalIngestBatchRequest, WalIngestBatchResponse,
-    CONTROL_STATE_SUBDIR, DEFAULT_HTTP_REQUEST_TIMEOUT_SECS, DEFAULT_MAX_CONCURRENT_FORGE_JOBS,
-    DEFAULT_MAX_HTTP_CONNECTIONS, DEFAULT_MAX_INFLIGHT_BYTES, DEFAULT_MAX_RECORDS_PER_REQUEST,
-    DYNAMIC_TOKENS_STATE_FILE, MAX_DYNAMIC_INGEST_TOKENS, MAX_FORGE_SAMPLE_BYTES,
-    MAX_FORGE_TOTAL_SAMPLE_BYTES, MAX_INTERNAL_CONTROL_BODY_BYTES,
+    BASELINE_DEFINITIONS_STATE_FILE, CONTROL_STATE_SUBDIR, DEFAULT_HTTP_REQUEST_TIMEOUT_SECS,
+    DEFAULT_MAX_CONCURRENT_FORGE_JOBS, DEFAULT_MAX_HTTP_CONNECTIONS, DEFAULT_MAX_INFLIGHT_BYTES,
+    DEFAULT_MAX_RECORDS_PER_REQUEST, DYNAMIC_TOKENS_STATE_FILE, MAX_DYNAMIC_INGEST_TOKENS,
+    MAX_FORGE_SAMPLE_BYTES, MAX_FORGE_TOTAL_SAMPLE_BYTES, MAX_INTERNAL_CONTROL_BODY_BYTES,
     MAX_INTERNAL_WAL_INGEST_BODY_BYTES, NANO_REPLAY_HEADER, TIER0_RULES_STATE_FILE,
 };
 pub use syslog::{

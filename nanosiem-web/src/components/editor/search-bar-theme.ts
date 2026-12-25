@@ -19,7 +19,7 @@ import { tags } from '@lezer/highlight';
 export const searchBarTheme = EditorView.theme({
   '&': {
     fontSize: '13px',
-    fontFamily: '"Geist Mono", Menlo, Courier, monospace',
+    fontFamily: 'var(--font-mono)',
     backgroundColor: 'transparent',
     maxHeight: 'inherit',
   },

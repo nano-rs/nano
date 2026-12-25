@@ -14,11 +14,15 @@ const mock = vi.hoisted(() => ({
   },
   update: vi.fn(),
   toast: vi.fn(),
+  storageEngine: 'clickhouse' as string | undefined,
 }));
 
 vi.mock('@/hooks/use-api', () => ({
   usePrevalenceSettings: () => mock.query,
   useUpdatePrevalenceSettings: () => ({ mutate: mock.update, loading: false }),
+}));
+vi.mock('@/hooks/use-air-gap', () => ({
+  useDeploymentFlags: () => ({ storageEngine: mock.storageEngine, managed: false, airGap: false }),
 }));
 vi.mock('@/hooks/use-toast', () => ({ useToast: () => ({ toast: mock.toast }) }));
 vi.mock('@/hooks/useDocumentTitle', () => ({ useDocumentTitle: () => {} }));
@@ -37,6 +41,7 @@ const defaultSettings = (): PrevalenceSettingsResponse => ({
 
 beforeEach(() => {
   vi.clearAllMocks();
+  mock.storageEngine = 'clickhouse';
   mock.query = { data: defaultSettings(), loading: false, error: null, refetch: vi.fn() };
   mock.update.mockResolvedValue(defaultSettings());
 });
@@ -55,6 +60,28 @@ test('renders nano/spool 30-day rolling baseline window and saves updated rarity
   await waitFor(() =>
     expect(mock.update).toHaveBeenCalledWith(
       expect.objectContaining({ rarity_threshold: 7 }),
+    ),
+  );
+});
+
+test('hides ClickHouse-only Cache TTL on nano/spool while preserving its value on save', async () => {
+  mock.storageEngine = 'nanostore';
+  render(<PrevalenceSettings />);
+
+  expect(screen.queryByLabelText('Cache TTL')).toBeNull();
+  expect(screen.getByLabelText('Hash tracking')).toBeTruthy();
+  expect(screen.getByLabelText('Domain & eTLD+1 tracking')).toBeTruthy();
+  expect(screen.getByLabelText('IP address tracking')).toBeTruthy();
+
+  fireEvent.change(screen.getByLabelText('Host count threshold'), { target: { value: '5' } });
+  fireEvent.click(screen.getByRole('button', { name: /Save changes/i }));
+
+  await waitFor(() =>
+    expect(mock.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        rarity_threshold: 5,
+        cache_ttl_seconds: 60,
+      }),
     ),
   );
 });

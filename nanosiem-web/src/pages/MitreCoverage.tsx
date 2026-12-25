@@ -30,6 +30,7 @@ import {
 } from '@/hooks/useMitreData';
 import { Button } from '@/components/ui/button';
 import { InfoTip } from '@/components/ui/info-tip';
+import { MetaRow, PageHeader } from '@/components/ui/page-header';
 import { Term } from '@/components/ui/term';
 import { EnterpriseTerm } from '@/enterprise/components/glossary/EnterpriseTerm';
 import { Card, CardContent } from '@/components/ui/card';
@@ -491,7 +492,7 @@ function FilterRow({ tab, state, view, huntLayer, tactics, sourceTypes, density,
                 onCheckedChange={() => onSubsOpen(!subsOpen)}
                 className="text-[12px]"
               >
-                Expand sub-techniques
+                Expand <Term id="sub-technique">sub-techniques</Term>
               </DropdownMenuCheckboxItem>
             </DropdownMenuContent>
           </DropdownMenu>
@@ -854,31 +855,32 @@ function MitreCoverageBody() {
   return (
     <div className="flex h-full min-h-0 -m-3" data-testid="mitre-coverage-page" data-view={view} data-hunt-layer={huntLayer ? 'on' : 'off'}>
       <section className="flex-1 min-w-0 flex flex-col overflow-hidden">
-        {/* Title + meta row */}
+        {/* Title + description + meta row */}
         <div className="shrink-0 px-4 pt-3">
-          <div className="flex items-center gap-2.5">
-            <h1 className="text-[16px] font-semibold tracking-[-0.005em] text-foreground"><Term id="mitre-attack">MITRE ATT&amp;CK</Term> coverage</h1>
-            <span className="flex-1" />
-            {huntLayer && <RunReconButton />}
-          </div>
-          <div className="mt-1.5 flex flex-wrap gap-x-3.5 gap-y-1 font-mono text-[10.5px] text-muted-foreground" data-testid="coverage-meta">
-            {version && <span>ATT&amp;CK <span className="text-foreground/80">{version}</span></span>}
-            <span><span className="text-foreground/80">{total}</span> <Term id="technique">techniques</Term></span>
-            {data?.summary.total_rules_with_mitre != null && (
-              <span><span className="text-foreground/80">{data.summary.total_rules_with_mitre}</span> rules mapped</span>
-            )}
-            <span data-testid="mitre-rule-status-counts">
-              <span data-testid="mitre-review-count">{ruleStatusCounts.review} in review</span>
-              {' · '}
-              <span data-testid="mitre-disabled-count">{ruleStatusCounts.disabled} disabled</span>
-              <InfoTip label="About in review and disabled" variant="inline">
-                In review counts rules in Staging mode. Disabled counts paused rules. Neither counts toward coverage.
-              </InfoTip>
-            </span>
-            {huntLayer && <span>hunt window <span className="text-foreground/80">{state.hunted}d</span></span>}
-            {huntLayer && <ReconMeta recon={hunts.recon} />}
-            {huntLayer && hunts.error && <span className="text-amber-500">hunt layer unavailable</span>}
-          </div>
+          <PageHeader
+            title={<><Term id="mitre-attack">MITRE ATT&amp;CK</Term> coverage</>}
+            description="Map detection rules, hunt sweeps, and telemetry readiness against MITRE ATT&CK techniques."
+            actions={huntLayer ? <RunReconButton /> : undefined}
+            meta={
+              <MetaRow className="gap-x-3.5 font-mono text-[10.5px]" data-testid="coverage-meta">
+                {version && <span>ATT&amp;CK <span className="text-foreground/80">{version}</span></span>}
+                <span><span className="text-foreground/80">{total}</span> <Term id="technique">techniques</Term></span>
+                {data?.summary.total_rules_with_mitre != null && (
+                  <span><span className="text-foreground/80">{data.summary.total_rules_with_mitre}</span> rules mapped</span>
+                )}
+                <span data-testid="mitre-rule-status-counts" className="inline-flex items-center gap-2">
+                  <span data-testid="mitre-review-count">{ruleStatusCounts.review} in review</span>
+                  <span data-testid="mitre-disabled-count">{ruleStatusCounts.disabled} disabled</span>
+                  <InfoTip label="About in review and disabled" variant="inline">
+                    In review counts rules in Staging mode. Disabled counts paused rules. Neither counts toward coverage.
+                  </InfoTip>
+                </span>
+                {huntLayer && <span>hunt window <span className="text-foreground/80">{state.hunted}d</span></span>}
+                {huntLayer && <ReconMeta recon={hunts.recon} />}
+                {huntLayer && hunts.error && <span className="text-amber-500">hunt layer unavailable</span>}
+              </MetaRow>
+            }
+          />
           {fellBack && (
             <div className="mt-1.5 text-[11px] text-muted-foreground" data-testid="coverage-view-fallback">
               Hunt coverage needs Hunts access. Showing detections.

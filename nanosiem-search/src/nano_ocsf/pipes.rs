@@ -30,7 +30,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chrono::DateTime;
 use nano_spool::query::npl::{OptimizedNplPlan, PipeStage};
-use nano_spool::types::{PrevalenceEntityKind, PrevalenceSnapshot};
+use nano_spool::types::{
+    PrevalenceEntityKind, PrevalenceRecord, PrevalenceSnapshot, PrevalenceTrackingFlags,
+};
 use nanosiem_core::extensions::{AiClient, AiPipeCharge};
 use nanosiem_core::inputlookup::{InputLookupFormat, InputLookupParams, UrlTemplate};
 use nanosiem_core::query::{
@@ -1506,6 +1508,8 @@ pub struct PostPipeRuntime<'a> {
     pub batch_identity_resolver: Option<&'a BatchIdentityResolver<'a>>,
     /// Configured prevalence rarity threshold (`host_count < rarity_threshold`).
     pub rarity_threshold: u64,
+    /// Configured prevalence tracking toggles (`hash`, `domain`, `ip`).
+    pub prevalence_tracking: PrevalenceTrackingFlags,
     /// Optional deterministic seed for `| sample` reservoir sampling (tests).
     pub sample_seed: Option<u64>,
     /// Requesting actor user id for per-user `| ai` caps/metering.
@@ -1535,6 +1539,7 @@ impl Default for PostPipeRuntime<'_> {
             identity_resolver: None,
             batch_identity_resolver: None,
             rarity_threshold: DEFAULT_PREVALENCE_RARITY_THRESHOLD,
+            prevalence_tracking: PrevalenceTrackingFlags::ALL,
             sample_seed: None,
             actor_user_id: None,
             iqr_stages: None,
@@ -1557,6 +1562,7 @@ pub struct OwnedPostPipeRuntime {
     pub identity_resolver: Option<SharedIdentityResolver>,
     pub batch_identity_resolver: Option<SharedBatchIdentityResolver>,
     pub rarity_threshold: u64,
+    pub prevalence_tracking: PrevalenceTrackingFlags,
     pub sample_seed: Option<u64>,
     pub actor_user_id: Option<uuid::Uuid>,
     pub iqr_stages: Option<HashSet<usize>>,
@@ -1577,6 +1583,7 @@ impl Default for OwnedPostPipeRuntime {
             identity_resolver: None,
             batch_identity_resolver: None,
             rarity_threshold: DEFAULT_PREVALENCE_RARITY_THRESHOLD,
+            prevalence_tracking: PrevalenceTrackingFlags::ALL,
             sample_seed: None,
             actor_user_id: None,
             iqr_stages: None,
@@ -2495,6 +2502,7 @@ pub fn execute_post_pipeline(
                 .as_ref()
                 .map(|f| f as &BatchIdentityResolver<'_>),
             rarity_threshold: owned.rarity_threshold,
+            prevalence_tracking: owned.prevalence_tracking,
             sample_seed: owned.sample_seed,
             actor_user_id: owned.actor_user_id,
             iqr_stages: owned.iqr_stages.as_ref(),
@@ -2561,6 +2569,7 @@ pub fn execute_post_pipeline_with_runtime(
                     conditions,
                     ctx,
                     runtime.rarity_threshold,
+                    runtime.prevalence_tracking,
                 );
             }
             PostPipeStage::Command(cmd) => match cmd {
@@ -2973,6 +2982,7 @@ pub fn execute_post_pipeline_with_runtime(
                         conditions,
                         ctx,
                         runtime.rarity_threshold,
+                        runtime.prevalence_tracking,
                     );
                 }
                 Command::Output { .. }
@@ -9846,6 +9856,7 @@ fn apply_prevalence_stage(
     conditions: &[PrevalenceCondition],
     ctx: &PostPipeContext<'_>,
     rarity_threshold: u64,
+    tracking: PrevalenceTrackingFlags,
 ) -> Vec<Value> {
     let Some(snap) = ctx.prevalence else {
         // Fail closed when filter conditions are present so missing/warming/RBAC-withheld
@@ -9856,6 +9867,7 @@ fn apply_prevalence_stage(
             Vec::new()
         };
     };
+    let kind_enabled = |k: PrevalenceEntityKind| tracking.allows_kind(k) && snap.tracks_kind(k);
 
     let mut out = Vec::with_capacity(rows.len());
     for mut row in rows {
@@ -9886,7 +9898,7 @@ fn apply_prevalence_stage(
             };
 
         let mut probe_normalized = |kind: PrevalenceEntityKind, norm: &str| {
-            if norm.is_empty() || !snap.tracks_kind(kind) {
+            if norm.is_empty() || !kind_enabled(kind) {
                 return;
             }
             if let Some(rec) = snap.lookup_record_for_tenant(ctx.tenant_id, kind, norm) {
@@ -9954,33 +9966,33 @@ fn apply_prevalence_stage(
             }
         } else {
             let mut probe_cols: Vec<(&str, PrevalenceEntityKind)> = Vec::with_capacity(24);
-            if snap.tracks_kind(PrevalenceEntityKind::FileHash) {
+            if kind_enabled(PrevalenceEntityKind::FileHash) {
                 for &col in PREVALENCE_HASH_COLUMNS {
                     probe_cols.push((col, PrevalenceEntityKind::FileHash));
                 }
             }
-            if snap.tracks_kind(PrevalenceEntityKind::Domain) {
+            if kind_enabled(PrevalenceEntityKind::Domain) {
                 for &col in PREVALENCE_DOMAIN_COLUMNS {
                     probe_cols.push((col, PrevalenceEntityKind::Domain));
                 }
             }
-            if snap.tracks_kind(PrevalenceEntityKind::RegisteredDomain) {
+            if kind_enabled(PrevalenceEntityKind::RegisteredDomain) {
                 for &col in PREVALENCE_DOMAIN_COLUMNS {
                     probe_cols.push((col, PrevalenceEntityKind::RegisteredDomain));
                 }
             }
-            if snap.tracks_kind(PrevalenceEntityKind::DestIp) {
+            if kind_enabled(PrevalenceEntityKind::DestIp) {
                 for &col in PREVALENCE_DST_IP_COLUMNS {
                     probe_cols.push((col, PrevalenceEntityKind::DestIp));
                 }
             }
             // Non-web rows ONLY probe `SrcIp`; web rows ONLY probe `WebSrcIp` below.
-            if !is_web && snap.tracks_kind(PrevalenceEntityKind::SrcIp) {
+            if !is_web && kind_enabled(PrevalenceEntityKind::SrcIp) {
                 for &col in PREVALENCE_SRC_IP_COLUMNS {
                     probe_cols.push((col, PrevalenceEntityKind::SrcIp));
                 }
             }
-            if snap.tracks_kind(PrevalenceEntityKind::ProcessName) {
+            if kind_enabled(PrevalenceEntityKind::ProcessName) {
                 for &col in OCSF_PROCESS_COLUMNS {
                     probe_cols.push((col, PrevalenceEntityKind::ProcessName));
                 }
@@ -10002,7 +10014,7 @@ fn apply_prevalence_stage(
             // Probe `WebSrcIp` ONLY on web rows (`is_web_json_row`): prefer
             // `http_request.x_forwarded_for` first public hop, falling back to
             // `src_endpoint.ip` only when XFF carries no public IP.
-            if is_web && snap.tracks_kind(PrevalenceEntityKind::WebSrcIp) {
+            if is_web && kind_enabled(PrevalenceEntityKind::WebSrcIp) {
                 let web_ip = get_row_field(&row, "http_request.x_forwarded_for")
                     .and_then(extract_first_public_xff_value)
                     .or_else(|| {
@@ -10016,7 +10028,7 @@ fn apply_prevalence_stage(
 
             // Probe `ParentChildProcess` across all `OCSF_PARENT_PROCESS_COLUMNS` and
             // `OCSF_PROCESS_COLUMNS` (including `*.file.name` and `*.file.path`).
-            if snap.tracks_kind(PrevalenceEntityKind::ParentChildProcess) {
+            if kind_enabled(PrevalenceEntityKind::ParentChildProcess) {
                 let child = OCSF_PROCESS_COLUMNS.iter().find_map(|&col| {
                     let s = get_row_field(&row, col)?.as_str()?;
                     nano_spool::types::normalize_process_basename(s)?;
@@ -10036,9 +10048,19 @@ fn apply_prevalence_stage(
 
         if let Some(obj) = row.as_object_mut() {
             if let Some(hc) = host_count {
+                let eff_threshold = rarity_threshold.max(1);
+                let eff_threshold_u32 = u32::try_from(eff_threshold).unwrap_or(u32::MAX);
+                let hc_u32 = u32::try_from(hc).unwrap_or(u32::MAX);
                 obj.insert("prevalence_host_count".to_string(), json!(hc));
                 obj.insert("host_count".to_string(), json!(hc));
-                obj.insert("is_rare".to_string(), json!(hc < rarity_threshold));
+                obj.insert("is_rare".to_string(), json!(hc < eff_threshold));
+                obj.insert(
+                    "prevalence_rarity".to_string(),
+                    Value::String(
+                        PrevalenceRecord::rarity_label_for_host_count(hc_u32, eff_threshold_u32)
+                            .to_string(),
+                    ),
+                );
             }
             if let Some(fs) = first_seen_ms {
                 obj.insert("prevalence_first_seen_ms".to_string(), json!(fs));
@@ -12278,9 +12300,113 @@ mod tests {
             rarity_threshold: 10,
             ..PostPipeRuntime::default()
         };
-        let res_high = execute_post_pipeline_with_runtime(rows, &stages, &ctx, &rt_high).unwrap();
+        let res_high =
+            execute_post_pipeline_with_runtime(rows.clone(), &stages, &ctx, &rt_high).unwrap();
         assert_eq!(res_high.rows[0]["is_rare"], json!(true));
+        assert_eq!(res_high.rows[0]["prevalence_rarity"], json!("rare"));
         assert_eq!(res_high.rows[1]["is_rare"], json!(true));
+        assert_eq!(res_high.rows[1]["prevalence_rarity"], json!("rare"));
+
+        // Threshold = 3: host_count = 7 is NOT rare (`uncommon`).
+        let rt_three = PostPipeRuntime {
+            rarity_threshold: 3,
+            ..PostPipeRuntime::default()
+        };
+        let res_three = execute_post_pipeline_with_runtime(rows, &stages, &ctx, &rt_three).unwrap();
+        assert_eq!(res_three.rows[1]["is_rare"], json!(false));
+        assert_eq!(res_three.rows[1]["prevalence_rarity"], json!("uncommon"));
+    }
+
+    #[test]
+    fn prevalence_pipes_suppresses_disabled_domain_tracking_while_keeping_hash_and_ip() {
+        use nano_spool::types::{
+            PrevalenceEntityKind, PrevalenceRecord, PrevalenceSnapshot, PrevalenceTrackingFlags,
+        };
+
+        let hash_val = "b".repeat(64);
+        let mut entries = HashMap::new();
+        entries.insert(
+            (PrevalenceEntityKind::Domain, "suppressed.example".to_string()),
+            PrevalenceRecord {
+                host_count: 2,
+                is_exact: true,
+                first_seen_ms: 1_000,
+                last_seen_ms: 9_000,
+                event_count: 5,
+            },
+        );
+        entries.insert(
+            (PrevalenceEntityKind::FileHash, hash_val.clone()),
+            PrevalenceRecord {
+                host_count: 4,
+                is_exact: true,
+                first_seen_ms: 1_000,
+                last_seen_ms: 9_000,
+                event_count: 8,
+            },
+        );
+        entries.insert(
+            (PrevalenceEntityKind::DestIp, "198.51.100.88".to_string()),
+            PrevalenceRecord {
+                host_count: 7,
+                is_exact: true,
+                first_seen_ms: 1_000,
+                last_seen_ms: 9_000,
+                event_count: 20,
+            },
+        );
+        let snap = PrevalenceSnapshot {
+            snapshot_sha256: "test-toggle".to_string(),
+            revision: "1".to_string(),
+            built_at_ms: 10_000,
+            window_days: 30,
+            entries,
+            tenant_entries: HashMap::new(),
+            ..Default::default()
+        };
+        let ctx = PostPipeContext {
+            prevalence: Some(&snap),
+            ..PostPipeContext::standalone(10_000)
+        };
+        let rt_dom_off = PostPipeRuntime {
+            rarity_threshold: 10,
+            prevalence_tracking: PrevalenceTrackingFlags::new(true, false, true),
+            ..PostPipeRuntime::default()
+        };
+
+        // Explicit domain lookup is suppressed when domain tracking is disabled.
+        let dom_rows = vec![json!({"query.hostname": "suppressed.example"})];
+        let explicit_dom = vec![PostPipeStage::Prevalence {
+            field: Some("query.hostname".to_string()),
+            conditions: vec![],
+        }];
+        let dom_res =
+            execute_post_pipeline_with_runtime(dom_rows.clone(), &explicit_dom, &ctx, &rt_dom_off)
+                .unwrap();
+        assert!(dom_res.rows[0].get("prevalence_host_count").is_none());
+        assert!(dom_res.rows[0].get("is_rare").is_none());
+
+        // Bare `| prevalence` skips disabled domain and enriches hash/IP cleanly.
+        let bare = vec![PostPipeStage::Prevalence {
+            field: None,
+            conditions: vec![],
+        }];
+        let bare_dom_only =
+            execute_post_pipeline_with_runtime(dom_rows, &bare, &ctx, &rt_dom_off).unwrap();
+        assert!(bare_dom_only.rows[0].get("prevalence_host_count").is_none());
+
+        let mixed_rows = vec![
+            json!({"query.hostname": "suppressed.example", "file.hashes.value": hash_val}),
+            json!({"query.hostname": "suppressed.example", "dst_endpoint.ip": "198.51.100.88"}),
+        ];
+        let mixed_res =
+            execute_post_pipeline_with_runtime(mixed_rows, &bare, &ctx, &rt_dom_off).unwrap();
+        assert_eq!(mixed_res.rows[0]["prevalence_host_count"], json!(4));
+        assert_eq!(mixed_res.rows[0]["is_rare"], json!(true));
+        assert_eq!(mixed_res.rows[0]["prevalence_rarity"], json!("rare"));
+        assert_eq!(mixed_res.rows[1]["prevalence_host_count"], json!(7));
+        assert_eq!(mixed_res.rows[1]["is_rare"], json!(true));
+        assert_eq!(mixed_res.rows[1]["prevalence_rarity"], json!("rare"));
     }
 
     #[test]

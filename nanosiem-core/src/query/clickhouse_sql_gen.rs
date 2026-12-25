@@ -1982,7 +1982,9 @@ impl ClickHouseSqlGenerator {
             // query `with_dataset` is never called, so this arm is only reached for
             // a cross-dataset subsearch INTO logs — where `base_profile` was
             // captured from the outer query's original tenant profile above.
-            otel::Dataset::Logs => {
+            // `Deviations` is `nano/spool`-native (OCSF `.seg` rows); keep the
+            // captured tenant profile with `DEVIATIONS_COLUMNS` overlay.
+            otel::Dataset::Logs | otel::Dataset::Deviations => {
                 self.profile = self
                     .base_profile
                     .clone()

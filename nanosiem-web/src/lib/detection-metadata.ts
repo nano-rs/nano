@@ -18,6 +18,22 @@
  * event.type = "login" AND auth_result = "failure"
  */
 
+import { datasetOfQuery } from '@/lib/dataset-prefix';
+
+export const DEVIATIONS_ALERTING_DISABLED_REASON =
+  'Behavioral detection rules on dataset=deviations support Staging and Live modes in nano 2.7.3 (not Alerting) to prevent alert fatigue before baseline bake-in.';
+
+/**
+ * True when a detection rule targets `dataset=deviations` (explicitly or via a
+ * leading inline `dataset=deviations` / `dataset=deviation` query prefix).
+ */
+export function isDeviationsRule(dataset?: string | null, query?: string | null): boolean {
+  const ds = dataset?.trim().toLowerCase();
+  if (ds === 'deviations' || ds === 'deviation') return true;
+  if (query && datasetOfQuery(query) === 'deviations') return true;
+  return false;
+}
+
 export interface DetectionMetadata {
   title?: string;
   description?: string;
@@ -28,10 +44,13 @@ export interface DetectionMetadata {
   mode?: 'staging' | 'live' | 'alerting' | 'paused';
   detection_mode?: 'realtime' | 'scheduled';
   // NAN-1561: dataset this rule queries. 'logs' (default UDM/OCSF), 'spans',
-  // 'metrics', or 'risk' (NAN-1805: derived accumulated-entity-risk grain).
-  // Non-logs datasets are scheduled-only, risk included — the editor forces
-  // scheduled mode when this is set to a non-logs value.
-  dataset?: 'logs' | 'spans' | 'metrics' | 'risk';
+  // 'metrics', 'risk' (NAN-1805: derived accumulated-entity-risk grain), or
+  // 'deviations' (2.7.3: nano/spool continuous behavioral measurements).
+  // Non-logs datasets are scheduled-only — the editor forces scheduled mode
+  // when this is set to a non-logs value.
+  dataset?: 'logs' | 'spans' | 'metrics' | 'risk' | 'deviations';
+  /** Pinned baseline semantics version for `dataset: deviations` rules. */
+  baseline_version?: string;
   schedule?: string;
   lookback?: string; // e.g., "24h", "1h", "30m"
   folder?: string; // organization folder: network, identity, endpoint, cloud, stash
@@ -143,6 +162,7 @@ export function serializeDetectionMetadata(metadata: DetectionMetadata, query: s
     'mode',
     'detection_mode',
     'dataset',
+    'baseline_version',
     'schedule',
     'lookback',
     'folder',
@@ -327,14 +347,18 @@ export function validateMetadata(metadata: DetectionMetadata): string[] {
     errors.push('schedule is required when detection_mode is scheduled');
   }
 
-  // NAN-1561: dataset validation. Non-logs datasets (spans/metrics/risk) are
-  // scheduled-only — risk included (NAN-1805).
-  if (metadata.dataset && !['logs', 'spans', 'metrics', 'risk'].includes(metadata.dataset)) {
-    errors.push('dataset must be one of: logs, spans, metrics, risk');
+  // NAN-1561: dataset validation. Non-logs datasets (spans/metrics/risk/deviations) are
+  // scheduled-only — risk and deviations included.
+  if (metadata.dataset && !['logs', 'spans', 'metrics', 'risk', 'deviations'].includes(metadata.dataset)) {
+    errors.push('dataset must be one of: logs, spans, metrics, risk, deviations');
   }
 
   if (metadata.dataset && metadata.dataset !== 'logs' && metadata.detection_mode !== 'scheduled') {
-    errors.push('non-logs datasets (spans, metrics, risk) require detection_mode: scheduled');
+    errors.push('non-logs datasets (spans, metrics, risk, deviations) require detection_mode: scheduled');
+  }
+
+  if (isDeviationsRule(metadata.dataset) && metadata.mode === 'alerting') {
+    errors.push(DEVIATIONS_ALERTING_DISABLED_REASON);
   }
 
   if (metadata.lookback) {
@@ -382,4 +406,60 @@ export function formatMinutesToDuration(minutes: number): string {
     return `${minutes / 60}h`;
   }
   return `${minutes}m`;
+}
+
+/**
+ * Strip comments from an nPL query, inspect quoted field identifiers and
+ * unquoted tokens, and test whether a `dataset: deviations` rule references
+ * non-reproducible ranking fields (`rank`, `priority_score`, `deviation.rank`,
+ * or `deviation.priority_score`), which are forbidden at rule compile time.
+ */
+export function hasDisallowedDeviationRankReference(query: string): boolean {
+  if (!query) return false;
+  let stripped = '';
+  let i = 0;
+  while (i < query.length) {
+    const ch = query[i];
+    if (ch === '"' || ch === "'") {
+      const quote = ch;
+      i += 1;
+      let literal = '';
+      while (i < query.length) {
+        if (query[i] === '\\' && i + 1 < query.length) {
+          literal += query[i + 1];
+          i += 2;
+          continue;
+        }
+        if (query[i] === quote) {
+          i += 1;
+          break;
+        }
+        literal += query[i];
+        i += 1;
+      }
+      // Catch quoted field identifiers such as `| sort -"priority_score"` or
+      // `| rename "deviation.rank" as r` while ignoring prose strings like
+      // `note="top rank anomaly"`.
+      if (/^(?:deviation\.)?(?:rank|priority_score)$/i.test(literal.trim())) {
+        return true;
+      }
+      stripped += ' ';
+      continue;
+    }
+    if (ch === '/' && query[i + 1] === '/') {
+      while (i < query.length && query[i] !== '\n') i += 1;
+      stripped += ' ';
+      continue;
+    }
+    if (ch === '/' && query[i + 1] === '*') {
+      i += 2;
+      while (i < query.length && !(query[i] === '*' && query[i + 1] === '/')) i += 1;
+      if (i < query.length) i += 2;
+      stripped += ' ';
+      continue;
+    }
+    stripped += ch;
+    i += 1;
+  }
+  return /(?:^|[^\w.])(?:deviation\.)?(?:rank|priority_score)(?![\w.])/i.test(stripped);
 }

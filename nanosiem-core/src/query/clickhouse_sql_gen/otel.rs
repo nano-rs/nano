@@ -22,6 +22,15 @@ use super::escape_string;
 use crate::query::TimeRange;
 use chrono::{DateTime, Utc};
 
+/// Validation error returned when a dataset selector is unrecognized.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum DatasetError {
+    #[error(
+        "Unknown dataset '{0}'. Expected one of: logs, spans, metrics, risk, signals, deviations"
+    )]
+    UnknownDataset(String),
+}
+
 /// The query target dataset. `Logs` is the default and preserves every
 /// existing code path; `Spans`/`Metrics` point the generator at the OTLP
 /// native-storage tables (NAN-1528).
@@ -50,6 +59,11 @@ pub enum Dataset {
     /// source scope is applied INSIDE both legs as well as on the outer
     /// `source_type` column (see `ClickHouseSqlGenerator::signals_base_source`).
     Signals,
+    /// Continuous behavioral deviations (`deviations`, time column `timestamp`):
+    /// single-source deterministic baseline measurements persisted before Top-K
+    /// ranking (`nano/spool`-native `.seg` dataset). Never carries ephemeral
+    /// rank or composite priority score.
+    Deviations,
 }
 
 impl Default for Dataset {
@@ -89,24 +103,33 @@ impl MetricRollup {
 }
 
 impl Dataset {
-    /// Parse a `from=` selector value. Unknown / empty → `Logs` (the selector is
-    /// an additive override, never a hard error — a malformed value must not
-    /// break an otherwise-valid search).
-    pub fn from_selector(s: &str) -> Self {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "spans" | "span" | "traces" | "trace" => Dataset::Spans,
-            "metrics" | "metric" => Dataset::Metrics,
-            "risk" => Dataset::Risk,
-            "signals" | "signal" => Dataset::Signals,
-            _ => Dataset::Logs,
+    /// Parse a dataset selector value. Empty / whitespace-only selects the
+    /// default [`Dataset::Logs`]; any unrecognized non-empty value returns
+    /// [`DatasetError::UnknownDataset`] rather than silently falling back to
+    /// `Logs`.
+    pub fn from_selector(s: &str) -> Result<Self, DatasetError> {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            return Ok(Dataset::Logs);
+        }
+        Self::from_selector_strict(trimmed).ok_or_else(|| {
+            DatasetError::UnknownDataset(trimmed.chars().take(64).collect())
+        })
+    }
+
+    /// Parse an optional dataset selector (`None` or empty → `Ok(Dataset::Logs)`,
+    /// unknown non-empty name → `Err(DatasetError::UnknownDataset)`).
+    pub fn parse_optional(opt: Option<&str>) -> Result<Self, DatasetError> {
+        match opt {
+            None => Ok(Dataset::Logs),
+            Some(s) => Self::from_selector(s),
         }
     }
 
-    /// Strict variant of [`from_selector`](Self::from_selector): `None` for any
-    /// value that isn't a recognized selector instead of the lenient `Logs`
-    /// fallback. The subsearch-bracket `dataset=<name>` parser (NAN-1562) uses
-    /// this so a typo like `dataset=spanz` is a parse error rather than silently
-    /// resolving to the logs table (which would scan the wrong dataset).
+    /// Strict variant of [`from_selector`](Self::from_selector): `None` for
+    /// empty strings or any value that isn't a recognized selector. Used by
+    /// the subsearch-bracket `dataset=<name>` parser (NAN-1562) where an empty
+    /// selector is also invalid.
     pub fn from_selector_strict(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "logs" | "log" => Some(Dataset::Logs),
@@ -114,6 +137,7 @@ impl Dataset {
             "metrics" | "metric" => Some(Dataset::Metrics),
             "risk" => Some(Dataset::Risk),
             "signals" | "signal" => Some(Dataset::Signals),
+            "deviations" | "deviation" => Some(Dataset::Deviations),
             _ => None,
         }
     }
@@ -133,20 +157,33 @@ impl Dataset {
             // NAN-5612: the real-time half of the derived detections source;
             // `with_dataset(Signals)` builds the full union, never this literal.
             Dataset::Signals => "signals",
+            Dataset::Deviations => "deviations",
         }
     }
 
-    /// The primary time column for this dataset — `timestamp` for logs/metrics,
-    /// `start_time` for spans (OTLP span start), and the entity's
-    /// `last_finding_at` for the derived risk grain (its only time-typed
-    /// column; used for the default ORDER BY — the risk windows themselves are
-    /// fixed trailing windows the picker does not reshape).
+    /// The primary time column for this dataset — `timestamp` for
+    /// logs/metrics/signals/deviations, `start_time` for spans (OTLP span
+    /// start), and the entity's `last_finding_at` for the derived risk grain
+    /// (its only time-typed column; used for the default ORDER BY — the risk
+    /// windows themselves are fixed trailing windows the picker does not reshape).
     pub fn time_column(self) -> &'static str {
         match self {
-            Dataset::Logs | Dataset::Metrics | Dataset::Signals => "timestamp",
+            Dataset::Logs | Dataset::Metrics | Dataset::Signals | Dataset::Deviations => {
+                "timestamp"
+            }
             Dataset::Spans => "start_time",
             Dataset::Risk => "last_finding_at",
         }
+    }
+}
+
+impl std::str::FromStr for Dataset {
+    type Err = DatasetError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::from_selector_strict(s).ok_or_else(|| {
+            DatasetError::UnknownDataset(s.trim().chars().take(64).collect())
+        })
     }
 }
 
@@ -264,6 +301,13 @@ pub const SIGNALS_COLUMNS: &[&str] = &[
 /// coerce to numbers).
 pub const SIGNALS_NUMERIC_COLUMNS: &[&str] = &["risk_score"];
 
+/// Deterministic behavioral measurement columns on the `deviations` dataset
+/// (`class_uid = 2099`), aligned 1:1 with [`crate::schema::deviations`] (`deviation.*`).
+/// Explicitly excludes ephemeral ranking fields (`rank`, `priority_score`,
+/// `deviation.rank`, `deviation.priority_score`) so detection rules over
+/// `dataset=deviations` only reference reproducible facts.
+pub use crate::schema::{DEVIATIONS_COLUMNS, DEVIATIONS_NUMERIC_COLUMNS};
+
 impl Dataset {
     /// The set of promoted columns referenceable directly in nPL for this
     /// dataset (NAN-1534). Empty for [`Dataset::Logs`] — logs field resolution is
@@ -278,6 +322,7 @@ impl Dataset {
             Dataset::Metrics => METRIC_COLUMNS,
             Dataset::Risk => RISK_COLUMNS,
             Dataset::Signals => SIGNALS_COLUMNS,
+            Dataset::Deviations => DEVIATIONS_COLUMNS,
         }
     }
 
@@ -289,6 +334,7 @@ impl Dataset {
             Dataset::Spans | Dataset::Metrics => OTEL_NUMERIC_COLUMNS,
             Dataset::Risk => RISK_NUMERIC_COLUMNS,
             Dataset::Signals => SIGNALS_NUMERIC_COLUMNS,
+            Dataset::Deviations => DEVIATIONS_NUMERIC_COLUMNS,
         }
     }
 
@@ -301,16 +347,18 @@ impl Dataset {
             Dataset::Metrics => "metrics",
             Dataset::Risk => "risk",
             Dataset::Signals => "signals",
+            Dataset::Deviations => "deviations",
         }
     }
 
     /// Does a scan of this dataset read rows that carry a per-row
     /// `source_type` the per-source RBAC gate can bind to? `Logs` (the event
-    /// tables) and `Signals` (every detection carries its matched event's
-    /// source) do; the OTLP tables and the derived risk grain do not, so the
-    /// injected gate is stripped there (see `strip_injected_audit_gate`).
+    /// tables), `Signals` (every detection carries its matched event's source),
+    /// and `Deviations` (single-source per deviation row) do; the OTLP tables
+    /// and the derived risk grain do not, so the injected gate is stripped
+    /// there (see `strip_injected_audit_gate`).
     pub fn is_source_scoped(self) -> bool {
-        matches!(self, Dataset::Logs | Dataset::Signals)
+        matches!(self, Dataset::Logs | Dataset::Signals | Dataset::Deviations)
     }
 }
 

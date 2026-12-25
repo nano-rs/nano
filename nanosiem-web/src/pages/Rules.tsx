@@ -7,7 +7,7 @@
 // under a legacy export until a sunset PR).
 
 import { Term } from '@/components/ui/term';
-import { InfoTip } from '@/components/ui/info-tip';
+import { MetaRow, PageHeader } from '@/components/ui/page-header';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { AlertTriangle, Plus, RefreshCw, Search as SearchIcon, Database, ShieldAlert, History, X } from 'lucide-react';
@@ -30,7 +30,7 @@ import { api } from '@/lib/api';
 import type { DailyStat, DetectionRule } from '@/lib/api/types';
 import { ConfirmDialog } from '@/components/ui/confirm-dialog';
 
-import { BANDS, bandOf, buildRuleView, ruleHasTactic, type BandId, type SeverityKey } from '@/components/rules/helpers';
+import { BANDS, TACTIC_CHIPS, bandOf, buildRuleView, ruleHasTactic, tacticLabel, type BandId, type SeverityKey } from '@/components/rules/helpers';
 import { RulesOverview } from '@/components/rules/RulesOverview';
 import { SegmentedSev, FilterSelect, TacticChips } from '@/components/rules/RulesToolbarChips';
 import { RuleRow, Chk } from '@/components/rules/RuleRow';
@@ -58,6 +58,36 @@ type SevFilter = 'all' | SeverityKey;
 type ModeFilter = 'all' | 'scheduled' | 'real-time';
 type StatusFilter = 'all' | 'live' | 'staging' | 'disabled';
 
+const VALID_SEV = new Set<SevFilter>(['all', 'critical', 'high', 'medium', 'low', 'info']);
+const VALID_MODE = new Set<ModeFilter>(['all', 'scheduled', 'real-time']);
+const VALID_STATUS = new Set<StatusFilter>(['all', 'live', 'staging', 'disabled']);
+
+function parseSevParam(raw: string | null): SevFilter {
+  if (!raw) return 'all';
+  const norm = raw.trim().toLowerCase() as SevFilter;
+  return VALID_SEV.has(norm) ? norm : 'all';
+}
+
+function parseModeParam(raw: string | null): ModeFilter {
+  if (!raw) return 'all';
+  const norm = raw.trim().toLowerCase() as ModeFilter;
+  return VALID_MODE.has(norm) ? norm : 'all';
+}
+
+function parseStatusParam(raw: string | null): StatusFilter {
+  if (!raw) return 'all';
+  const norm = raw.trim().toLowerCase() as StatusFilter;
+  return VALID_STATUS.has(norm) ? norm : 'all';
+}
+
+function parseTacticParam(raw: string | null): string {
+  const trimmed = raw?.trim();
+  if (!trimmed) return 'All tactics';
+  const normalized = tacticLabel(trimmed);
+  const canonical = TACTIC_CHIPS.find((c) => c.toLowerCase() === normalized.toLowerCase());
+  return canonical ?? normalized;
+}
+
 export function Rules() {
   useDocumentTitle('Rules');
   const navigate = useNavigate();
@@ -81,13 +111,65 @@ export function Rules() {
     hasPermission('melod:chat') &&
     hasPermission('melod:detection');
   // `?ids=a,b` narrows the list to specific rules (pivt opens it this way
-  // after creating candidates in staging).
+  // after creating candidates in staging). All interactive filters also sync
+  // into URL searchParams so filtered views survive reload and link sharing.
   const [searchParams, setSearchParams] = useSearchParams();
   const idFilter = useMemo(() => {
     const raw = searchParams.get('ids');
     const ids = raw ? raw.split(',').map((v) => v.trim()).filter(Boolean) : [];
     return ids.length ? new Set(ids) : null;
   }, [searchParams]);
+  const sev = useMemo(() => parseSevParam(searchParams.get('sev')), [searchParams]);
+  const mode = useMemo(() => parseModeParam(searchParams.get('mode')), [searchParams]);
+  const status = useMemo(() => parseStatusParam(searchParams.get('status')), [searchParams]);
+  const tactic = useMemo(() => parseTacticParam(searchParams.get('tactic')), [searchParams]);
+  const query = searchParams.get('q') ?? '';
+
+  const updateFilterParams = useCallback(
+    (patch: {
+      sev?: SevFilter;
+      mode?: ModeFilter;
+      status?: StatusFilter;
+      tactic?: string;
+      q?: string;
+    }) => {
+      setSearchParams(
+        (prev) => {
+          const next = new URLSearchParams(prev);
+          if (patch.sev !== undefined) {
+            if (patch.sev === 'all') next.delete('sev');
+            else next.set('sev', patch.sev);
+          }
+          if (patch.mode !== undefined) {
+            if (patch.mode === 'all') next.delete('mode');
+            else next.set('mode', patch.mode);
+          }
+          if (patch.status !== undefined) {
+            if (patch.status === 'all') next.delete('status');
+            else next.set('status', patch.status);
+          }
+          if (patch.tactic !== undefined) {
+            if (!patch.tactic || patch.tactic === 'All tactics') next.delete('tactic');
+            else next.set('tactic', patch.tactic);
+          }
+          if (patch.q !== undefined) {
+            if (patch.q === '') next.delete('q');
+            else next.set('q', patch.q);
+          }
+          return next;
+        },
+        { replace: true },
+      );
+    },
+    [setSearchParams],
+  );
+
+  const setSev = useCallback((v: SevFilter) => updateFilterParams({ sev: v }), [updateFilterParams]);
+  const setMode = useCallback((v: ModeFilter) => updateFilterParams({ mode: v }), [updateFilterParams]);
+  const setStatus = useCallback((v: StatusFilter) => updateFilterParams({ status: v }), [updateFilterParams]);
+  const setTactic = useCallback((v: string) => updateFilterParams({ tactic: v }), [updateFilterParams]);
+  const setQuery = useCallback((v: string) => updateFilterParams({ q: v }), [updateFilterParams]);
+
   const clearIdFilter = useCallback(() => {
     setSearchParams((prev) => {
       const next = new URLSearchParams(prev);
@@ -106,11 +188,6 @@ export function Rules() {
   const { data: fleetHealth } = useFleetHealth();
   const { data: schedulingLag } = useSchedulingLag();
 
-  const [sev, setSev] = useState<SevFilter>('all');
-  const [mode, setMode] = useState<ModeFilter>('all');
-  const [status, setStatus] = useState<StatusFilter>('all');
-  const [tactic, setTactic] = useState<string>('All tactics');
-  const [query, setQuery] = useState('');
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [openBands, setOpenBands] = useState<Record<BandId, boolean>>(() => {
     const m: Record<string, boolean> = {};
@@ -118,11 +195,17 @@ export function Rules() {
     return m as Record<BandId, boolean>;
   });
   // A pivt-filtered list (`?ids=`) is usually fresh staging rules, a band
-  // that starts collapsed: open every band so they are visible.
+  // that starts collapsed: open every band so they are visible. Likewise open
+  // Staging / Disabled automatically when filtered specifically to them.
   useEffect(() => {
-    if (!idFilter) return;
-    setOpenBands(Object.fromEntries(BANDS.map((b) => [b.id, true])) as Record<BandId, boolean>);
-  }, [idFilter]);
+    if (idFilter) {
+      setOpenBands(Object.fromEntries(BANDS.map((b) => [b.id, true])) as Record<BandId, boolean>);
+      return;
+    }
+    if (status === 'staging' || status === 'disabled') {
+      setOpenBands((prev) => (prev[status] ? prev : { ...prev, [status]: true }));
+    }
+  }, [idFilter, status]);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [bulkUpdating, setBulkUpdating] = useState(false);
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
@@ -234,7 +317,7 @@ export function Rules() {
       if (result.failed.length > 0) parts.push(`${result.failed.length} failed`);
       toast({
         title: 'Bulk update complete',
-        description: parts.join(' · '),
+        description: parts.join(', '),
         variant: result.failed.length > 0 ? 'destructive' : 'default',
       });
       setSelected(new Set());
@@ -259,7 +342,7 @@ export function Rules() {
       if (failed > 0) parts.push(`${failed} failed`);
       toast({
         title: failed > 0 ? 'Delete partial' : 'Deleted',
-        description: parts.join(' · '),
+        description: parts.join(', '),
         variant: failed > 0 ? 'destructive' : 'default',
       });
       if (!deleteTarget) setSelected(new Set());
@@ -290,8 +373,18 @@ export function Rules() {
     setDeleteConfirmOpen(true);
   };
 
-  const firingCount = rules.filter((r) => bandOf(r, now) === 'firing').length;
-  const needReview = silentCount;
+  const firingCount = useMemo(() => rules.filter((r) => bandOf(r, now) === 'firing').length, [rules, now]);
+  const liveCount = useMemo(
+    () => rules.filter((r) => r.mode === 'live' || r.mode === 'alerting').length,
+    [rules],
+  );
+  const hasActiveFilters =
+    Boolean(idFilter) ||
+    sev !== 'all' ||
+    mode !== 'all' ||
+    status !== 'all' ||
+    tactic !== 'All tactics' ||
+    query.trim() !== '';
 
   // NAN-5592: what pivt knows and may do here (the rules on screen, the
   // filters, the open or selected rule). Lifecycle actions run as the analyst,
@@ -323,14 +416,16 @@ export function Rules() {
           ],
         }),
         run: async (p) => {
-          if (p.severity) setSev(p.severity);
-          if (p.status) setStatus(p.status);
-          if (p.name !== undefined) setQuery(p.name);
+          updateFilterParams({
+            ...(p.severity !== undefined ? { sev: p.severity } : {}),
+            ...(p.status !== undefined ? { status: p.status } : {}),
+            ...(p.name !== undefined ? { q: p.name } : {}),
+          });
           return { summary: 'Filtered' };
         },
       }),
     ],
-    [filtered, focusedRuleId, refetch, sev, status, query],
+    [filtered, focusedRuleId, refetch, sev, status, query, updateFilterParams],
   );
   const focusedRule = focusedRuleId ? rules.find((r) => r.id === focusedRuleId) : undefined;
   usePivtPage({
@@ -340,7 +435,7 @@ export function Rules() {
       title: 'Detection rules',
       facts: [
         { label: 'showing', value: `${filtered.length} of ${rules.length}` },
-        { label: 'filters', value: `${sev} · ${status} · ${mode} · ${tactic}${query ? ` · "${query}"` : ''}` },
+        { label: 'filters', value: [sev, status, mode, tactic, query ? `"${query}"` : ''].filter(Boolean).join(', ') },
         { label: 'firing', value: String(firingCount) },
         ...(focusedRule ? [{ label: 'open', value: focusedRule.name }] : []),
       ],
@@ -359,74 +454,75 @@ export function Rules() {
 
   return (
     <div
-      className="relative flex flex-col gap-3"
+      className="relative flex flex-col gap-2.5"
       style={{ containerType: 'inline-size' }}
     >
-      {/* Page header */}
-      <div className="flex items-end justify-between gap-2">
-        <div className="min-w-0">
-          <h1 className="text-[20px] font-semibold text-foreground tracking-[-0.01em] leading-none">
-            Detection Rules
-          </h1>
-          <p className="text-[12px] text-muted-foreground mt-1.5 leading-none truncate">
-            {rules.length} total
-            <span className="text-muted-foreground/60 mx-1.5">·</span>
-            <span className="text-foreground">{firingCount} firing now</span>
-            <span className="text-muted-foreground/60 mx-1.5">·</span>
-            <span className="text-warning">{needReview} need review</span>
-            <InfoTip label="About need review" variant="inline">
-              Rules that need review are silent: they are running but have not matched anything in over 30 days, or ever.
-            </InfoTip>
-          </p>
-        </div>
-        <div className="flex items-center gap-2 shrink-0">
-          {canViewRepositories && (
-            <Link
-              to="/rules/repositories"
-              className="h-8 px-2.5 rounded-md border border-border text-[11.5px] text-foreground hover:bg-foreground/5 flex items-center gap-1.5 @max-[900px]:hidden"
-            >
-              <Database className="w-3.5 h-3.5" strokeWidth={2} />
-              {/* NAN-957: label matches destination page title "Rule repositories". */}
-              Repositories
-            </Link>
-          )}
-          {canCreate && (
-            <Link
-              to="/rules/retro-hunt/new"
-              className="h-8 px-2.5 rounded-md border border-border text-[11.5px] text-foreground hover:bg-foreground/5 flex items-center gap-1.5 @max-[900px]:hidden"
-            >
-              <History className="w-3.5 h-3.5" strokeWidth={2} />
-              Retro-hunt
-            </Link>
-          )}
-          {canDraftWithPivt && (
-            <button
-              type="button"
-              onClick={() => openPivtPanel('@detection ')}
-              className="h-8 px-2.5 rounded-md border border-border text-[11.5px] text-foreground hover:bg-foreground/5 flex items-center gap-1.5"
-            >
-              Draft with pivt
-            </button>
-          )}
-          {canCreate && (
-            <Link
-              to="/rules/editor/new"
-              className="h-8 px-3 rounded-md bg-primary text-[var(--brand-ink)] hover:bg-primary/90 text-[11.5px] font-medium flex items-center gap-1.5"
-            >
-              <Plus className="w-3.5 h-3.5" strokeWidth={2.5} />
-              New rule
-            </Link>
-          )}
-        </div>
-      </div>
+      {/* Page header — fleet totals only; actionable counts live once in RulesOverview */}
+      <PageHeader
+        title="Detection Rules"
+        description="Manage scheduled and real-time OCSF detection rules across staging, live, and alerting modes."
+        meta={
+          <MetaRow
+            items={[
+              <span key="live">
+                <span className="font-mono tabular-nums text-foreground">{liveCount}</span> live
+              </span>,
+              <span key="total">
+                <span className="font-mono tabular-nums text-foreground">{rules.length}</span> total
+              </span>,
+            ]}
+          />
+        }
+        actions={
+          <>
+            {canViewRepositories && (
+              <Link
+                to="/rules/repositories"
+                className="h-8 px-2.5 rounded-md border border-border text-[11.5px] text-foreground hover:bg-foreground/5 flex items-center gap-1.5 @max-[900px]:hidden"
+              >
+                <Database className="w-3.5 h-3.5" strokeWidth={1.5} />
+                {/* NAN-957: label matches destination page title "Rule repositories". */}
+                Repositories
+              </Link>
+            )}
+            {canCreate && (
+              <Link
+                to="/rules/retro-hunt/new"
+                className="h-8 px-2.5 rounded-md border border-border text-[11.5px] text-foreground hover:bg-foreground/5 flex items-center gap-1.5 @max-[900px]:hidden"
+              >
+                <History className="w-3.5 h-3.5" strokeWidth={1.5} />
+                Retro-hunt
+              </Link>
+            )}
+            {canDraftWithPivt && (
+              <button
+                type="button"
+                onClick={() => openPivtPanel('@detection ')}
+                className="h-8 px-2.5 rounded-md border border-border text-[11.5px] text-foreground hover:bg-foreground/5 flex items-center gap-1.5"
+              >
+                Draft with pivt
+              </button>
+            )}
+            {canCreate && (
+              <Link
+                to="/rules/editor/new"
+                className="h-8 px-3 rounded-md bg-primary text-[var(--brand-ink)] hover:bg-primary/90 text-[11.5px] font-medium flex items-center gap-1.5"
+              >
+                <Plus className="w-3.5 h-3.5" strokeWidth={1.5} />
+                New rule
+              </Link>
+            )}
+          </>
+        }
+      />
 
-      {/* Overview strip */}
+      {/* 4-cell overview strip — detection fleet dot matrix, 24h velocity bars, silent review, fleet health */}
       <RulesOverview
         rules={rules}
         silentCount={silentCount}
         alerts24h={alertCounts?.total ?? 0}
-        velocity={alertVelocity}
         fleetHealth={fleetHealth}
+        velocity={alertVelocity}
         schedulingLag={schedulingLag}
         onReviewSilent={() => navigate('/rules/tuning?tab=silent')}
       />
@@ -488,24 +584,26 @@ export function Rules() {
           </span>
         )}
         <div className="flex-1 @max-[900px]:hidden" />
-        <span className="font-mono text-[10.5px] text-muted-foreground tabular-nums ml-auto">
-          {filtered.length} of {rules.length}
-        </span>
+        {hasActiveFilters && (
+          <span className="font-mono text-[11px] text-muted-foreground tabular-nums ml-auto">
+            {filtered.length} of {rules.length}
+          </span>
+        )}
         <button
           type="button"
           onClick={refresh}
           disabled={loading}
-          className="h-8 w-8 rounded-md border border-border text-muted-foreground hover:bg-foreground/5 hover:text-foreground flex items-center justify-center shrink-0 disabled:opacity-50"
+          className={`h-8 w-8 rounded-md border border-border text-muted-foreground hover:bg-foreground/5 hover:text-foreground flex items-center justify-center shrink-0 disabled:opacity-50 ${hasActiveFilters ? '' : 'ml-auto'}`}
           title="Refresh"
           aria-label="Refresh"
         >
-          <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} strokeWidth={2} />
+          <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} strokeWidth={1.5} />
         </button>
       </div>
 
       {/* Sectioned table */}
       <div
-        className="rounded-lg border border-border bg-card overflow-hidden"
+        className="rounded-md border border-border bg-card overflow-hidden"
         style={{ containerType: 'inline-size' }}
       >
         <table className="w-full border-collapse" style={{ tableLayout: 'fixed' }}>
@@ -536,25 +634,25 @@ export function Rules() {
                 )}
               </th>
               <th className="h-8" />
-              <th className="h-8 px-2 text-right font-mono text-[9.5px] uppercase tracking-[0.12em] text-muted-foreground font-semibold">
+              <th className="h-8 px-2 text-right text-[11px] font-medium text-muted-foreground">
                 24h
               </th>
-              <th className="h-8 px-0 text-left font-mono text-[9.5px] uppercase tracking-[0.12em] text-muted-foreground font-semibold">
+              <th className="h-8 px-0 text-left text-[11px] font-medium text-muted-foreground">
                 Rule
               </th>
-              <th className="h-8 px-0 text-left font-mono text-[9.5px] uppercase tracking-[0.12em] text-muted-foreground font-semibold @max-[820px]:hidden">
+              <th className="h-8 px-0 text-left text-[11px] font-medium text-muted-foreground @max-[820px]:hidden">
                 Last 28 days
               </th>
-              <th className="h-8 px-0 text-left font-mono text-[9.5px] uppercase tracking-[0.12em] text-muted-foreground font-semibold @max-[1100px]:hidden">
+              <th className="h-8 px-0 text-left text-[11px] font-medium text-muted-foreground @max-[1100px]:hidden">
                 Last match
               </th>
-              <th className="h-8 px-0 text-left font-mono text-[9.5px] uppercase tracking-[0.12em] text-muted-foreground font-semibold">
+              <th className="h-8 px-0 text-left text-[11px] font-medium text-muted-foreground">
                 <Term id="rule-severity">Severity</Term>
               </th>
-              <th className="h-8 px-0 text-left font-mono text-[9.5px] uppercase tracking-[0.12em] text-muted-foreground font-semibold @max-[960px]:hidden">
+              <th className="h-8 px-0 text-left text-[11px] font-medium text-muted-foreground @max-[960px]:hidden">
                 <Term id="rule-mode">Mode</Term>
               </th>
-              <th className="h-8 px-0 text-left font-mono text-[9.5px] uppercase tracking-[0.12em] text-muted-foreground font-semibold">
+              <th className="h-8 px-0 text-left text-[11px] font-medium text-muted-foreground">
                 Status
               </th>
               <th className="h-8" />
@@ -621,19 +719,21 @@ export function Rules() {
         </table>
       </div>
 
-      {/* Footer note */}
-      <div className="h-6 flex items-center font-mono text-[10px] text-muted-foreground tabular-nums">
-        Showing {filtered.length} of {rules.length} rules
-        <span className="flex-1" />
-        <span className="text-muted-foreground">
-          <kbd className="font-mono">/</kbd> search
-          {canCreate && (
-            <>
-              {' · '}
-              <kbd className="font-mono">C</kbd> create new
-            </>
-          )}
-        </span>
+      {/* Footer shortcuts */}
+      <div className="h-6 flex items-center justify-end text-[11px] text-muted-foreground">
+        <MetaRow
+          className="gap-x-3 text-[10.5px]"
+          items={[
+            <span key="search">
+              <kbd className="font-mono">/</kbd> search
+            </span>,
+            canCreate ? (
+              <span key="create">
+                <kbd className="font-mono">C</kbd> create new
+              </span>
+            ) : null,
+          ]}
+        />
       </div>
 
       {/* Bulk action bar */}

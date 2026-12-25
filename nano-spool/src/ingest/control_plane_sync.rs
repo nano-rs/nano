@@ -1384,9 +1384,11 @@ impl IngestControlPlaneSyncer {
                 let _ = self.ack_pending_gdpr_jobs_once().await?;
                 Ok(())
             }
-            "dynamic_tokens" | "tier0_rules" | "pipelines" | "forge_profiles" => {
-                self.hydrate_control_state_domains().await
-            }
+            "dynamic_tokens"
+            | "tier0_rules"
+            | "pipelines"
+            | "forge_profiles"
+            | "baseline_definitions" => self.hydrate_control_state_domains().await,
             "pause" => self.hydrate_pause_gate().await,
             "timezones" => self.hydrate_source_timezones().await,
             "forged_parsers" => self.hydrate_forged_parsers().await,
@@ -1473,6 +1475,77 @@ impl IngestControlPlaneSyncer {
                         .await
                         .context("join tier0 hot_swap worker")?
                         .context("apply tier0_rules from PG")?;
+                }
+                "baseline_definitions" => {
+                    // P1-21: Isolate `baseline_definitions` hydration completely so a corrupt or
+                    // future-schema snapshot NEVER blocks `dynamic_tokens`, `tier0_rules`,
+                    // `pipelines`, or `forge_profiles`! Uses lenient per-definition compilation
+                    // (skipping individual invalid/future definitions with `tracing::warn!`) and
+                    // catches any top-level error without advancing `domain_versions`.
+                    if let Some(ledger) = self.cfg.flusher.behavior_ledger() {
+                        let cs_dir = self
+                            .cfg
+                            .auto_parsers_dir
+                            .as_ref()
+                            .and_then(|p| p.parent())
+                            .map(crate::ingest::server::control_state_dir_for_data_dir);
+                        let hydrate_res = tokio::task::spawn_blocking(move || -> Result<()> {
+                            let (compiled, report) =
+                                crate::storage::behavior_definitions::CompiledBaselineDefinitions::compile_lenient_from_json_value(
+                                    payload_json,
+                                )
+                                .map_err(|e| {
+                                    anyhow::anyhow!(
+                                        "decode nanostore_control_state.baseline_definitions: {e}"
+                                    )
+                                })?;
+                            let report =
+                                ledger.replace_baseline_definitions_compiled(compiled, report);
+                            if !report.rejected_definitions.is_empty() {
+                                tracing::warn!(
+                                    revision = report.revision,
+                                    active_definitions = report.active_definitions,
+                                    rejected_count = report.rejected_definitions.len(),
+                                    "Hydrated baseline_definitions from PG with skipped invalid/future definitions"
+                                );
+                            }
+                            if !report.stale_ignored {
+                                if let Some(ref dir) = cs_dir {
+                                    if let Err(err) =
+                                        crate::ingest::server::persist_baseline_definitions_atomic(
+                                            dir,
+                                            &ledger.current_baseline_definitions_payload(),
+                                        )
+                                    {
+                                        tracing::warn!(
+                                            dir = %dir.display(),
+                                            revision = report.revision,
+                                            error = %err,
+                                            "Failed persisting baseline_definitions from PG control state"
+                                        );
+                                    }
+                                }
+                            }
+                            Ok(())
+                        })
+                        .await
+                        .map_err(|e| anyhow::anyhow!("join baseline_definitions hydration worker: {e}"))
+                        .and_then(|r| r);
+                        if let Err(err) = hydrate_res {
+                            tracing::error!(
+                                version,
+                                error = %err,
+                                "Failed hydrating baseline_definitions from PG control state; preserving previous definitions, not advancing version, and continuing remaining control-plane domains"
+                            );
+                            continue;
+                        }
+                    } else {
+                        tracing::debug!(
+                            version,
+                            "Skipping baseline_definitions PG hydration: no BehaviorLedgerHandle attached to flusher (will retry once attached)"
+                        );
+                        continue;
+                    }
                 }
                 "pipelines" => {
                     let parsed: ControlStatePipelinesPayload = serde_json::from_value(payload_json)
@@ -1758,10 +1831,11 @@ impl IngestControlPlaneSyncer {
             return Ok(());
         }
 
-        let rows_with_ext = sqlx::query(
+        let rows_with_v438 = sqlx::query(
             "SELECT tenant_id, name, canonical_name, current_revision, status, yaml_body,
                     fingerprint, fingerprints, source_hint,
-                    COALESCE(is_builtin_override, FALSE) AS is_builtin_override
+                    COALESCE(is_builtin_override, FALSE) AS is_builtin_override,
+                    COALESCE(allow_raw_vrl, FALSE) AS allow_raw_vrl
                FROM forged_parsers
               WHERE status IN ('active', 'disabled')
               ORDER BY tenant_id ASC, name ASC",
@@ -1769,13 +1843,15 @@ impl IngestControlPlaneSyncer {
         .fetch_all(&self.cfg.pg_pool)
         .await;
 
-        let (rows, has_ext_cols) = match rows_with_ext {
-            Ok(r) => (r, true),
+        let (rows, has_ext_cols, has_allow_raw_col) = match rows_with_v438 {
+            Ok(r) => (r, true, true),
             Err(err) if is_undefined_column(&err) => {
-                // N-1 rolling-upgrade tolerance before migration 426 adds `canonical_name` and `fingerprints`.
+                // N-1 rolling-upgrade tolerance before migration 438 adds `allow_raw_vrl`
+                // (or before migration 426 adds `canonical_name` and `fingerprints`).
                 match sqlx::query(
-                    "SELECT tenant_id, name, current_revision, status, yaml_body, fingerprint,
-                            source_hint, COALESCE(is_builtin_override, FALSE) AS is_builtin_override
+                    "SELECT tenant_id, name, canonical_name, current_revision, status, yaml_body,
+                            fingerprint, fingerprints, source_hint,
+                            COALESCE(is_builtin_override, FALSE) AS is_builtin_override
                        FROM forged_parsers
                       WHERE status IN ('active', 'disabled')
                       ORDER BY tenant_id ASC, name ASC",
@@ -1783,12 +1859,30 @@ impl IngestControlPlaneSyncer {
                 .fetch_all(&self.cfg.pg_pool)
                 .await
                 {
-                    Ok(r) => (r, false),
-                    Err(err2) if is_undefined_table(&err2) || is_undefined_column(&err2) => {
-                        return Ok(());
+                    Ok(r) => (r, true, false),
+                    Err(err_v426) if is_undefined_column(&err_v426) => {
+                        match sqlx::query(
+                            "SELECT tenant_id, name, current_revision, status, yaml_body, fingerprint,
+                                    source_hint, COALESCE(is_builtin_override, FALSE) AS is_builtin_override
+                               FROM forged_parsers
+                              WHERE status IN ('active', 'disabled')
+                              ORDER BY tenant_id ASC, name ASC",
+                        )
+                        .fetch_all(&self.cfg.pg_pool)
+                        .await
+                        {
+                            Ok(r) => (r, false, false),
+                            Err(err2) if is_undefined_table(&err2) || is_undefined_column(&err2) => {
+                                return Ok(());
+                            }
+                            Err(err2) => {
+                                return Err(err2).context("read forged_parsers from PostgreSQL");
+                            }
+                        }
                     }
-                    Err(err2) => {
-                        return Err(err2).context("read forged_parsers from PostgreSQL");
+                    Err(err_v426) if is_undefined_table(&err_v426) => return Ok(()),
+                    Err(err_v426) => {
+                        return Err(err_v426).context("read forged_parsers from PostgreSQL");
                     }
                 }
             }
@@ -1808,6 +1902,7 @@ impl IngestControlPlaneSyncer {
             fingerprints: Vec<String>,
             source_hint: Option<String>,
             is_builtin_override: bool,
+            allow_raw_vrl: bool,
         }
 
         let mut desired: HashMap<(String, String), PgForgedRow> = HashMap::new();
@@ -1868,10 +1963,19 @@ impl IngestControlPlaneSyncer {
             let fingerprints: Vec<String> = fp_set.into_iter().take(64).collect();
             let source_hint: Option<String> = row.try_get("source_hint").ok().flatten();
             let is_builtin_override: bool = row.try_get("is_builtin_override").unwrap_or(false);
+            let allow_raw_vrl: bool = if has_allow_raw_col {
+                row.try_get("allow_raw_vrl").unwrap_or(false)
+            } else {
+                false
+            };
             let yaml_sha256 = sha256_hex(yaml_body.as_bytes());
             let fps_joined = fingerprints.join(",");
             let fps_sha256 = sha256_hex(fps_joined.as_bytes());
-            let combined_sig = format!("{yaml_sha256}:{fps_sha256}");
+            let combined_sig = if allow_raw_vrl {
+                format!("{yaml_sha256}:{fps_sha256}:raw")
+            } else {
+                format!("{yaml_sha256}:{fps_sha256}")
+            };
             let key = canonical_forged_parser_key(&tenant_id, &canonical_name);
             let norm_tenant = key.0.clone();
             if let Some(existing) = desired.get(&key) {
@@ -1915,6 +2019,7 @@ impl IngestControlPlaneSyncer {
                     fingerprints,
                     source_hint,
                     is_builtin_override,
+                    allow_raw_vrl,
                 },
             );
         }
@@ -1936,6 +2041,7 @@ impl IngestControlPlaneSyncer {
                     item.fingerprints.clone(),
                     item.source_hint.clone(),
                     item.is_builtin_override,
+                    item.allow_raw_vrl,
                 ));
             }
         }
@@ -1963,6 +2069,7 @@ impl IngestControlPlaneSyncer {
             revision: i64,
             yaml_body: String,
             fingerprints: Vec<String>,
+            allow_raw_vrl: bool,
         }
         let mut rejected_hist_candidates: HashMap<(String, String), Vec<HistRevCandidate>> =
             HashMap::new();
@@ -1971,8 +2078,9 @@ impl IngestControlPlaneSyncer {
                                 raw_name: String,
                                 canonical_name: String,
                                 current_rev: i64| async move {
-            let ext_res = sqlx::query(
-                "SELECT revision, yaml_body, fingerprints \
+            let v438_res = sqlx::query(
+                "SELECT revision, yaml_body, fingerprints, \
+                        COALESCE(allow_raw_vrl, FALSE) AS allow_raw_vrl \
                    FROM forged_parser_revisions \
                   WHERE lower(tenant_id) = lower($1) \
                     AND (parser_name = $2 OR parser_name = $3) \
@@ -1986,11 +2094,11 @@ impl IngestControlPlaneSyncer {
             .bind(i32::try_from(current_rev).unwrap_or(i32::MAX))
             .fetch_all(&pool)
             .await;
-            let (rows, has_fps) = match ext_res {
-                Ok(r) => (r, true),
+            let (rows, has_fps, has_raw) = match v438_res {
+                Ok(r) => (r, true, true),
                 Err(err) if is_undefined_column(&err) => {
                     match sqlx::query(
-                        "SELECT revision, yaml_body \
+                        "SELECT revision, yaml_body, fingerprints \
                            FROM forged_parser_revisions \
                           WHERE lower(tenant_id) = lower($1) \
                             AND (parser_name = $2 OR parser_name = $3) \
@@ -2005,9 +2113,31 @@ impl IngestControlPlaneSyncer {
                     .fetch_all(&pool)
                     .await
                     {
-                        Ok(r) => (r, false),
-                        Err(e2) if is_undefined_table(&e2) => return Ok(Vec::new()),
-                        Err(e2) => return Err(anyhow::Error::from(e2)),
+                        Ok(r) => (r, true, false),
+                        Err(e_v426) if is_undefined_column(&e_v426) => {
+                            match sqlx::query(
+                                "SELECT revision, yaml_body \
+                                   FROM forged_parser_revisions \
+                                  WHERE lower(tenant_id) = lower($1) \
+                                    AND (parser_name = $2 OR parser_name = $3) \
+                                    AND revision < $4 \
+                                  ORDER BY revision DESC \
+                                  LIMIT 10",
+                            )
+                            .bind(&tenant_id)
+                            .bind(&raw_name)
+                            .bind(&canonical_name)
+                            .bind(i32::try_from(current_rev).unwrap_or(i32::MAX))
+                            .fetch_all(&pool)
+                            .await
+                            {
+                                Ok(r) => (r, false, false),
+                                Err(e2) if is_undefined_table(&e2) => return Ok(Vec::new()),
+                                Err(e2) => return Err(anyhow::Error::from(e2)),
+                            }
+                        }
+                        Err(e_v426) if is_undefined_table(&e_v426) => return Ok(Vec::new()),
+                        Err(e_v426) => return Err(anyhow::Error::from(e_v426)),
                     }
                 }
                 Err(err) if is_undefined_table(&err) => return Ok(Vec::new()),
@@ -2029,10 +2159,16 @@ impl IngestControlPlaneSyncer {
                         }
                     }
                 }
+                let allow_raw_vrl = if has_raw {
+                    r.try_get("allow_raw_vrl").unwrap_or(false)
+                } else {
+                    false
+                };
                 hist.push(HistRevCandidate {
                     revision: rev,
                     yaml_body: y,
                     fingerprints: fps,
+                    allow_raw_vrl,
                 });
             }
             Ok::<_, anyhow::Error>(hist)
@@ -2107,6 +2243,7 @@ impl IngestControlPlaneSyncer {
                     fingerprints,
                     source_hint,
                     is_builtin_override,
+                    allow_raw_vrl,
                 ) in to_apply
                 {
                     let disabled = status.eq_ignore_ascii_case("disabled");
@@ -2157,7 +2294,7 @@ impl IngestControlPlaneSyncer {
                                 {
                                     continue;
                                 }
-                                match forge.promote_parser_yaml_with_replace_mode(
+                                match forge.promote_parser_yaml_with_replace_mode_and_raw_vrl(
                                     &registry,
                                     &cand.yaml_body,
                                     Some(tenant_id.as_str()),
@@ -2170,6 +2307,7 @@ impl IngestControlPlaneSyncer {
                                     false,
                                     is_builtin_override,
                                     true,
+                                    cand.allow_raw_vrl,
                                 ) {
                                     Ok(res) if res.promoted => {
                                         let _ = forge_control.record_promote(
@@ -2235,7 +2373,7 @@ impl IngestControlPlaneSyncer {
                     // forged parsers retain built-in collision checks, and pass
                     // `replace_fingerprints = true` so warm rollback/replacement NEVER unions
                     // stale fingerprints from a superseded revision.
-                    match forge.promote_parser_yaml_with_replace_mode(
+                    match forge.promote_parser_yaml_with_replace_mode_and_raw_vrl(
                         &registry,
                         &yaml_body,
                         Some(tenant_id.as_str()),
@@ -2248,6 +2386,7 @@ impl IngestControlPlaneSyncer {
                         false,
                         is_builtin_override,
                         true,
+                        allow_raw_vrl,
                     ) {
                         Ok(res) if res.promoted => {
                             let _ = forge_control.record_promote(
@@ -2368,7 +2507,7 @@ impl IngestControlPlaneSyncer {
                     {
                         continue;
                     }
-                    match forge_lkg.promote_parser_yaml_with_replace_mode(
+                    match forge_lkg.promote_parser_yaml_with_replace_mode_and_raw_vrl(
                         &registry_lkg,
                         &cand.yaml_body,
                         Some(tid_lkg.as_str()),
@@ -2381,6 +2520,7 @@ impl IngestControlPlaneSyncer {
                         false,
                         is_builtin_override,
                         true,
+                        cand.allow_raw_vrl,
                     )? {
                         res if res.promoted => {
                             let _ = forge_control_lkg.record_promote(

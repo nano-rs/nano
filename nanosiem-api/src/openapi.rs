@@ -50,6 +50,7 @@ use crate::handlers;
         (name = "agent_enrichment", description = "AI-powered threat intelligence provider settings"),
         (name = "custom_enrichment", description = "User-defined TypeScript enrichments"),
         (name = "prevalence", description = "Artifact prevalence tracking and analysis"),
+        (name = "baselines", description = "Continuous OCSF baselining, correlated anomaly episodes, and entity/route baselines (nano/spool only)"),
         (name = "risk", description = "Entity risk scoring and analytics"),
         (name = "mitre", description = "MITRE ATT&CK framework data and coverage"),
         (name = "log_sources", description = "Log source configuration, VRL validation, and deployment"),
@@ -160,6 +161,10 @@ fn sub_docs() -> Vec<utoipa::openapi::OpenApi> {
         handlers::content_channels::ContentChannelsApiDoc::openapi(),
         handlers::identity::IdentityApiDoc::openapi(),
         handlers::prevalence::PrevalenceApiDoc::openapi(),
+        // 2.7.3-rc.1 WS-D: Continuous OCSF baselines & episodes (open + enterprise, nano/spool only).
+        handlers::baselines::BaselinesApiDoc::openapi(),
+        // 2.7.3 GA: Dynamic baseline definitions & `baselines.main` pack sync (open + enterprise, nano/spool only).
+        handlers::baseline_definitions::BaselineDefinitionsApiDoc::openapi(),
         handlers::mitre::MitreApiDoc::openapi(),
         handlers::log_sources::LogSourcesApiDoc::openapi(),
         // NAN-5132: background deploy jobs
@@ -1034,8 +1039,18 @@ mod tests {
         // SIEM Migration Hub (SiemMigrationApiDoc, both editions):
         // /api/siem-migration/{vendors,pull,convert,import,sessions} (+5).
         // Total +8 -> enterprise 864 / open 473.
+        // 2.7.3-rc.1 WS-D: BaselinesApiDoc (+7 paths in both editions):
+        // /api/baselines/{episodes,episodes/{id},episodes/{id}/promote-case,
+        // episodes/{id}/draft-rule,episodes/{id}/ruling,entity,routes} -> enterprise 871 / open 480.
+        // 2.7.3 GA: BaselineDefinitionsApiDoc (+3 path templates in both editions):
+        // /api/baselines/definitions (GET/POST), /api/baselines/definitions/{slug} (PATCH/DELETE),
+        // /api/baselines/definitions/sync (POST) -> enterprise 874 / open 483.
+        // 2.7.3-rc.5 Enterprise Baselining Maturity (+5 path templates in both editions):
+        // /api/baselines/health (GET), /api/baselines/entity-tags (GET/POST),
+        // /api/baselines/entity-tags/{id} (DELETE), /api/baselines/change-windows (GET/POST),
+        // /api/baselines/change-windows/{id} (DELETE) -> enterprise 879 / open 488.
         #[cfg(feature = "enterprise")]
-        let min_paths = 864;
+        let min_paths = 879;
         #[cfg(not(feature = "enterprise"))]
         // Open core excludes the hunts, playbooks and AI tuning surfaces along
         // with their enterprise-only relations (481 -> 415), plus NAN-5044's
@@ -1066,7 +1081,10 @@ mod tests {
         // ParsersForgeApiDoc adds /api/parsers/forge/compile-ir & /schema in both editions (+2): 464.
         // LogSourcesApiDoc adds POST /api/log-sources/test-vrl-batch in both editions (+1): 465.
         // SourceOnboardingApiDoc (+3) & SiemMigrationApiDoc (+5) in both editions (+8): 473.
-        let min_paths = 473;
+        // BaselinesApiDoc (+7) in both editions: 480.
+        // BaselineDefinitionsApiDoc (+3) in both editions: 483.
+        // 2.7.3-rc.5 Enterprise Baselining Maturity (+5) in both editions: 488.
+        let min_paths = 488;
 
         assert!(
             path_count >= min_paths,
@@ -1184,6 +1202,40 @@ mod tests {
             assert!(
                 components.schemas.contains_key(schema),
                 "OpenAPI spec missing EtchImpactApiDoc schema {schema}"
+            );
+        }
+    }
+
+    #[test]
+    fn verify_baseline_definitions_paths_are_documented() {
+        let spec = build_openapi();
+        for expected in [
+            "/api/baselines/definitions",
+            "/api/baselines/definitions/{slug}",
+            "/api/baselines/definitions/sync",
+        ] {
+            assert!(
+                spec.paths.paths.contains_key(expected),
+                "{expected} must be registered via BaselineDefinitionsApiDoc in build_openapi()"
+            );
+        }
+        let components = spec.components.expect("spec should have components");
+        for schema in [
+            "BaselineDefinitionOrigin",
+            "BaselineDefinitionMode",
+            "BaselineWhereOp",
+            "BaselineNormalizer",
+            "BaselineDefinitionSpec",
+            "BaselineDefinitionItem",
+            "BaselineChannelSyncStatus",
+            "BaselineDefinitionsListResponse",
+            "CreateBaselineDefinitionRequest",
+            "UpdateBaselineDefinitionRequest",
+            "SyncBaselineDefinitionsResponse",
+        ] {
+            assert!(
+                components.schemas.contains_key(schema),
+                "OpenAPI spec missing BaselineDefinitionsApiDoc schema {schema}"
             );
         }
     }
@@ -1630,6 +1682,42 @@ mod tests {
                  (cd nano-desktop && npm run generate:api-types)\n\n\
                  then fix whatever the desktop compiler now rejects — each error is a real \
                  client/server mismatch, not noise."
+            );
+        }
+    }
+
+    #[test]
+    fn verify_baselines_enterprise_maturity_paths_are_documented() {
+        let spec = build_openapi();
+        for expected in [
+            "/api/baselines/health",
+            "/api/baselines/entity-tags",
+            "/api/baselines/entity-tags/{id}",
+            "/api/baselines/change-windows",
+            "/api/baselines/change-windows/{id}",
+        ] {
+            assert!(
+                spec.paths.paths.contains_key(expected),
+                "{expected} must be registered via BaselinesApiDoc in build_openapi()"
+            );
+        }
+        let components = spec.components.expect("spec should have components");
+        for schema in [
+            "BaselineHealthOverall",
+            "RelationPrecisionHealth",
+            "PackPrecisionHealth",
+            "NoisyEntityHealth",
+            "BaselineHealthResponse",
+            "BaselineEntityTag",
+            "BaselineEntityTagsListResponse",
+            "UpsertBaselineEntityTagRequest",
+            "BaselineChangeWindow",
+            "BaselineChangeWindowsListResponse",
+            "CreateBaselineChangeWindowRequest",
+        ] {
+            assert!(
+                components.schemas.contains_key(schema),
+                "OpenAPI spec missing BaselinesApiDoc schema {schema}"
             );
         }
     }

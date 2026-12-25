@@ -93,6 +93,7 @@ fn new_realtime_rule(name: &str, source: &str, alert_mode: AlertMode) -> NewDete
         source_path: None,
         source_repo_url: None,
         alert_cooldown_minutes: None,
+        baseline_version: None,
     }
 }
 

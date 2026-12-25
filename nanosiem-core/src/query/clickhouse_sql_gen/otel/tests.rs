@@ -4,15 +4,31 @@
     use chrono::{TimeZone, Utc};
 
     #[test]
-    fn dataset_selector_parses_known_and_defaults_logs() {
-        assert_eq!(Dataset::from_selector("spans"), Dataset::Spans);
-        assert_eq!(Dataset::from_selector("TRACES"), Dataset::Spans);
-        assert_eq!(Dataset::from_selector(" metric "), Dataset::Metrics);
-        assert_eq!(Dataset::from_selector("logs"), Dataset::Logs);
-        // Unknown / empty falls back to logs (additive override, never an error).
-        assert_eq!(Dataset::from_selector("garbage"), Dataset::Logs);
-        assert_eq!(Dataset::from_selector(""), Dataset::Logs);
+    fn dataset_selector_parses_known_and_rejects_unknown() {
+        assert_eq!(Dataset::from_selector("spans"), Ok(Dataset::Spans));
+        assert_eq!(Dataset::from_selector("TRACES"), Ok(Dataset::Spans));
+        assert_eq!(Dataset::from_selector(" metric "), Ok(Dataset::Metrics));
+        assert_eq!(Dataset::from_selector("logs"), Ok(Dataset::Logs));
+        assert_eq!(Dataset::from_selector("signals"), Ok(Dataset::Signals));
+        assert_eq!(Dataset::from_selector("risk"), Ok(Dataset::Risk));
+        assert_eq!(Dataset::from_selector("deviations"), Ok(Dataset::Deviations));
+        assert_eq!(Dataset::from_selector("DEVIATION"), Ok(Dataset::Deviations));
+        assert_eq!(Dataset::from_selector_strict("deviations"), Some(Dataset::Deviations));
+        assert_eq!(Dataset::from_selector_strict("deviation"), Some(Dataset::Deviations));
+        assert_eq!("deviations".parse::<Dataset>(), Ok(Dataset::Deviations));
+        // Empty / None selects default Logs.
+        assert_eq!(Dataset::from_selector(""), Ok(Dataset::Logs));
+        assert_eq!(Dataset::from_selector("   "), Ok(Dataset::Logs));
+        assert_eq!(Dataset::parse_optional(None), Ok(Dataset::Logs));
         assert_eq!(Dataset::default(), Dataset::Logs);
+        // Unknown non-empty names MUST return an error instead of silently falling back to Logs.
+        let err = Dataset::from_selector("garbage").unwrap_err();
+        assert_eq!(err, DatasetError::UnknownDataset("garbage".to_string()));
+        assert!(err.to_string().contains("Unknown dataset 'garbage'"));
+        assert!(Dataset::from_selector("deviaitons").is_err());
+        assert!(Dataset::from_selector("spanz").is_err());
+        assert!(Dataset::parse_optional(Some("bogus")).is_err());
+        assert!("bogus".parse::<Dataset>().is_err());
     }
 
     #[test]
@@ -23,6 +39,25 @@
         assert_eq!(Dataset::Spans.time_column(), "start_time");
         assert_eq!(Dataset::Metrics.table_name(), "otel_metrics");
         assert_eq!(Dataset::Metrics.time_column(), "timestamp");
+        assert_eq!(Dataset::Deviations.table_name(), "deviations");
+        assert_eq!(Dataset::Deviations.time_column(), "timestamp");
+        assert_eq!(Dataset::Deviations.selector(), "deviations");
+        assert!(Dataset::Deviations.is_source_scoped());
+        assert!(Dataset::Deviations.columns().contains(&"deviation.surprise_bits"));
+        assert!(Dataset::Deviations.columns().contains(&"deviation.origin_source_type"));
+        assert!(Dataset::Deviations.columns().contains(&"deviation.relation"));
+        assert_eq!(
+            Dataset::Deviations.columns(),
+            crate::schema::DEVIATIONS_COLUMNS
+        );
+        assert_eq!(
+            Dataset::Deviations.numeric_columns(),
+            crate::schema::DEVIATIONS_NUMERIC_COLUMNS
+        );
+        assert!(!Dataset::Deviations.columns().contains(&"rank"));
+        assert!(!Dataset::Deviations.columns().contains(&"priority_score"));
+        assert!(!Dataset::Deviations.columns().contains(&"deviation.rank"));
+        assert!(!Dataset::Deviations.columns().contains(&"deviation.priority_score"));
     }
 
     #[test]

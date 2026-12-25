@@ -525,7 +525,11 @@ nano_registry_fetch_and_login() {
                 fi ;;
             401)
                 skew=$(nano_registry_clock_skew "$host")
-                _nano_reg_say warn "The license API rejected LICENSE_TOKEN (HTTP 401${err:+, $err}).${skew:+ $skew} Regenerate the license token on app.nano.rs (Deployments → your Self-run deployment → License), then re-run with only the new token: LICENSE_TOKEN=<new token> ./install.sh (the deployment ID recorded in .env is kept)." ;;
+                if [[ "${NANO_CONVERT_EDITION:-}" == "enterprise" ]]; then
+                    _nano_reg_say warn "The license API rejected LICENSE_TOKEN (HTTP 401${err:+, $err}).${skew:+ $skew} Regenerate the license token on app.nano.rs (Deployments → your Self-run deployment → License), update LICENSE_TOKEN in your --license-env-file (or .env), then re-run: scripts/nano convert --to enterprise --resume --license-env-file <path> (the deployment ID recorded in .env is kept)."
+                else
+                    _nano_reg_say warn "The license API rejected LICENSE_TOKEN (HTTP 401${err:+, $err}).${skew:+ $skew} Regenerate the license token on app.nano.rs (Deployments → your Self-run deployment → License), then re-run with only the new token: LICENSE_TOKEN=<new token> ./install.sh (the deployment ID recorded in .env is kept)."
+                fi ;;
             403) _nano_reg_say warn "The license API refused a registry pull credential for deployment $NANO_REGISTRY_DEPLOYMENT_ID (HTTP 403${err:+, $err}): the token belongs to a different deployment, or the deployment is not paid or in trial. Check NANO_DEPLOYMENT_ID and LICENSE_TOKEN against app.nano.rs." ;;
             404) _nano_reg_say warn "The license API does not know deployment $NANO_REGISTRY_DEPLOYMENT_ID or has no registry credential for it (HTTP 404${err:+, $err}). Check NANO_DEPLOYMENT_ID against app.nano.rs." ;;
             *) _nano_reg_say warn "The license API did not issue a registry pull credential (HTTP $code${err:+, $err}). Try again in a few minutes." ;;

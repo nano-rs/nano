@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import type { ComponentType, ReactNode } from 'react';
+import { isValidElement, type ComponentType, type ReactNode } from 'react';
+import { MetaRow, PageHeader } from '@/components/ui/page-header';
 import { cn } from '@/lib/utils';
 import { LogSourcesTabs } from './LogSourcesTabs';
 
@@ -37,33 +38,39 @@ export function LogSourcesPageShell({
   );
 }
 
-/** Title row + mono meta row, matching the Credentials page header. */
+/** Canonical PageHeader wrapper for the Log sources family (20px title + 1-line description + optional meta). */
 export function LogSourcesPageHeader({
-  icon: Icon,
+  icon: _icon,
   title,
+  description,
   actions,
   meta,
   children,
 }: {
-  icon: ComponentType<{ className?: string; strokeWidth?: number }>;
+  /** @deprecated Decorative header icons are omitted per UI conventions. */
+  icon?: ComponentType<{ className?: string; strokeWidth?: number }>;
   title: ReactNode;
+  description?: ReactNode;
   actions?: ReactNode;
   meta?: ReactNode;
   children?: ReactNode;
 }) {
+  void _icon;
+  const metaNode =
+    meta == null || meta === false
+      ? undefined
+      : isValidElement(meta) && meta.type === MetaRow
+        ? meta
+        : <MetaRow className="gap-x-4 font-mono text-[10.5px] tabular-nums">{meta}</MetaRow>;
+
   return (
-    <div className="shrink-0 border-b border-border px-5 py-3">
-      <div className="flex items-center gap-2.5 flex-wrap">
-        <Icon className="w-4 h-4 text-muted-foreground" strokeWidth={1.5} />
-        <h1 className="text-[16px] font-semibold tracking-[-0.01em] text-foreground">{title}</h1>
-        <span className="flex-1" />
-        {actions}
-      </div>
-      {meta && (
-        <div className="flex items-center gap-4 mt-1.5 font-mono text-[10.5px] text-muted-foreground tabular-nums">
-          {meta}
-        </div>
-      )}
+    <div className="shrink-0 border-b border-border bg-card/40 px-5 py-3.5">
+      <PageHeader
+        title={title}
+        description={description}
+        meta={metaNode}
+        actions={actions}
+      />
       {children}
     </div>
   );

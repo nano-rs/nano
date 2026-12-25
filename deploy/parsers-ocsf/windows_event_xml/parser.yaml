@@ -494,8 +494,9 @@ parser_vrl: |
           ocsf.dst_endpoint = { "hostname": computer }
           ocsf.device = device
 
-          logon_type_raw = string(ed.LogonType) ?? ""
-          logon_type_id = parse_int(string(ed.LogonType) ?? "0") ?? 0
+          raw_logon_type = get(ed, ["LogonType"]) ?? null
+          logon_type_raw = to_string(raw_logon_type) ?? ""
+          logon_type_id = parse_int(logon_type_raw) ?? to_int(raw_logon_type) ?? 0
           logon_type = "Unknown"
           if logon_type_id == 1 { logon_type = "System" }
           if logon_type_id == 2 { logon_type = "Interactive" }

@@ -1,0 +1,38 @@
+slug: ad_workstation_lateral_logon
+name: AD workstation lateral logon
+description: Baselines which destination hosts each Active Directory account habitually logs into via network (LogonType 3) or RDP (LogonType 10) logons to surface lateral movement.
+family: identity
+mode: categorical
+privileged: false
+default_enabled: true
+default_shadow: true
+spec:
+  match:
+    class_uids: [3002]
+    source_types: [windows_event]
+    where:
+      - field: activity_id
+        op: eq
+        value: "1"
+      - field: status_id
+        op: eq
+        value: "1"
+      - field: logon_type_id
+        op: in
+        values: ["3", "10"]
+  subject:
+    fields:
+      - user.name
+      - actor.user.name
+    kind: user
+    normalizer: lower
+  object:
+    fields:
+      - dst_endpoint.hostname|device.hostname
+    normalizer: lower
+  thresholds:
+    min_active_days: 3
+    surprise_floor_bits: 6.5
+    fleet_common_damping: true
+  limits:
+    max_edges_per_tenant: 50000

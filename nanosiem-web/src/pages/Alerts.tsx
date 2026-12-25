@@ -2,9 +2,11 @@
 
 // NAN-746 — open-core triage list page.
 //
-// Mirrors the dense-table pattern of `enterprise/pages/Cases.tsx` (single-px
-// borders, mono on IDs/timestamps/counts, 28px row height, no shadows) but
-// strips every cases-coupled hook: no playbooks, no notebooks, no shadow
+// Visual sibling to `enterprise/pages/Cases.tsx` (PageHeader + MetaRow,
+// underlined status filter tabs with inline counts, flat filter toolbar,
+// shared SortHeader / SeverityBadge / StatusText, single-px borders, mono
+// strictly on literal IDs / rule names / timestamps / counts) while stripping
+// every cases-coupled hook: no playbooks, no notebooks, no shadow
 // investigation, no AI triage hints. The page is the open-edition analyst
 // inbox — list, filter, ack, close, assign.
 //
@@ -12,24 +14,13 @@
 // range, search and the severity-first order all run server-side, paged by
 // "Load more"; bulk acknowledge / close / assign go through
 // `POST /api/alerts/bulk` (100 ids per call).
-//
-// Density per CLAUDE.md UI conventions cookbook:
-//   - 11.5px body / 10.5px mono meta
-//   - h-9 row, 1px border
-//   - mono on alert id, rule name, event count, timestamps
-//   - severity / status as tone-tinted pills (no big colored backgrounds)
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import {
   AlertTriangle,
-  ArrowDown,
-  ArrowUp,
-  ArrowUpDown,
   Check,
   CircleCheck,
-  Clock,
-  Eye,
   RefreshCw,
   Search as SearchIcon,
   UserPlus,
@@ -64,6 +55,10 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog';
 import { Label } from '@/components/ui/label';
+import { MetaRow, PageHeader } from '@/components/ui/page-header';
+import { SortHeader, type SortDirection } from '@/components/ui/sort-header';
+import { SeverityBadge, StatusText, type StatusTone } from '@/components/ui/status-text';
+import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { useAuth } from '@/contexts/AuthContext';
 import { useCapabilities } from '@/hooks/use-capabilities';
 import { useDocumentTitle } from '@/hooks/useDocumentTitle';
@@ -95,11 +90,23 @@ import { alertActions, alertSummary } from './alerts/alertsPivt';
 import { Term } from '@/components/ui/term';
 import { shortAlertId as shortAlertIdOf } from '@/lib/alert-id';
 
-type SortField = 'created_at' | 'severity' | 'status' | 'rule_name' | 'matched_event_count';
-type SortDirection = 'asc' | 'desc';
+export type AlertSortField =
+  | 'created_at'
+  | 'severity'
+  | 'status'
+  | 'rule_name'
+  | 'matched_event_count';
 type Disposition = 'true_positive' | 'false_positive' | 'benign';
 
 const PAGE_SIZE = 100;
+
+const VALID_SORT_FIELDS: readonly AlertSortField[] = [
+  'created_at',
+  'severity',
+  'status',
+  'rule_name',
+  'matched_event_count',
+];
 
 const SEVERITY_ORDER: Record<string, number> = {
   critical: 0,
@@ -115,34 +122,97 @@ const STATUS_ORDER: Record<string, number> = {
   closed: 2,
 };
 
-const SEVERITY_PILL: Record<string, string> = {
-  critical: 'bg-destructive/15 text-destructive border-destructive/30',
-  high: 'bg-accent-orange/15 text-accent-orange border-accent-orange/30',
-  medium: 'bg-accent-yellow/15 text-accent-yellow border-accent-yellow/30',
-  low: 'bg-accent-blue/15 text-accent-blue border-accent-blue/30',
-  informational: 'bg-muted/40 text-muted-foreground border-border',
+const TIME_RANGE_LABEL: Record<TimeRangeFilter, string> = {
+  '1h': 'Last 1h',
+  '24h': 'Last 24h',
+  '7d': 'Last 7d',
+  '30d': 'Last 30d',
+  all: 'All time',
 };
 
-const STATUS_PILL: Record<string, string> = {
-  new: 'bg-destructive/12 text-destructive border-destructive/30',
-  acknowledged: 'bg-accent-yellow/15 text-accent-yellow border-accent-yellow/30',
-  closed: 'bg-accent-green/15 text-accent-green border-accent-green/30',
-};
+const ALERT_STATUS_TABS: readonly { value: StatusFilter; label: string }[] = [
+  { value: 'all', label: 'All' },
+  { value: 'new', label: 'New' },
+  { value: 'acknowledged', label: 'Acknowledged' },
+  { value: 'closed', label: 'Closed' },
+];
 
-function shortSeverity(s: string): string {
-  if (s === 'critical') return 'CRIT';
-  if (s === 'high') return 'HIGH';
-  if (s === 'medium') return 'MED';
-  if (s === 'low') return 'LOW';
-  if (s === 'informational') return 'INFO';
-  return s.toUpperCase();
+export interface AlertsListUrlState {
+  status: StatusFilter;
+  severity: SeverityFilter;
+  range: TimeRangeFilter;
+  q: string;
+  sort: AlertSortField;
+  dir: SortDirection;
+  selected?: string;
 }
 
-function shortStatus(s: string): string {
-  if (s === 'new') return 'New';
-  if (s === 'acknowledged') return 'Ack';
-  if (s === 'closed') return 'Closed';
-  return s;
+/** Parse full `/alerts` filter/sort state from URL query params. */
+function readAlertsUrlState(params: URLSearchParams): AlertsListUrlState {
+  const base = parseAlertsSearchParams(params);
+  const linkedFilter = base.status !== 'all' || base.severity !== 'all';
+  const rawSort = params.get('sort') as AlertSortField | null;
+  const rawDir = params.get('dir');
+  return {
+    status: base.status,
+    severity: base.severity,
+    range: base.range ?? (linkedFilter ? 'all' : '24h'),
+    q: params.get('q') ?? '',
+    sort: rawSort && VALID_SORT_FIELDS.includes(rawSort) ? rawSort : 'created_at',
+    dir: rawDir === 'asc' || rawDir === 'desc' ? rawDir : 'desc',
+    selected: base.selected,
+  };
+}
+
+/** Serialize `/alerts` filters into URL query params, omitting defaults and preserving unmanaged keys. */
+function buildAlertsSearchParams(
+  current: URLSearchParams,
+  state: Omit<AlertsListUrlState, 'selected'>,
+): URLSearchParams {
+  const next = new URLSearchParams(current);
+  next.delete('status');
+  next.delete('severity');
+  next.delete('range');
+  next.delete('q');
+  next.delete('sort');
+  next.delete('dir');
+
+  if (state.status !== 'all') next.set('status', state.status);
+  if (state.severity !== 'all') next.set('severity', state.severity);
+
+  // `parseAlertsSearchParams` widens a missing `range` to `all` whenever
+  // status or severity is linked, so omit `range` only when it matches that
+  // implicit default to keep refresh/share round-trips exact.
+  const implicitRange: TimeRangeFilter =
+    state.status !== 'all' || state.severity !== 'all' ? 'all' : '24h';
+  if (state.range !== implicitRange) next.set('range', state.range);
+
+  const trimmedQuery = state.q.trim();
+  if (trimmedQuery) next.set('q', trimmedQuery);
+  if (state.sort !== 'created_at') next.set('sort', state.sort);
+  if (state.dir !== 'desc') next.set('dir', state.dir);
+
+  return next;
+}
+
+function alertStatusLabel(status: string): string {
+  if (status === 'new') return 'New';
+  if (status === 'acknowledged') return 'Acknowledged';
+  if (status === 'closed') return 'Closed';
+  return status;
+}
+
+function alertStatusTone(status: string): StatusTone {
+  if (status === 'new') return 'info';
+  return 'neutral';
+}
+
+function alertStatusCount(counts: AlertCounts | null, status: StatusFilter): number | null {
+  if (!counts) return null;
+  if (status === 'all') return counts.total;
+  if (status === 'new') return counts.new;
+  if (status === 'acknowledged') return counts.acknowledged;
+  return counts.closed;
 }
 
 function fmtAge(iso: string): string {
@@ -190,14 +260,14 @@ function timeRangeWindowTitle(range: TimeRangeFilter): string | undefined {
   return ms == null ? undefined : trailingWindowTitle(ms);
 }
 
-/** Debounce a value (search box → server `q`). */
-function useDebounced<T>(value: T, ms: number): T {
+/** Debounce a value (search box → server `q` and URL sync) with an immediate override for URL hydration. */
+function useDebounced<T>(value: T, ms: number): [T, (next: T) => void] {
   const [debounced, setDebounced] = useState(value);
   useEffect(() => {
     const t = setTimeout(() => setDebounced(value), ms);
     return () => clearTimeout(t);
   }, [value, ms]);
-  return debounced;
+  return [debounced, setDebounced];
 }
 
 export function Alerts() {
@@ -208,32 +278,42 @@ export function Alerts() {
 
   useDocumentTitle('Alerts');
 
-  // Deep links (`/alerts?status=new`, `?severity=high` from the dashboard,
-  // `?selected=<id>` from recent activity) set the initial filters. A linked
-  // status / severity widens the window to all time: the counts that link
-  // here are lifetime totals.
-  const [searchParams] = useSearchParams();
-  const initialUrl = useMemo(() => parseAlertsSearchParams(searchParams), [searchParams]);
-  const linkedFilter = initialUrl.status !== 'all' || initialUrl.severity !== 'all';
+  // Deep links (`/alerts?status=new`, `?severity=high`, `?q=...`,
+  // `?selected=<id>`) initialize filters, and in-UI filter edits write back
+  // to URL searchParams so views are shareable and survive refresh.
+  const [searchParams, setSearchParams] = useSearchParams();
+  const searchParamsKey = searchParams.toString();
+  const initialUrl = useMemo(() => readAlertsUrlState(new URLSearchParams(searchParamsKey)), [searchParamsKey]);
 
   const [statusFilter, setStatusFilter] = useState<StatusFilter>(initialUrl.status);
   const [severityFilter, setSeverityFilter] = useState<SeverityFilter>(initialUrl.severity);
-  const [timeRangeFilter, setTimeRangeFilter] = useState<TimeRangeFilter>(
-    initialUrl.range ?? (linkedFilter ? 'all' : '24h'),
-  );
-  const [searchQuery, setSearchQuery] = useState('');
-  const debouncedSearch = useDebounced(searchQuery.trim(), 300);
-  const [sortField, setSortField] = useState<SortField>('created_at');
-  const [sortDirection, setSortDirection] = useState<SortDirection>('desc');
+  const [timeRangeFilter, setTimeRangeFilter] = useState<TimeRangeFilter>(initialUrl.range);
+  const [searchQuery, setSearchQuery] = useState(initialUrl.q);
+  const [debouncedSearch, setDebouncedSearch] = useDebounced(searchQuery.trim(), 300);
+  const [sortField, setSortField] = useState<AlertSortField>(initialUrl.sort);
+  const [sortDirection, setSortDirection] = useState<SortDirection>(initialUrl.dir);
   const serverSort = serverSortFor(sortField, sortDirection);
 
-  // A changed URL (in-app link while on /alerts) re-applies its filters.
+  // Track our own URL writes so external deep-link changes re-apply cleanly
+  // without clobbering an in-progress debounced search keystroke or letting
+  // the outbound effect overwrite an incoming external URL in the same commit.
+  const lastWrittenSearchRef = useRef<string | null>(searchParamsKey);
+  const skipNextUrlWriteRef = useRef(false);
+
+  // External URL changes (in-app link or browser history) re-apply filters.
   useEffect(() => {
-    setStatusFilter(initialUrl.status);
-    setSeverityFilter(initialUrl.severity);
-    if (initialUrl.range) setTimeRangeFilter(initialUrl.range);
-    else if (initialUrl.status !== 'all' || initialUrl.severity !== 'all') setTimeRangeFilter('all');
-  }, [initialUrl]);
+    if (searchParamsKey === lastWrittenSearchRef.current) return;
+    lastWrittenSearchRef.current = searchParamsKey;
+    skipNextUrlWriteRef.current = true;
+    const parsed = readAlertsUrlState(new URLSearchParams(searchParamsKey));
+    setStatusFilter(parsed.status);
+    setSeverityFilter(parsed.severity);
+    setTimeRangeFilter(parsed.range);
+    setSearchQuery(parsed.q);
+    setDebouncedSearch(parsed.q.trim());
+    setSortField(parsed.sort);
+    setSortDirection(parsed.dir);
+  }, [searchParamsKey, setDebouncedSearch]);
 
   // `?selected=<id>` opens that alert.
   useEffect(() => {
@@ -241,6 +321,38 @@ export function Alerts() {
       navigate(`/alerts/${encodeURIComponent(initialUrl.selected)}`, { replace: true });
     }
   }, [initialUrl.selected, navigate]);
+
+  // Write filter/sort state back to URL searchParams cleanly.
+  useEffect(() => {
+    if (skipNextUrlWriteRef.current) {
+      skipNextUrlWriteRef.current = false;
+      return;
+    }
+    if (initialUrl.selected) return;
+    const current = new URLSearchParams(searchParamsKey);
+    const next = buildAlertsSearchParams(current, {
+      status: statusFilter,
+      severity: severityFilter,
+      range: timeRangeFilter,
+      q: debouncedSearch,
+      sort: sortField,
+      dir: sortDirection,
+    });
+    const nextKey = next.toString();
+    if (nextKey === searchParamsKey) return;
+    lastWrittenSearchRef.current = nextKey;
+    setSearchParams(next, { replace: true });
+  }, [
+    initialUrl.selected,
+    searchParamsKey,
+    setSearchParams,
+    statusFilter,
+    severityFilter,
+    timeRangeFilter,
+    debouncedSearch,
+    sortField,
+    sortDirection,
+  ]);
 
   const [alerts, setAlerts] = useState<ApiAlert[]>([]);
   const [hasMore, setHasMore] = useState(false);
@@ -310,7 +422,6 @@ export function Alerts() {
     } catch (err) {
       if (seq !== fetchSeq.current) return;
       setError(err as Error);
-      // eslint-disable-next-line no-console
       console.error('Failed to fetch alerts:', err);
     } finally {
       if (seq === fetchSeq.current) setIsLoading(false);
@@ -326,7 +437,6 @@ export function Alerts() {
       setAlerts((prev) => appendPage(prev, rows));
       setHasMore(hasMoreAlerts(rows.length, PAGE_SIZE, truncated));
     } catch (err) {
-      // eslint-disable-next-line no-console
       console.error('Failed to load more alerts:', err);
       toast({
         title: 'Could not load more alerts',
@@ -343,7 +453,6 @@ export function Alerts() {
       const data = await api.getAlertCounts(['detection', 'risk_notable']);
       setCounts(data);
     } catch (err) {
-      // eslint-disable-next-line no-console
       console.error('Failed to fetch alert counts:', err);
     }
   }, []);
@@ -365,6 +474,20 @@ export function Alerts() {
     fetchAlerts();
     fetchCounts();
   }, [fetchAlerts, fetchCounts]);
+
+  const hasActiveFilters =
+    statusFilter !== 'all' ||
+    severityFilter !== 'all' ||
+    timeRangeFilter !== '24h' ||
+    searchQuery.trim().length > 0;
+
+  const clearFilters = useCallback(() => {
+    setStatusFilter('all');
+    setSeverityFilter('all');
+    setTimeRangeFilter('24h');
+    setSearchQuery('');
+    setDebouncedSearch('');
+  }, [setDebouncedSearch]);
 
   // Filters ran server-side; this only orders the loaded rows by the
   // clicked column.
@@ -394,7 +517,7 @@ export function Alerts() {
     });
   }, [alerts, sortField, sortDirection]);
 
-  const handleSort = (field: SortField) => {
+  const handleSort = (field: AlertSortField) => {
     if (sortField === field) {
       setSortDirection((d) => (d === 'asc' ? 'desc' : 'asc'));
     } else {
@@ -435,7 +558,6 @@ export function Alerts() {
           succeeded += 1;
         } catch (err) {
           failed += 1;
-          // eslint-disable-next-line no-console
           console.error(`${action} failed for ${id}:`, err);
         }
       }
@@ -478,7 +600,6 @@ export function Alerts() {
           affected += res?.affected ?? 0;
         } catch (err) {
           failedChunks += 1;
-          // eslint-disable-next-line no-console
           console.error(`${verb} failed for ${chunk.length} alerts:`, err);
         }
       }
@@ -546,7 +667,6 @@ export function Alerts() {
       toast({ title: `Assigned to ${displayName}` });
       refetch();
     } catch (err) {
-      // eslint-disable-next-line no-console
       console.error('Failed to assign alert:', err);
       toast({ title: 'Assign failed', variant: 'destructive' });
     } finally {
@@ -605,7 +725,7 @@ export function Alerts() {
       title: 'Alerts',
       facts: [
         { label: 'showing', value: `${alerts.length}${hasMore ? '+' : ''}` },
-        { label: 'filters', value: `${statusFilter} · ${severityFilter} · ${timeRangeFilter}` },
+        { label: 'filters', value: `${statusFilter}, ${severityFilter}, ${timeRangeFilter}` },
         ...(selected.size > 0 ? [{ label: 'selected', value: String(selected.size) }] : []),
       ],
       selection: selected.size > 0 ? { kind: 'alert', ids: Array.from(selected).slice(0, 20) } : undefined,
@@ -618,121 +738,100 @@ export function Alerts() {
     actions: pivtActions,
     suggestions: ['Which of these alerts look most urgent?', 'Group these alerts by rule'],
   });
+
   // NAN-1066: only render selection UI when at least one bulk action is
   // available. In enterprise (cases-mode) all three are hidden, so the
-  // checkboxes + bulk bar collapse and the table stays read-only.
+  // checkboxes + bulk bar + row action column collapse cleanly.
   const showSelection = canAck || canClose || canAssign;
   const showBulkBar = showSelection && selectionCount > 0;
+  const tableColCount = showSelection ? 9 : 7;
 
   return (
     <div className="space-y-3 p-3">
-      {/* Header — eyebrow, title, meta. The TopBar renders the breadcrumb. */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/60 pb-3">
-        <div>
-          <div className="font-mono text-[10px] uppercase tracking-[0.14em] text-muted-foreground">
-            Detection
-          </div>
-          <div className="mt-0.5 flex items-center gap-2">
-            <h1 className="text-[18px] font-semibold leading-tight text-foreground">Alerts</h1>
-            {counts && (
-              <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
-                · {counts.total.toLocaleString()} total
-              </span>
-            )}
-          </div>
-        </div>
-        <div className="flex items-center gap-1.5">
+      <PageHeader
+        title="Alerts"
+        description="Triage detection alerts by severity, status, and rule before escalating or closing."
+        meta={
+          <MetaRow
+            items={[
+              <span key="shown" data-testid="alerts-shown-count">
+                <span className="font-mono tabular-nums text-foreground">
+                  {alerts.length.toLocaleString()}
+                  {hasMore ? '+' : ''}
+                </span>{' '}
+                shown
+              </span>,
+              <span key="window" title={timeRangeWindowTitle(timeRangeFilter)}>
+                {TIME_RANGE_LABEL[timeRangeFilter]}
+              </span>,
+            ]}
+          />
+        }
+        actions={
           <Button
             variant="outline"
             size="sm"
             onClick={refetch}
             disabled={isLoading || actionBusy}
-            className="h-8 border-border text-[11.5px]"
+            className="h-8 text-[12px]"
           >
-            <RefreshCw className={cn(' h-3 w-3', isLoading && 'animate-spin')} />
+            <RefreshCw className={cn('h-3.5 w-3.5', isLoading && 'animate-spin')} strokeWidth={1.5} />
             Refresh
           </Button>
-        </div>
-      </div>
+        }
+      />
 
-      {/* Stat tiles — click reveals the alerts behind each number by setting
-          status + expanding the time range to all-time. The counts come from
-          a lifetime-totals endpoint, so the default 24h window otherwise hides
-          everything the tile is advertising. */}
-      {counts && (
-        <div className="grid gap-2 md:grid-cols-4">
-          <StatTile
-            label="Total"
-            value={counts.total}
-            icon={AlertTriangle}
-            tint="text-muted-foreground"
-            onClick={() => {
-              setStatusFilter('all');
-              setTimeRangeFilter('all');
-            }}
-            ariaLabel="Show all alerts (all time)"
-          />
-          <StatTile
-            label="New"
-            value={counts.new}
-            icon={AlertTriangle}
-            tint="text-destructive"
-            onClick={() => {
-              setStatusFilter('new');
-              setTimeRangeFilter('all');
-            }}
-            ariaLabel="Show new alerts (all time)"
-          />
-          <StatTile
-            label="Acknowledged"
-            value={counts.acknowledged}
-            icon={Clock}
-            tint="text-accent-yellow"
-            onClick={() => {
-              setStatusFilter('acknowledged');
-              setTimeRangeFilter('all');
-            }}
-            ariaLabel="Show acknowledged alerts (all time)"
-          />
-          <StatTile
-            label="Closed"
-            value={counts.closed}
-            icon={CircleCheck}
-            tint="text-accent-green"
-            onClick={() => {
-              setStatusFilter('closed');
-              setTimeRangeFilter('all');
-            }}
-            ariaLabel="Show closed alerts (all time)"
-          />
-        </div>
-      )}
+      {/* Status filter bar with merged lifetime counts (sibling to Cases) */}
+      <Tabs
+        value={statusFilter}
+        onValueChange={(v) => setStatusFilter(v as StatusFilter)}
+      >
+        <TabsList
+          data-testid="alerts-status-filter"
+          aria-label="Status filter"
+          className="w-full justify-start"
+        >
+          {ALERT_STATUS_TABS.map((tab) => {
+            const tabCount = alertStatusCount(counts, tab.value);
+            return (
+              <TabsTrigger key={tab.value} value={tab.value}>
+                <span>{tab.label}</span>
+                {tabCount != null && (
+                  <span
+                    className="font-mono text-[10.5px] font-normal tabular-nums text-muted-foreground"
+                    title="Lifetime count"
+                  >
+                    {tabCount.toLocaleString()}
+                  </span>
+                )}
+              </TabsTrigger>
+            );
+          })}
+        </TabsList>
+      </Tabs>
 
-      {/* Filter row */}
-      <div className="flex flex-wrap items-center gap-2 rounded-md border border-border bg-card px-3 py-2">
+      {/* Filter toolbar — flat controls on canvas, single border level */}
+      <div className="flex flex-wrap items-center gap-2">
         <div className="relative">
-          <SearchIcon className="absolute left-2.5 top-1/2 h-3 w-3 -translate-y-1/2 text-muted-foreground" />
+          <SearchIcon
+            aria-hidden="true"
+            strokeWidth={1.5}
+            className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground"
+          />
           <Input
             data-testid="alerts-search"
             placeholder="Search rule or alert id…"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
-            className="h-8 w-64 border-border bg-[var(--card-2)] pl-7 text-[11.5px]"
+            className="h-8 w-64 pl-8 text-[12px]"
           />
         </div>
-        <Select value={statusFilter} onValueChange={(v) => setStatusFilter(v as StatusFilter)}>
-          <SelectTrigger data-testid="alerts-status-filter" aria-label="Status filter" className="h-8 w-32 border-border bg-[var(--card-2)] text-[11.5px]">
-            <SelectValue placeholder="Status" />
-          </SelectTrigger>
-          <SelectContent>
-            <SelectItem value="all">All status</SelectItem>
-            <SelectItem value="new">New</SelectItem>
-            <SelectItem value="acknowledged">Acknowledged</SelectItem>
-            <SelectItem value="closed">Closed</SelectItem>
-          </SelectContent>
-        </Select>
         <Select value={severityFilter} onValueChange={(v) => setSeverityFilter(v as SeverityFilter)}>
-          <SelectTrigger data-testid="alerts-severity-filter" aria-label="Severity filter" className="h-8 w-32 border-border bg-[var(--card-2)] text-[11.5px]">
+          <SelectTrigger
+            data-testid="alerts-severity-filter"
+            aria-label="Severity filter"
+            className="h-8 w-36 text-[12px]"
+          >
             <SelectValue placeholder="Severity" />
           </SelectTrigger>
           <SelectContent>
@@ -748,7 +847,7 @@ export function Alerts() {
           <SelectTrigger
             data-testid="alerts-time-filter"
             aria-label="Time range"
-            className="h-8 w-32 border-border bg-[var(--card-2)] text-[11.5px]"
+            className="h-8 w-32 text-[12px]"
             title={timeRangeWindowTitle(timeRangeFilter)}
           >
             <SelectValue placeholder="Time" />
@@ -761,29 +860,33 @@ export function Alerts() {
             <SelectItem value="all">All time</SelectItem>
           </SelectContent>
         </Select>
-        <div className="flex-1" />
-        <div data-testid="alerts-shown-count" className="font-mono text-[10.5px] text-muted-foreground tabular-nums">
-          {alerts.length.toLocaleString()}
-          {hasMore ? '+' : ''} shown
-        </div>
+        {hasActiveFilters && (
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={clearFilters}
+            className="h-8 text-[11px] text-muted-foreground hover:text-foreground"
+          >
+            Reset
+          </Button>
+        )}
       </div>
 
       {/* Bulk action bar — appears above the table when something is selected. */}
       {showBulkBar && (
         <div className="flex flex-wrap items-center gap-2 rounded-md border border-primary/40 bg-primary/[0.04] px-3 py-2">
-          <span className="font-mono text-[11px] tabular-nums text-foreground">
-            {selectionCount} selected
+          <span className="text-[11px] text-foreground">
+            <span className="font-mono tabular-nums">{selectionCount}</span> selected
           </span>
-          <span className="text-muted-foreground/40 select-none">·</span>
           {canAck && (
             <Button
               variant="outline"
               size="sm"
               disabled={actionBusy}
               onClick={acknowledgeBulk}
-              className="h-7 border-border text-[11px]"
+              className="h-7 text-[11px]"
             >
-              <Check className=" h-3 w-3" />
+              <Check className="h-3 w-3" strokeWidth={1.5} />
               Acknowledge
             </Button>
           )}
@@ -793,9 +896,9 @@ export function Alerts() {
               size="sm"
               disabled={actionBusy}
               onClick={() => setCloseDialog({ id: null })}
-              className="h-7 border-border text-[11px]"
+              className="h-7 text-[11px]"
             >
-              <CircleCheck className=" h-3 w-3" />
+              <CircleCheck className="h-3 w-3" strokeWidth={1.5} />
               Close…
             </Button>
           )}
@@ -809,9 +912,9 @@ export function Alerts() {
                 setAssignDialog({ id: null });
                 setAssignTo('');
               }}
-              className="h-7 border-border text-[11px]"
+              className="h-7 text-[11px]"
             >
-              <UserPlus className=" h-3 w-3" />
+              <UserPlus className="h-3 w-3" strokeWidth={1.5} />
               Assign…
             </Button>
           )}
@@ -822,7 +925,7 @@ export function Alerts() {
             onClick={() => setSelected(new Set())}
             className="h-7 text-[11px] text-muted-foreground hover:text-foreground"
           >
-            <X className=" h-3 w-3" />
+            <X className="h-3 w-3" strokeWidth={1.5} />
             Clear
           </Button>
         </div>
@@ -837,7 +940,7 @@ export function Alerts() {
       {error && !isLoading && (
         <div className="rounded-md border border-destructive/30 bg-destructive/[0.05] p-4">
           <div className="flex items-center gap-2 text-destructive">
-            <AlertTriangle className="h-4 w-4" strokeWidth={2} />
+            <AlertTriangle className="h-4 w-4" strokeWidth={1.5} />
             <span className="text-[12px] font-medium">Failed to load alerts</span>
           </div>
           <p className="mt-1 text-[11px] text-muted-foreground">{error.message}</p>
@@ -850,47 +953,73 @@ export function Alerts() {
             <TableHeader>
               <TableRow className="border-border hover:bg-transparent">
                 {showSelection && (
-                <TableHead className="w-[34px] pl-3">
-                  <Checkbox
-                    checked={allVisibleSelected}
-                    onCheckedChange={toggleAll}
-                    className="h-3.5 w-3.5"
-                    aria-label="Select all"
-                  />
-                </TableHead>
+                  <TableHead className="w-[34px] pl-3">
+                    <Checkbox
+                      checked={allVisibleSelected}
+                      onCheckedChange={toggleAll}
+                      className="h-3.5 w-3.5"
+                      aria-label="Select all"
+                    />
+                  </TableHead>
                 )}
-                <SortHeader field="severity" current={sortField} dir={sortDirection} onSort={handleSort} className="w-[80px]">
+                <SortHeader
+                  field="severity"
+                  current={sortField}
+                  dir={sortDirection}
+                  onSort={handleSort}
+                  className="w-[88px] [&_button]:w-full"
+                >
                   Sev
                 </SortHeader>
-                <SortHeader field="status" current={sortField} dir={sortDirection} onSort={handleSort} className="w-[96px]">
+                <SortHeader
+                  field="status"
+                  current={sortField}
+                  dir={sortDirection}
+                  onSort={handleSort}
+                  className="w-[112px] [&_button]:w-full"
+                >
                   <Term id="alert-status" nested>
                     Status
                   </Term>
                 </SortHeader>
-                <TableHead className="w-[140px] font-mono text-[10.5px] uppercase tracking-[0.1em] text-muted-foreground">
-                  Alert
-                </TableHead>
-                <SortHeader field="rule_name" current={sortField} dir={sortDirection} onSort={handleSort}>
+                <TableHead className="w-[140px]">Alert</TableHead>
+                <SortHeader
+                  field="rule_name"
+                  current={sortField}
+                  dir={sortDirection}
+                  onSort={handleSort}
+                  className="[&_button]:w-full"
+                >
                   Rule
                 </SortHeader>
-                <SortHeader field="matched_event_count" current={sortField} dir={sortDirection} onSort={handleSort} className="w-[80px]">
+                <SortHeader
+                  field="matched_event_count"
+                  current={sortField}
+                  dir={sortDirection}
+                  onSort={handleSort}
+                  className="w-[80px] [&_button]:w-full"
+                >
                   Events
                 </SortHeader>
-                <TableHead className="w-[120px] font-mono text-[10.5px] uppercase tracking-[0.1em] text-muted-foreground">
-                  Assignee
-                </TableHead>
-                <SortHeader field="created_at" current={sortField} dir={sortDirection} onSort={handleSort} className="w-[80px]">
+                <TableHead className="w-[120px]">Assignee</TableHead>
+                <SortHeader
+                  field="created_at"
+                  current={sortField}
+                  dir={sortDirection}
+                  onSort={handleSort}
+                  className="w-[80px] [&_button]:w-full"
+                >
                   Age
                 </SortHeader>
-                <TableHead className="w-[120px]" />
+                {showSelection && <TableHead className="w-[96px]" />}
               </TableRow>
             </TableHeader>
             <TableBody>
               {filteredAlerts.length === 0 ? (
                 <TableRow>
                   <TableCell
-                    colSpan={showSelection ? 9 : 8}
-                    className="py-10 text-center text-[11.5px] text-muted-foreground"
+                    colSpan={tableColCount}
+                    className="py-10 text-center text-[12px] text-muted-foreground"
                   >
                     No alerts match the current filters.
                   </TableCell>
@@ -907,7 +1036,7 @@ export function Alerts() {
                       data-alert-id={alert.id}
                       data-selected={isSelected}
                       className={cn(
-                        'group h-9 cursor-pointer border-border transition-colors',
+                        'group h-8 cursor-pointer border-border transition-colors',
                         isSelected ? 'bg-primary/10 hover:bg-primary/12' : 'hover:bg-muted/50',
                       )}
                       onClick={() => navigate(`/alerts/${alert.id}`)}
@@ -923,28 +1052,19 @@ export function Alerts() {
                         </TableCell>
                       )}
                       <TableCell>
-                        <span
-                          className={cn(
-                            'inline-flex h-[18px] items-center rounded-sm border px-1.5 font-mono text-[10px] font-semibold tracking-wide',
-                            SEVERITY_PILL[alert.severity] || SEVERITY_PILL.informational,
-                          )}
+                        <SeverityBadge severity={alert.severity} />
+                      </TableCell>
+                      <TableCell>
+                        <StatusText
+                          tone={alertStatusTone(alert.status)}
+                          dot={alert.status === 'new'}
                         >
-                          {shortSeverity(alert.severity)}
-                        </span>
+                          {alertStatusLabel(alert.status)}
+                        </StatusText>
                       </TableCell>
                       <TableCell>
                         <span
-                          className={cn(
-                            'inline-flex h-[18px] items-center rounded-sm border px-1.5 font-mono text-[10px]',
-                            STATUS_PILL[alert.status] || STATUS_PILL.new,
-                          )}
-                        >
-                          {shortStatus(alert.status)}
-                        </span>
-                      </TableCell>
-                      <TableCell>
-                        <span
-                          className="font-mono text-[11px] tabular-nums text-foreground"
+                          className="font-mono text-[10.5px] tabular-nums text-foreground"
                           title={alert.id}
                         >
                           {shortAlertId(alert.id)}
@@ -954,7 +1074,7 @@ export function Alerts() {
                         <Link
                           to={`/alerts/${alert.id}`}
                           onClick={(e) => e.stopPropagation()}
-                          className="font-mono text-[11.5px] text-foreground hover:text-primary truncate inline-block max-w-[420px] align-middle"
+                          className="inline-block max-w-[420px] truncate align-middle font-mono text-[12px] text-foreground hover:text-primary focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring rounded-sm"
                           title={ruleName}
                         >
                           {ruleName}
@@ -968,14 +1088,14 @@ export function Alerts() {
                       <TableCell>
                         {alert.assigned_to ? (
                           <span
-                            className="font-mono text-[10.5px] text-foreground truncate inline-block max-w-[110px]"
+                            className="inline-block max-w-[110px] truncate text-[11px] text-foreground"
                             title={alertAssigneeLabel(alert)}
                           >
                             {alertAssigneeLabel(alert)}
                           </span>
                         ) : (
-                          <span className="font-mono text-[10.5px] text-muted-foreground/70">
-                            unassigned
+                          <span className="text-[11px] text-muted-foreground">
+                            Unassigned
                           </span>
                         )}
                       </TableCell>
@@ -987,56 +1107,53 @@ export function Alerts() {
                           {fmtAge(alert.created_at)}
                         </span>
                       </TableCell>
-                      <TableCell onClick={(e) => e.stopPropagation()}>
-                        <div className="flex items-center justify-end gap-1 opacity-60 transition-opacity group-hover:opacity-100">
-                          {alert.status === 'new' && canAck && (
-                            <button
-                              type="button"
-                              onClick={() => acknowledgeOne(alert.id)}
-                              disabled={actionBusy}
-                              title="Acknowledge"
-                              className="inline-flex h-6 w-6 items-center justify-center rounded-sm border border-border bg-card text-muted-foreground hover:text-foreground"
-                            >
-                              <Check className="h-3 w-3" />
-                            </button>
-                          )}
-                          {alert.status !== 'closed' && canClose && (
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setCloseDialog({ id: alert.id, ruleName })
-                              }
-                              disabled={actionBusy}
-                              title="Close"
-                              className="inline-flex h-6 w-6 items-center justify-center rounded-sm border border-border bg-card text-muted-foreground hover:text-foreground"
-                            >
-                              <CircleCheck className="h-3 w-3" />
-                            </button>
-                          )}
-                          {alert.status !== 'closed' && canAssign && (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setAssignDialog({ id: alert.id, ruleName });
-                                setAssignTo(alert.assigned_to || '');
-                              }}
-                              disabled={actionBusy}
-                              title="Assign"
-                              className="inline-flex h-6 w-6 items-center justify-center rounded-sm border border-border bg-card text-muted-foreground hover:text-foreground"
-                            >
-                              <UserPlus className="h-3 w-3" />
-                            </button>
-                          )}
-                          <button
-                            type="button"
-                            onClick={() => navigate(`/alerts/${alert.id}`)}
-                            title="Open"
-                            className="inline-flex h-6 w-6 items-center justify-center rounded-sm border border-border bg-card text-muted-foreground hover:text-foreground"
-                          >
-                            <Eye className="h-3 w-3" />
-                          </button>
-                        </div>
-                      </TableCell>
+                      {showSelection && (
+                        <TableCell onClick={(e) => e.stopPropagation()}>
+                          <div className="flex items-center justify-end gap-1 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 focus-within:opacity-100">
+                            {alert.status === 'new' && canAck && (
+                              <button
+                                type="button"
+                                onClick={() => acknowledgeOne(alert.id)}
+                                disabled={actionBusy}
+                                title="Acknowledge"
+                                aria-label="Acknowledge"
+                                className="inline-flex h-6 w-6 items-center justify-center rounded-sm border border-border bg-card text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                              >
+                                <Check className="h-3 w-3" strokeWidth={1.5} />
+                              </button>
+                            )}
+                            {alert.status !== 'closed' && canClose && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setCloseDialog({ id: alert.id, ruleName })
+                                }
+                                disabled={actionBusy}
+                                title="Close"
+                                aria-label="Close"
+                                className="inline-flex h-6 w-6 items-center justify-center rounded-sm border border-border bg-card text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                              >
+                                <CircleCheck className="h-3 w-3" strokeWidth={1.5} />
+                              </button>
+                            )}
+                            {alert.status !== 'closed' && canAssign && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setAssignDialog({ id: alert.id, ruleName });
+                                  setAssignTo(alert.assigned_to || '');
+                                }}
+                                disabled={actionBusy}
+                                title="Assign"
+                                aria-label="Assign"
+                                className="inline-flex h-6 w-6 items-center justify-center rounded-sm border border-border bg-card text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                              >
+                                <UserPlus className="h-3 w-3" strokeWidth={1.5} />
+                              </button>
+                            )}
+                          </div>
+                        </TableCell>
+                      )}
                     </TableRow>
                   );
                 })
@@ -1051,7 +1168,7 @@ export function Alerts() {
                 data-testid="alerts-load-more"
                 onClick={loadMore}
                 disabled={loadingMore}
-                className="h-7 border-border text-[11px]"
+                className="h-7 text-[11px]"
               >
                 {loadingMore ? <LoadingIcon className="h-3 w-3" /> : null}
                 Load more
@@ -1065,10 +1182,10 @@ export function Alerts() {
       <Dialog open={closeDialog != null} onOpenChange={(o) => !o && setCloseDialog(null)}>
         <DialogContent className="sm:max-w-[420px]">
           <DialogHeader>
-            <DialogTitle className="text-[14px]">
+            <DialogTitle className="text-[13px]">
               {closeDialog?.id ? 'Close alert' : `Close ${selectionCount} alert${selectionCount === 1 ? '' : 's'}`}
             </DialogTitle>
-            <DialogDescription className="text-[11.5px]">
+            <DialogDescription className="text-[12px]">
               {closeDialog?.ruleName ? (
                 <span className="font-mono">{closeDialog.ruleName}</span>
               ) : (
@@ -1077,26 +1194,26 @@ export function Alerts() {
             </DialogDescription>
           </DialogHeader>
           <div className="space-y-2 py-2">
-            <Label htmlFor="close-disposition" className="text-[11.5px]"><Term id="disposition">Disposition</Term></Label>
+            <Label htmlFor="close-disposition" className="text-[12px]"><Term id="disposition">Disposition</Term></Label>
             <Select
               value={closeDisposition}
               onValueChange={(v) => setCloseDisposition(v as Disposition)}
             >
-              <SelectTrigger id="close-disposition" className="h-8 text-[11.5px]">
+              <SelectTrigger id="close-disposition" className="h-8 text-[12px]">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value="true_positive" className="text-[11.5px]">True positive</SelectItem>
-                <SelectItem value="false_positive" className="text-[11.5px]">False positive</SelectItem>
-                <SelectItem value="benign" className="text-[11.5px]">Benign</SelectItem>
+                <SelectItem value="true_positive" className="text-[12px]">True positive</SelectItem>
+                <SelectItem value="false_positive" className="text-[12px]">False positive</SelectItem>
+                <SelectItem value="benign" className="text-[12px]">Benign</SelectItem>
               </SelectContent>
             </Select>
           </div>
           <DialogFooter>
-            <Button variant="ghost" size="sm" onClick={() => setCloseDialog(null)} className="h-8 text-[11.5px]">
+            <Button variant="ghost" size="sm" onClick={() => setCloseDialog(null)} className="h-8 text-[12px]">
               Cancel
             </Button>
-            <Button size="sm" onClick={closeBulk} className="h-8 text-[11.5px]" disabled={actionBusy}>
+            <Button size="sm" onClick={closeBulk} className="h-8 text-[12px]" disabled={actionBusy}>
               Close alert{closeDialog?.id ? '' : 's'}
             </Button>
           </DialogFooter>
@@ -1107,12 +1224,12 @@ export function Alerts() {
       <Dialog open={assignDialog != null} onOpenChange={(o) => !o && setAssignDialog(null)}>
         <DialogContent className="sm:max-w-[400px]">
           <DialogHeader>
-            <DialogTitle className="text-[14px]">
+            <DialogTitle className="text-[13px]">
               {assignDialog && assignDialog.id == null
                 ? `Assign ${selectionCount} alert${selectionCount === 1 ? '' : 's'}`
                 : 'Assign alert'}
             </DialogTitle>
-            <DialogDescription className="text-[11.5px]">
+            <DialogDescription className="text-[12px]">
               {assignDialog?.ruleName ? (
                 <span className="font-mono">{assignDialog.ruleName}</span>
               ) : (
@@ -1121,13 +1238,13 @@ export function Alerts() {
             </DialogDescription>
           </DialogHeader>
           <div className="space-y-2 py-2">
-            <Label htmlFor="assign-to" className="text-[11.5px]">Assignee</Label>
+            <Label htmlFor="assign-to" className="text-[12px]">Assignee</Label>
             <Select
               value={pickedAssignee}
               onValueChange={setAssignTo}
               disabled={assignees.loading || users.length === 0}
             >
-              <SelectTrigger id="assign-to" className="h-8 text-[11.5px]">
+              <SelectTrigger id="assign-to" className="h-8 text-[12px]">
                 <SelectValue
                   placeholder={assigneePickerPlaceholder({
                     loading: assignees.loading,
@@ -1138,9 +1255,9 @@ export function Alerts() {
               </SelectTrigger>
               <SelectContent>
                 {users.map((u) => (
-                  <SelectItem key={u.id} value={u.id} className="text-[11.5px]">
+                  <SelectItem key={u.id} value={u.id} className="text-[12px]">
                     {u.display_name}
-                    <span className="ml-2 text-muted-foreground font-mono text-[10.5px]">
+                    <span className="ml-2 font-mono text-[10.5px] text-muted-foreground">
                       {u.username}
                     </span>
                   </SelectItem>
@@ -1157,7 +1274,7 @@ export function Alerts() {
                 <button
                   type="button"
                   onClick={assignees.retry}
-                  className="font-mono text-[10.5px] underline underline-offset-2 hover:text-foreground"
+                  className="text-[11px] underline underline-offset-2 hover:text-foreground"
                 >
                   Retry
                 </button>
@@ -1165,112 +1282,16 @@ export function Alerts() {
             )}
           </div>
           <DialogFooter>
-            <Button variant="ghost" size="sm" onClick={() => setAssignDialog(null)} className="h-8 text-[11.5px]">
+            <Button variant="ghost" size="sm" onClick={() => setAssignDialog(null)} className="h-8 text-[12px]">
               Cancel
             </Button>
-            <Button size="sm" onClick={submitAssign} className="h-8 text-[11.5px]" disabled={actionBusy || !pickedAssignee}>
+            <Button size="sm" onClick={submitAssign} className="h-8 text-[12px]" disabled={actionBusy || !pickedAssignee}>
               Assign
             </Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
     </div>
-  );
-}
-
-// ---------- Sub-components ----------
-
-function StatTile({
-  label,
-  value,
-  icon: Icon,
-  tint,
-  onClick,
-  ariaLabel,
-}: {
-  label: string;
-  value: string | number;
-  icon: typeof AlertTriangle;
-  tint: string;
-  onClick?: () => void;
-  ariaLabel?: string;
-}) {
-  const body = (
-    <>
-      <div>
-        <div className="font-mono text-[9.5px] uppercase tracking-[0.14em] text-muted-foreground">
-          {label}
-        </div>
-        <div className="mt-0.5 font-mono text-[18px] font-semibold tabular-nums text-foreground">
-          {value}
-        </div>
-      </div>
-      <Icon className={cn('h-4 w-4', tint)} />
-    </>
-  );
-
-  if (onClick) {
-    return (
-      <button
-        type="button"
-        onClick={onClick}
-        aria-label={ariaLabel}
-        className={cn(
-          'flex w-full items-center justify-between rounded-md border border-border bg-card px-3 py-2.5 text-left',
-          'transition-colors hover:border-foreground/25 hover:bg-[var(--card-2)]',
-          'focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring',
-        )}
-      >
-        {body}
-      </button>
-    );
-  }
-
-  return (
-    <div className="flex items-center justify-between rounded-md border border-border bg-card px-3 py-2.5">
-      {body}
-    </div>
-  );
-}
-
-function SortHeader({
-  field,
-  current,
-  dir,
-  onSort,
-  children,
-  className,
-}: {
-  field: SortField;
-  current: SortField;
-  dir: SortDirection;
-  onSort: (field: SortField) => void;
-  children: React.ReactNode;
-  className?: string;
-}) {
-  const active = current === field;
-  return (
-    <TableHead
-      className={cn(
-        'cursor-pointer select-none font-mono text-[10.5px] uppercase tracking-[0.1em]',
-        active ? 'text-foreground' : 'text-muted-foreground hover:text-foreground',
-        className,
-      )}
-      onClick={() => onSort(field)}
-    >
-      <div className="flex items-center">
-        {children}
-        {active ? (
-          dir === 'asc' ? (
-            <ArrowUp className="ml-1 h-3 w-3" />
-          ) : (
-            <ArrowDown className="ml-1 h-3 w-3" />
-          )
-        ) : (
-          <ArrowUpDown className="ml-1 h-3 w-3 opacity-40" />
-        )}
-      </div>
-    </TableHead>
   );
 }
 

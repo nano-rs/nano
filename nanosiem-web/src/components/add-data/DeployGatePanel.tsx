@@ -9,6 +9,8 @@ import type { ReactNode } from 'react';
 import { AlertTriangle, Check, X } from 'lucide-react';
 import { LoadingIcon } from '@/components/icons/LoadingIcon';
 import { Checkbox } from '@/components/ui/checkbox';
+import { SectionLabel } from '@/components/ui/section-label';
+import { StatusText } from '@/components/ui/status-text';
 import { cn } from '@/lib/utils';
 import type { DeployGate, GateAction, GateCheck } from './deploy-gate';
 
@@ -22,12 +24,12 @@ const ACTION_LABEL: Record<GateAction, string> = {
 function GateIcon({ check, acknowledged }: { check: GateCheck; acknowledged: boolean }) {
   const tone =
     check.status === 'ok' || (check.status === 'warn' && acknowledged)
-      ? 'bg-emerald-500/20 text-emerald-500'
+      ? 'bg-success/20 text-success'
       : check.status === 'block'
         ? 'bg-destructive/20 text-destructive'
         : check.status === 'pending'
           ? 'bg-muted text-muted-foreground'
-          : 'bg-amber-500/20 text-amber-500';
+          : 'bg-warning/20 text-warning';
   return (
     <span className={cn('w-3.5 h-3.5 rounded-full flex items-center justify-center shrink-0', tone)}>
       {check.status === 'ok' ? (
@@ -64,9 +66,9 @@ export function DeployGatePanel({
 }) {
   const verb = 'Publish';
   return (
-    <div className="rounded-lg border border-border bg-background overflow-hidden" data-testid="deploy-gate">
+    <div className="rounded-md border border-border bg-background overflow-hidden" data-testid="deploy-gate">
       <div className="px-3 py-2 border-b border-border bg-card/40">
-        <div className="text-[9.5px] font-mono uppercase tracking-[0.14em] text-muted-foreground/60">Validation gate</div>
+        <SectionLabel as="div">Validation gate</SectionLabel>
       </div>
       <div className="px-3 py-3 space-y-2.5">
         {gate.checks.map((check) => (
@@ -98,7 +100,7 @@ export function DeployGatePanel({
       </div>
       {children}
       {gate.warnings.length > 0 && (
-        <div className="px-3 py-3 border-t border-border bg-amber-500/[0.04]">
+        <div className="px-3 py-3 border-t border-border bg-warning/[0.04]">
           <label className="flex items-start gap-2.5 cursor-pointer">
             <Checkbox
               checked={acknowledged}
@@ -108,26 +110,23 @@ export function DeployGatePanel({
             />
             <div>
               <div className="text-[11.5px] text-foreground leading-snug">
-                {verb} anyway with <span className="text-amber-500 font-medium">these warnings</span>
+                {verb} anyway with <span className="text-warning font-medium">these warnings</span>
               </div>
               <div className="text-[10.5px] text-muted-foreground mt-0.5 leading-relaxed">
-                {gate.warnings.map((w) => w.label).join(' · ')}
+                {gate.warnings.map((w) => w.label).join(', ')}
               </div>
             </div>
           </label>
         </div>
       )}
       <div className="px-3 py-2 border-t border-border bg-card/40 flex items-center gap-2">
-        <span
+        <StatusText
           data-testid="gate-status"
-          className={cn(
-            'inline-flex items-center gap-1.5 text-[10.5px] font-mono',
-            gate.canDeploy ? 'text-emerald-500' : 'text-amber-500',
-          )}
+          tone={gate.canDeploy ? 'success' : 'warning'}
+          className="font-mono text-[10.5px]"
         >
-          <span className={cn('w-1.5 h-1.5 rounded-full', gate.canDeploy ? 'bg-emerald-500' : 'bg-amber-500')} />
           {gate.status}
-        </span>
+        </StatusText>
       </div>
     </div>
   );

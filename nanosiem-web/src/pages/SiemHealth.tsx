@@ -75,6 +75,9 @@ import type {
 import { cn } from '@/lib/utils';
 import { formatBytes, formatUTCShort } from '@/lib/date-utils';
 import { LoadErrorBanner } from '@/components/ui/load-error-banner';
+import { MetaRow, PageHeader } from '@/components/ui/page-header';
+import { SectionLabel } from '@/components/ui/section-label';
+import { SeverityBadge, StatusText, type StatusTone } from '@/components/ui/status-text';
 import { isSuppressibleFinding } from '@/lib/siem-health-findings';
 import { watchdogReplicaState } from '@/lib/siemHealthWatchdog';
 import { Term } from '@/components/ui/term';
@@ -88,35 +91,20 @@ export type StageStatus = 'down' | 'degraded' | 'attention' | 'idle' | 'ok' | 'u
 export type OverallStatus = Exclude<StageStatus, 'idle'>;
 
 const TONE_FG: Record<Tone, string> = {
-  critical: 'text-red-700 dark:text-red-400',
-  high: 'text-amber-700 dark:text-amber-400',
-  medium: 'text-amber-700 dark:text-yellow-400',
-  good: 'text-emerald-700 dark:text-emerald-400',
+  critical: 'text-destructive',
+  high: 'text-warning',
+  medium: 'text-warning',
+  good: 'text-success',
   fg: 'text-foreground',
   'fg-2': 'text-muted-foreground',
   'fg-3': 'text-muted-foreground/70',
 };
 
-const TONE_BG: Record<Tone, string> = {
-  critical: 'bg-red-500/10 border-red-500/30',
-  high: 'bg-amber-500/10 border-amber-500/30',
-  medium: 'bg-yellow-500/10 border-yellow-500/25',
-  good: 'bg-emerald-500/10 border-emerald-500/30',
-  fg: 'bg-foreground/5 border-border',
-  'fg-2': 'bg-foreground/5 border-border',
-  'fg-3': 'bg-foreground/5 border-border',
-};
-
-// The four status tones stay as fixed oklch: they are severity signals, and a
-// DOWN dot must read the same red on every theme. The three NEUTRAL tones were
-// the problem — hardcoded to the dark theme's own greys (#A8ACB4 is literally
-// `--muted-foreground` in dark), so they carried that cast onto every other
-// theme and were near-invisible in light mode.
-const TONE_DOT: Record<Tone, string> = {
-  critical: 'oklch(62% 0.22 18)',
-  high: 'oklch(72% 0.18 28)',
-  medium: 'oklch(80% 0.15 78)',
-  good: 'oklch(70% 0.16 160)',
+const TONE_STROKE: Record<Tone, string> = {
+  critical: 'var(--destructive)',
+  high: 'var(--warning)',
+  medium: 'var(--warning)',
+  good: 'var(--success)',
   fg: 'var(--muted-foreground)',
   'fg-2': 'var(--muted-foreground)',
   'fg-3': 'var(--fg-4)',
@@ -124,14 +112,14 @@ const TONE_DOT: Record<Tone, string> = {
 
 const STATUS_META: Record<
   StageStatus,
-  { tone: Tone; label: string; pulse: boolean }
+  { tone: Tone; statusTone: StatusTone; label: string }
 > = {
-  down: { tone: 'critical', label: 'DOWN', pulse: true },
-  degraded: { tone: 'high', label: 'DEGRADED', pulse: true },
-  attention: { tone: 'medium', label: 'NEEDS ATTENTION', pulse: false },
-  idle: { tone: 'medium', label: 'IDLE', pulse: false },
-  ok: { tone: 'good', label: 'HEALTHY', pulse: false },
-  unknown: { tone: 'fg-3', label: 'N/A', pulse: false },
+  down: { tone: 'critical', statusTone: 'danger', label: 'Down' },
+  degraded: { tone: 'high', statusTone: 'warning', label: 'Degraded' },
+  attention: { tone: 'medium', statusTone: 'warning', label: 'Needs attention' },
+  idle: { tone: 'fg-2', statusTone: 'neutral', label: 'Idle' },
+  ok: { tone: 'good', statusTone: 'success', label: 'Healthy' },
+  unknown: { tone: 'fg-3', statusTone: 'neutral', label: 'N/A' },
 };
 
 const OVERALL_SEVERITY: Record<OverallStatus, number> = {
@@ -206,9 +194,9 @@ export function synthesizeStageRecommendations(
   if (items.length > 0) return items;
   const affected = stages.filter((s) => s.status === 'down' || s.status === 'degraded');
   return affected.map((stage) => {
-    const detail = [stage.headline !== '—' ? stage.headline : null, stage.subline]
+    const detail = [stage.headline !== '—' ? stage.headline : null, ...stage.sublines]
       .filter(Boolean)
-      .join(' · ');
+      .join(', ');
     let description: string;
     switch (stage.id) {
       case 'ingestion':
@@ -236,140 +224,42 @@ export function synthesizeStageRecommendations(
   });
 }
 
-function priorityToTone(priority: string): Tone {
-  switch (priority) {
-    case 'critical':
-      return 'critical';
-    case 'high':
-      return 'high';
-    case 'medium':
-      return 'medium';
-    default:
-      return 'fg-2';
-  }
-}
-
 /* ============================================================================
    PRIMITIVES
    ============================================================================ */
 
-function Eyebrow({
-  icon: Icon,
-  children,
-  className,
-}: {
-  icon?: LucideIcon;
-  children: React.ReactNode;
-  className?: string;
-}) {
-  return (
-    <div
-      className={cn(
-        'flex items-center gap-1.5 font-mono text-[10px] font-semibold uppercase tracking-[0.12em] text-muted-foreground/80',
-        className,
-      )}
-    >
-      {Icon && <Icon className="h-[11px] w-[11px]" />}
-      {children}
-    </div>
-  );
-}
-
-function Eyebrow2({
-  children,
-  className,
-}: {
-  children: React.ReactNode;
-  className?: string;
-}) {
-  return (
-    <div
-      className={cn(
-        'font-mono text-[10px] font-semibold uppercase tracking-[0.12em] text-muted-foreground/80',
-        className,
-      )}
-    >
-      {children}
-    </div>
-  );
-}
-
-function StatusPill({ status }: { status: StageStatus }) {
+function StageStatusText({ status }: { status: StageStatus }) {
   const m = STATUS_META[status];
   return (
-    <span
-      className={cn(
-        'inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 font-mono text-[10px] font-semibold uppercase tracking-[0.1em]',
-        TONE_FG[m.tone],
-        TONE_BG[m.tone],
-      )}
-    >
-      <span className="relative flex h-1.5 w-1.5">
-        {m.pulse && (
-          <span
-            className="absolute inset-0 animate-ping rounded-full opacity-50"
-            style={{ background: TONE_DOT[m.tone] }}
-          />
-        )}
-        <span
-          className="relative h-1.5 w-1.5 rounded-full"
-          style={{ background: TONE_DOT[m.tone] }}
-        />
-      </span>
+    <StatusText tone={m.statusTone} dot={status !== 'ok' && status !== 'unknown'}>
       {m.label}
-    </span>
-  );
-}
-
-function SevPill({
-  priority,
-  size = 'sm',
-}: {
-  priority: string;
-  size?: 'xs' | 'sm';
-}) {
-  const tone = priorityToTone(priority);
-  return (
-    <span
-      className={cn(
-        'inline-flex items-center gap-1 rounded border font-mono font-semibold uppercase tracking-[0.08em]',
-        size === 'xs' ? 'px-1 py-px text-[9px]' : 'px-1.5 py-0.5 text-[9.5px]',
-        TONE_FG[tone],
-        TONE_BG[tone],
-      )}
-    >
-      <span
-        className="h-[6px] w-[6px] shrink-0 rounded-full"
-        style={{ background: TONE_DOT[tone] }}
-      />
-      {priority}
-    </span>
+    </StatusText>
   );
 }
 
 function ScoreDial({
   value,
   tone,
-  size = 84,
+  size = 76,
 }: {
   value: number;
   tone: Tone;
   size?: number;
 }) {
-  const r = size / 2 - 7;
+  const r = size / 2 - 6;
   const c = 2 * Math.PI * r;
   const pct = Math.max(0, Math.min(1, value / 100));
   const dash = pct * c;
-  const color = TONE_DOT[tone];
+  const color = TONE_STROKE[tone];
   return (
     <div className="relative shrink-0" style={{ width: size, height: size }}>
-      <svg width={size} height={size} className="-rotate-90">
+      <svg width={size} height={size} className="-rotate-90" aria-hidden="true">
         <circle
           cx={size / 2}
           cy={size / 2}
           r={r}
-          stroke="var(--card)"
-          strokeWidth="6"
+          stroke="var(--border)"
+          strokeWidth="5"
           fill="none"
         />
         <circle
@@ -377,7 +267,7 @@ function ScoreDial({
           cy={size / 2}
           r={r}
           stroke={color}
-          strokeWidth="6"
+          strokeWidth="5"
           fill="none"
           strokeDasharray={`${dash} ${c - dash}`}
           strokeLinecap="round"
@@ -389,11 +279,11 @@ function ScoreDial({
             'font-semibold leading-none tabular-nums',
             TONE_FG[tone],
           )}
-          style={{ fontSize: '26px' }}
+          style={{ fontSize: '22px' }}
         >
           {value}
         </span>
-        <span className="mt-1 font-mono text-[9px] uppercase tracking-[0.12em] text-muted-foreground">
+        <span className="mt-0.5 font-mono text-[10.5px] text-muted-foreground">
           / 100
         </span>
       </div>
@@ -416,7 +306,7 @@ interface StageView {
   icon: LucideIcon;
   status: StageStatus;
   headline: string;
-  subline: string;
+  sublines: string[];
   /** Optional contextual note rendered below stage detail metrics. */
   note?: string;
 }
@@ -462,11 +352,14 @@ function buildStages(
       headline: ing
         ? `${formatCompact(ingTotal)} evt`
         : '—',
-      subline: ing
-        ? silentCount > 0
-          ? `${silentCount} source${silentCount === 1 ? '' : 's'} silent · 24h ${signed(ingDelta)}`
-          : `${ing.source_volumes.length} sources active · 24h ${signed(ingDelta)}`
-        : 'no ingestion metrics',
+      sublines: ing
+        ? [
+            silentCount > 0
+              ? `${silentCount} source${silentCount === 1 ? '' : 's'} silent`
+              : `${ing.source_volumes.length} sources active`,
+            `24h ${signed(ingDelta)}`,
+          ]
+        : ['No ingestion metrics'],
     },
     {
       id: 'parsing',
@@ -478,11 +371,13 @@ function buildStages(
       headline: m?.parsing
         ? `${formatCompact(parsedTotal)} evt`
         : '—',
-      subline: m?.parsing
-        ? parseFailHigh
-          ? `${m.parsing.high_ext_sources.length} sources with many unmapped fields`
-          : `${m.parsing.field_coverage.length} schemas tracked`
-        : 'no parsing metrics',
+      sublines: m?.parsing
+        ? [
+            parseFailHigh
+              ? `${m.parsing.high_ext_sources.length} sources with many unmapped fields`
+              : `${m.parsing.field_coverage.length} schemas tracked`,
+          ]
+        : ['No parsing metrics'],
     },
     {
       id: 'enrichment',
@@ -492,9 +387,13 @@ function buildStages(
       headline: enr
         ? `${Math.round(enr.geoip_fill_pct)}% geo`
         : '—',
-      subline: enr
-        ? `ASN ${Math.round(enr.asn_fill_pct)}% · IOC ${Math.round(enr.ioc_hit_pct)}% · identity ${Math.round(enr.identity_fill_pct)}%`
-        : 'not yet measured',
+      sublines: enr
+        ? [
+            `ASN ${Math.round(enr.asn_fill_pct)}%`,
+            `IOC ${Math.round(enr.ioc_hit_pct)}%`,
+            `Identity ${Math.round(enr.identity_fill_pct)}%`,
+          ]
+        : ['Not yet measured'],
     },
     {
       id: 'detection',
@@ -506,11 +405,12 @@ function buildStages(
           })
         : 'unknown',
       headline: det ? `${ruleCount} rules` : '—',
-      subline: det
-        ? staleCount > 0
-          ? `${staleCount} stale · ${alertSeverityTotal} alerts in 24h`
-          : `${alertSeverityTotal} alerts in 24h`
-        : 'no detection metrics',
+      sublines: det
+        ? [
+            ...(staleCount > 0 ? [`${staleCount} stale`] : []),
+            `${alertSeverityTotal} alerts in 24h`,
+          ]
+        : ['No detection metrics'],
     },
     {
       id: 'alerting',
@@ -518,11 +418,11 @@ function buildStages(
       icon: Bell,
       status: statusFromScore(report?.alerting_score ?? null, { zeroTraffic: alr != null && alrTotal === 0 }),
       headline: alr ? `${alrTotal} alerts` : '—',
-      subline: alr
+      sublines: alr
         ? alr.mean_mtta_minutes != null
-          ? `MTTA ${formatMinutes(alr.mean_mtta_minutes)} · 24h ${signed(alrDelta)}`
-          : `24h ${signed(alrDelta)} · no acks yet`
-        : 'not yet measured',
+          ? [`MTTA ${formatMinutes(alr.mean_mtta_minutes)}`, `24h ${signed(alrDelta)}`]
+          : [`24h ${signed(alrDelta)}`, 'No acks yet']
+        : ['Not yet measured'],
     },
   ];
 }
@@ -562,83 +462,49 @@ function PipelineSpine({
 }) {
   return (
     <div className="overflow-hidden rounded-md border border-border bg-card">
-      <div className="relative">
-        <div
-          className="absolute left-0 right-0 top-[42px] h-px"
-          // NAN-618 / NAN-619: was `var(--border)`, which read as a hard
-          // split in light theme. Foreground-at-low-alpha (3%) equalizes
-          // perceived weight across themes — barely-there ambient seam.
-          style={{
-            background:
-              'linear-gradient(90deg, transparent, color-mix(in srgb, var(--foreground) 3%, transparent) 8%, color-mix(in srgb, var(--foreground) 3%, transparent) 92%, transparent)',
-          }}
-        />
-        <div
-          className="relative grid"
-          style={{ gridTemplateColumns: `repeat(${stages.length}, minmax(0,1fr))` }}
-        >
-          {stages.map((s, i) => {
-            const Icon = s.icon;
-            const tone = STATUS_META[s.status].tone;
-            const isActive = activeId === s.id;
-            return (
-              <button
-                key={s.id}
-                type="button"
-                onClick={() => onSelect(s.id)}
-                className={cn(
-                  'group relative px-4 pt-4 pb-3.5 text-left transition-colors',
-                  isActive
-                    ? 'bg-foreground/[.025]'
-                    : 'hover:bg-foreground/[.02]',
-                  i < stages.length - 1 && 'border-r border-border',
-                )}
-              >
-                {isActive && (
-                  <div
-                    className="absolute bottom-0 left-0 right-0 h-[2px]"
-                    style={{ background: TONE_DOT[tone] }}
-                  />
-                )}
-                <div className="relative z-10 mb-2.5 flex items-center gap-2.5">
-                  <div
-                    className={cn(
-                      'flex h-8 w-8 items-center justify-center rounded-lg border',
-                      TONE_BG[tone],
-                    )}
-                  >
-                    <Icon className={cn('h-[14px] w-[14px]', TONE_FG[tone])} />
-                  </div>
-                  <div className="min-w-0 flex-1">
-                    <div className="text-[12.5px] font-medium leading-tight text-foreground">
-                      {s.label}
-                    </div>
-                    <Eyebrow2 className="mt-0.5">
-                      stage {String(i + 1).padStart(2, '0')}
-                    </Eyebrow2>
-                  </div>
-                  <StatusPill status={s.status} />
+      <div
+        className="grid"
+        style={{ gridTemplateColumns: `repeat(${stages.length}, minmax(0,1fr))` }}
+      >
+        {stages.map((s, i) => {
+          const Icon = s.icon;
+          const isActive = activeId === s.id;
+          return (
+            <button
+              key={s.id}
+              type="button"
+              onClick={() => onSelect(s.id)}
+              aria-pressed={isActive}
+              className={cn(
+                'group relative px-4 pt-3.5 pb-3 text-left transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring',
+                isActive
+                  ? 'bg-foreground/[.03]'
+                  : 'hover:bg-foreground/[.02]',
+                i < stages.length - 1 && 'border-r border-border',
+              )}
+            >
+              {isActive && (
+                <div className="absolute bottom-0 left-0 right-0 h-[2px] bg-primary" />
+              )}
+              <div className="mb-2 flex items-center justify-between gap-2">
+                <div className="flex min-w-0 items-center gap-1.5">
+                  <Icon className="h-3.5 w-3.5 shrink-0 text-muted-foreground" strokeWidth={1.5} />
+                  <span className="truncate text-[12px] font-medium leading-tight text-foreground">
+                    {s.label}
+                  </span>
                 </div>
-                <div className="flex items-end justify-between gap-3">
-                  <div className="min-w-0">
-                    <div
-                      className={cn(
-                        'font-semibold leading-none tabular-nums',
-                        TONE_FG[tone],
-                      )}
-                      style={{ fontSize: '22px' }}
-                    >
-                      {s.headline}
-                    </div>
-                    <div className="mt-1.5 truncate text-[11px] text-muted-foreground">
-                      {s.subline}
-                    </div>
-                  </div>
-                </div>
-              </button>
-            );
-          })}
-        </div>
+                <StageStatusText status={s.status} />
+              </div>
+              <div className="text-[20px] font-semibold leading-none tabular-nums text-foreground">
+                {s.headline}
+              </div>
+              <MetaRow
+                className="mt-1.5 gap-x-2.5 text-[10.5px]"
+                items={s.sublines}
+              />
+            </button>
+          );
+        })}
       </div>
     </div>
   );
@@ -672,27 +538,21 @@ function Narrative({
   const aiAuthored = useAiAuthored();
   return (
     <div className="rounded-md border border-border bg-card p-5">
-      <div className="mb-3 flex items-center gap-2">
-        <div className="flex h-6 w-6 items-center justify-center rounded-md border border-primary/40 bg-primary/15">
+      <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-1.5">
           {aiAuthored ? (
-            <PivtIcon className="h-[12px] w-[12px] text-primary" />
+            <PivtIcon className="h-3.5 w-3.5 text-muted-foreground" />
           ) : (
-            <ClipboardList className="h-[12px] w-[12px] text-primary" />
+            <ClipboardList className="h-3.5 w-3.5 text-muted-foreground" strokeWidth={1.5} />
           )}
+          <SectionLabel>
+            {aiAuthored ? 'Health narrative' : 'Health summary'}
+          </SectionLabel>
         </div>
-        <Eyebrow2>
-          {aiAuthored ? 'Health narrative · auto-generated' : 'Health summary · every 12h'}
-        </Eyebrow2>
-        {asOf && (
-          <>
-            <span className="font-mono text-[10px] text-muted-foreground/40">
-              ·
-            </span>
-            <span className="font-mono text-[10px] text-muted-foreground">
-              {asOf}
-            </span>
-          </>
-        )}
+        <MetaRow className="gap-x-3 text-[10.5px]">
+          <span>{aiAuthored ? 'Auto-generated' : 'Every 12h'}</span>
+          {asOf && <span className="font-mono">{asOf}</span>}
+        </MetaRow>
       </div>
       {summary ? (
         <div className={PROSE_CLASSES}>
@@ -756,19 +616,18 @@ function Recommendations({
 
   return (
     <div className="rounded-md border border-border bg-card">
-      <div className="flex items-center gap-2 border-b border-border px-4 py-3">
-        <div className="flex h-5 w-5 items-center justify-center rounded-md border border-primary/40 bg-primary/15">
-          <ListChecks className="h-[10px] w-[10px] text-primary" />
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border px-4 py-3">
+        <div className="flex items-center gap-1.5">
+          <ListChecks className="h-3.5 w-3.5 text-muted-foreground" strokeWidth={1.5} />
+          <SectionLabel>Recommended actions</SectionLabel>
         </div>
-        <Eyebrow2>Recommended actions</Eyebrow2>
-        <span className="font-mono text-[10px] text-muted-foreground/40">·</span>
-        <span className="font-mono text-[10.5px] text-muted-foreground">
+        <span className="text-[11px] tabular-nums text-muted-foreground">
           {visibleItems.length} ranked by priority
         </span>
       </div>
       {visibleItems.length === 0 ? (
         <div className="px-4 py-8 text-center">
-          <ListChecks className="mx-auto mb-2 h-5 w-5 text-muted-foreground/40" />
+          <ListChecks className="mx-auto mb-2 h-5 w-5 text-muted-foreground/40" strokeWidth={1.5} />
           <p className="text-[12px] text-muted-foreground">
             No recommendations at this time.
           </p>
@@ -777,46 +636,41 @@ function Recommendations({
         <div className="divide-y divide-border">
           {visibleItems.map((rec, i) => (
             <div key={i} className="group p-4 hover:bg-foreground/[.015]">
-              <div className="flex items-start gap-3">
-                <div className="mt-0.5 w-5 font-mono text-[10px] tabular-nums text-muted-foreground/40">
-                  {String(i + 1).padStart(2, '0')}
-                </div>
-                <div className="min-w-0 flex-1">
-                  <div className="mb-1 flex items-center gap-2">
-                    <SevPill priority={rec.priority} size="xs" />
-                    <h4 className="text-[12.5px] font-semibold text-foreground">
-                      {rec.title}
-                    </h4>
-                    {canManage && !rec.stageId && isSuppressibleFinding(rec.title) && (
-                      <SuppressFindingButton
-                        title={rec.title}
-                        onSuppress={onSuppress}
-                        isMutating={isMutating}
-                      />
-                    )}
-                  </div>
-                  <p
-                    className="text-[11.5px] leading-[1.5] text-muted-foreground"
-                    style={{ textWrap: 'pretty' }}
-                  >
-                    {rec.description}
-                  </p>
-                  {rec.stageId && onSelectStage && (
-                    <button
-                      type="button"
-                      data-testid={`inspect-stage-${rec.stageId}`}
-                      onClick={() => {
-                        onSelectStage(rec.stageId!);
-                        document
-                          .getElementById('siem-health-stage-detail')
-                          ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-                      }}
-                      className="mt-1.5 inline-flex items-center gap-1 font-mono text-[10.5px] font-medium text-primary hover:underline"
-                    >
-                      Inspect {stages.find((s) => s.id === rec.stageId)?.label ?? rec.stageId} →
-                    </button>
+              <div className="min-w-0">
+                <div className="mb-1 flex items-center gap-2">
+                  <SeverityBadge severity={rec.priority} />
+                  <h4 className="text-[12.5px] font-semibold text-foreground">
+                    {rec.title}
+                  </h4>
+                  {canManage && !rec.stageId && isSuppressibleFinding(rec.title) && (
+                    <SuppressFindingButton
+                      title={rec.title}
+                      onSuppress={onSuppress}
+                      isMutating={isMutating}
+                    />
                   )}
                 </div>
+                <p
+                  className="text-[11.5px] leading-[1.5] text-muted-foreground"
+                  style={{ textWrap: 'pretty' }}
+                >
+                  {rec.description}
+                </p>
+                {rec.stageId && onSelectStage && (
+                  <button
+                    type="button"
+                    data-testid={`inspect-stage-${rec.stageId}`}
+                    onClick={() => {
+                      onSelectStage(rec.stageId!);
+                      document
+                        .getElementById('siem-health-stage-detail')
+                        ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                    }}
+                    className="mt-1.5 inline-flex items-center gap-1 text-[11px] font-medium text-primary hover:underline"
+                  >
+                    Inspect {stages.find((s) => s.id === rec.stageId)?.label ?? rec.stageId} →
+                  </button>
+                )}
               </div>
             </div>
           ))}
@@ -829,13 +683,13 @@ function Recommendations({
             onClick={() => setShowSuppressed((s) => !s)}
             className="flex w-full items-center gap-2 px-4 py-2.5 text-left hover:bg-foreground/[.015]"
           >
-            <span className="font-mono text-[10.5px] text-muted-foreground">
+            <span className="text-[11px] tabular-nums text-muted-foreground">
               {suppressions.length} suppressed
               {suppressedHere > 0 && ` (${suppressedHere} from this report)`}
             </span>
             <span className="flex-1" />
-            <span className="font-mono text-[10.5px] text-muted-foreground/70">
-              {showSuppressed ? 'hide' : 'show'}
+            <span className="text-[11px] text-muted-foreground/70">
+              {showSuppressed ? 'Hide' : 'Show'}
             </span>
           </button>
           {showSuppressed && (
@@ -857,7 +711,7 @@ function Recommendations({
                           style={{ textWrap: 'pretty' }}
                         >
                           <span className="text-muted-foreground/60">
-                            reason:
+                            Reason:
                           </span>{' '}
                           {s.reason}
                         </p>
@@ -867,11 +721,11 @@ function Recommendations({
                           type="button"
                           onClick={() => onUndo(s.id)}
                           disabled={isMutating}
-                          className="flex items-center gap-1 rounded-md border border-border px-2 py-1 font-mono text-[10px] text-muted-foreground hover:bg-foreground/[.04] hover:text-foreground disabled:opacity-50"
+                          className="flex items-center gap-1 rounded-md border border-border px-2 py-1 text-[11px] text-muted-foreground hover:bg-foreground/[.04] hover:text-foreground disabled:opacity-50"
                           title="Show this kind of finding again"
                         >
-                          <RotateCcw className="h-3 w-3" />
-                          undo
+                          <RotateCcw className="h-3 w-3" strokeWidth={1.5} />
+                          Undo
                         </button>
                       )}
                     </div>
@@ -910,7 +764,7 @@ function SuppressFindingButton({
         <button
           type="button"
           aria-label="Mark as not an issue"
-          className="ml-auto flex h-5 w-5 shrink-0 items-center justify-center rounded-md border border-transparent text-muted-foreground/0 hover:border-border hover:text-muted-foreground group-hover:text-muted-foreground/60"
+          className="ml-auto flex h-5 w-5 shrink-0 items-center justify-center rounded-md border border-transparent text-muted-foreground/0 hover:border-border hover:text-muted-foreground group-hover:text-muted-foreground/60 group-focus-within:text-muted-foreground/60 focus-visible:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
           title="Not an issue: stop showing this kind of finding"
         >
           <X className="h-[11px] w-[11px]" />
@@ -974,7 +828,6 @@ function StageDetail({
   stage: StageView;
   report: SiemHealthReport;
 }) {
-  const tone = STATUS_META[stage.status].tone;
   const Icon = stage.icon;
   const detail =
     stage.id === 'ingestion'
@@ -991,27 +844,16 @@ function StageDetail({
 
   return (
     <div className="overflow-hidden rounded-md border border-border bg-card">
-      <div
-        className="flex items-center gap-3 border-b border-border bg-card/40 px-5 py-4"
-      >
-        <div
-          className={cn(
-            'flex h-9 w-9 items-center justify-center rounded-lg border',
-            TONE_BG[tone],
-          )}
-        >
-          <Icon className={cn('h-[16px] w-[16px]', TONE_FG[tone])} />
-        </div>
+      <div className="flex items-center gap-3 border-b border-border bg-card/40 px-5 py-3.5">
+        <Icon className="h-4 w-4 shrink-0 text-muted-foreground" strokeWidth={1.5} />
         <div className="min-w-0 flex-1">
-          <div className="flex items-center gap-2">
-            <h3 className="text-[15px] font-semibold text-foreground">
+          <div className="flex items-center gap-2.5">
+            <h3 className="text-[13px] font-semibold text-foreground">
               {stage.label}
             </h3>
-            <StatusPill status={stage.status} />
+            <StageStatusText status={stage.status} />
           </div>
-          <div className="mt-0.5 text-[11.5px] text-muted-foreground">
-            {stage.subline}
-          </div>
+          <MetaRow className="mt-0.5 gap-x-3 text-[11px]" items={stage.sublines} />
         </div>
       </div>
 
@@ -1044,7 +886,7 @@ function StageDetail({
           events in the last 48h…") that open builds should still see. */}
       {detail && !isPlaceholderDimensionDetail(detail) && (
         <div className="border-t border-border px-5 py-4">
-          <Eyebrow2 className="mb-2">Analysis</Eyebrow2>
+          <SectionLabel as="h3" className="mb-2">Analysis</SectionLabel>
           <div className={PROSE_CLASSES}>
             <Markdown>{detail}</Markdown>
           </div>
@@ -1053,7 +895,7 @@ function StageDetail({
 
       {stage.note && (
         <div className="flex items-start gap-2.5 border-t border-border bg-card/40 px-5 py-3.5">
-          <Info className="mt-0.5 h-[13px] w-[13px] shrink-0 text-muted-foreground/70" />
+          <Info className="mt-0.5 h-[13px] w-[13px] shrink-0 text-muted-foreground/70" strokeWidth={1.5} />
           <p className="text-[12px] leading-relaxed text-muted-foreground">
             {stage.note}
           </p>
@@ -1072,7 +914,10 @@ export function RemovedSourcesPanel({ sources }: { sources: RemovedSourceMetric[
   return (
     <SubPanel
       title="Removed sources"
-      subtitle={`${sources.length} deleted source${sources.length === 1 ? '' : 's'} · data still in window, not monitored`}
+      meta={[
+        `${sources.length} deleted source${sources.length === 1 ? '' : 's'}`,
+        'Data still in window, not monitored',
+      ]}
     >
       <div className="divide-y divide-border" data-testid="siem-health-removed-sources">
         {sources.map((rs) => (
@@ -1080,10 +925,6 @@ export function RemovedSourcesPanel({ sources }: { sources: RemovedSourceMetric[
             key={rs.source_type}
             className="flex items-center gap-3 px-5 py-2.5 hover:bg-foreground/[.02]"
           >
-            <span
-              className="h-[6px] w-[6px] shrink-0 rounded-full"
-              style={{ background: TONE_DOT['fg-3'] }}
-            />
             <span className="flex-1 truncate font-mono text-[12px] text-muted-foreground">
               {rs.source_type}
             </span>
@@ -1099,7 +940,7 @@ export function RemovedSourcesPanel({ sources }: { sources: RemovedSourceMetric[
             <span className="w-[100px] text-right font-mono text-[11px] tabular-nums text-muted-foreground/60">
               prior {rs.count_prior_24h.toLocaleString()}
             </span>
-            <span className="rounded bg-foreground/5 px-1.5 py-px font-mono text-[10px] uppercase tracking-[0.08em] text-muted-foreground">
+            <span className="text-[11px] text-muted-foreground">
               removed
             </span>
           </div>
@@ -1153,7 +994,7 @@ function IngestionDetail({
       ? [
           {
             key: 'failed-dicts',
-            label: 'FAILED enrichment dictionaries',
+            label: 'Failed enrichment dictionaries',
             value:
               ii.failed_logs_dictionaries.length > 0
                 ? ii.failed_logs_dictionaries.map((d) => d.name).join(', ')
@@ -1163,7 +1004,7 @@ function IngestionDetail({
           {
             key: 'inserts-vs-parts',
             label: 'Writes vs new data files on disk (1h)',
-            value: `${ii.logs_inserts_1h.toLocaleString()} inserts · ${ii.new_parts_1h.toLocaleString()} parts`,
+            value: `${ii.logs_inserts_1h.toLocaleString()} writes, ${ii.new_parts_1h.toLocaleString()} data files`,
             bad: insertsWithoutParts,
           },
           ...(ii.async_insert_failures_1h !== null
@@ -1178,13 +1019,13 @@ function IngestionDetail({
             : []),
           {
             key: 'oom',
-            label: 'MEMORY_LIMIT_EXCEEDED (24h)',
+            label: 'Memory limit exceeded (24h)',
             value: ii.memory_limit_errors.toLocaleString(),
             bad: ii.memory_limit_errors > 0,
           },
           {
             key: 'dict-update-fail',
-            label: 'CACHE_DICTIONARY_UPDATE_FAIL (24h)',
+            label: 'Dictionary cache update failures (24h)',
             value: ii.cache_dictionary_update_fails.toLocaleString(),
             bad: ii.cache_dictionary_update_fails > 0,
           },
@@ -1198,7 +1039,7 @@ function IngestionDetail({
           })),
           {
             key: 'stale-dict-refresh',
-            label: 'Stale dictionary refreshes (staging MVs)',
+            label: 'Stale enrichment dictionary refreshes',
             value:
               staleRefreshes.length > 0
                 ? staleRefreshes.map((r) => r.view).join(', ')
@@ -1250,7 +1091,7 @@ function IngestionDetail({
         label: 'Security audit events awaiting nano/spool',
         value:
           audit.overdue > 0
-            ? `${audit.overdue.toLocaleString()} · oldest ${Math.floor((audit.oldest_pending_age_secs ?? 0) / 60)} min`
+            ? `${audit.overdue.toLocaleString()} pending (oldest ${Math.floor((audit.oldest_pending_age_secs ?? 0) / 60)} min)`
             : 'none',
         bad: audit.overdue > 0,
       },
@@ -1304,10 +1145,10 @@ function IngestionDetail({
       {integrityRows.length > 0 && (
         <SubPanel
           title="Insert integrity"
-          subtitle={
+          meta={
             integrityBadCount > 0
-              ? `${integrityBadCount} storage check${integrityBadCount === 1 ? '' : 's'} failing: events may be getting lost`
-              : 'storage checks for lost events · all clear'
+              ? [`${integrityBadCount} storage check${integrityBadCount === 1 ? '' : 's'} failing: events may be getting lost`]
+              : ['Storage checks for lost events', 'All clear']
           }
         >
           <div className="divide-y divide-border">
@@ -1316,32 +1157,33 @@ function IngestionDetail({
                 key={row.key}
                 className="flex items-center gap-3 px-5 py-2.5 hover:bg-foreground/[.02]"
               >
-                <span
-                  className="h-[6px] w-[6px] shrink-0 rounded-full"
-                  style={{
-                    background: row.bad ? TONE_DOT.critical : TONE_DOT.good,
-                  }}
-                />
                 <span className="flex-1 truncate text-[12px] text-foreground">
                   {row.label}
                 </span>
-                <span
-                  className={cn(
-                    'max-w-[360px] truncate text-right font-mono text-[11px] tabular-nums',
-                    row.bad ? 'text-red-700 dark:text-red-400' : 'text-muted-foreground',
-                  )}
-                  title={row.value}
-                >
-                  {row.value}
-                </span>
+                {row.bad ? (
+                  <StatusText
+                    tone="danger"
+                    className="max-w-[360px] truncate font-mono text-[11px] tabular-nums"
+                    title={row.value}
+                  >
+                    {row.value}
+                  </StatusText>
+                ) : (
+                  <span
+                    className="max-w-[360px] truncate text-right font-mono text-[11px] tabular-nums text-muted-foreground"
+                    title={row.value}
+                  >
+                    {row.value}
+                  </span>
+                )}
               </div>
             ))}
             {ii?.last_async_insert_error && (
               <div className="px-5 py-2.5">
-                <div className="mb-1 font-mono text-[10px] uppercase tracking-[0.08em] text-muted-foreground">
-                  last flush exception
-                </div>
-                <div className="break-all font-mono text-[11px] text-red-700 dark:text-red-400">
+                <SectionLabel as="div" className="mb-1">
+                  Last flush exception
+                </SectionLabel>
+                <div className="break-all font-mono text-[11px] text-destructive">
                   {ii.last_async_insert_error}
                 </div>
               </div>
@@ -1352,10 +1194,14 @@ function IngestionDetail({
       {dictMemory.length > 0 && (
         <SubPanel
           title="Dictionary memory"
-          subtitle={
+          meta={
             dictPct !== null
-              ? `${formatBytes(dictTotal)} of ${formatBytes(dictLimit)} storage limit · ${dictPct}%${dictWarn ? ' · a reload needs this much free again' : ''}`
-              : `${formatBytes(dictTotal)} resident`
+              ? [
+                  `${formatBytes(dictTotal)} of ${formatBytes(dictLimit)} storage limit`,
+                  `${dictPct}%`,
+                  ...(dictWarn ? ['A reload needs this much free again'] : []),
+                ]
+              : [`${formatBytes(dictTotal)} resident`]
           }
         >
           <div className="divide-y divide-border">
@@ -1364,17 +1210,21 @@ function IngestionDetail({
                 key={d.name}
                 className="flex items-center gap-3 px-5 py-2.5 hover:bg-foreground/[.02]"
               >
-                <span
-                  className="h-[6px] w-[6px] shrink-0 rounded-full"
-                  style={{ background: dictWarn ? TONE_DOT.medium : TONE_DOT.good }}
-                />
                 <span className="flex-1 truncate font-mono text-[12px] text-foreground">
                   {d.name.replace(/^nanosiem\./, '')}
                 </span>
                 <span className="font-mono text-[10.5px] text-muted-foreground">
-                  {d.layout} · {d.element_count.toLocaleString()}
+                  {d.layout}
                 </span>
-                <span className="w-[84px] text-right font-mono text-[11px] tabular-nums text-muted-foreground">
+                <span className="font-mono text-[10.5px] tabular-nums text-muted-foreground">
+                  {d.element_count.toLocaleString()} entries
+                </span>
+                <span
+                  className={cn(
+                    'w-[84px] text-right font-mono text-[11px] tabular-nums',
+                    dictWarn ? 'text-warning' : 'text-muted-foreground',
+                  )}
+                >
                   {formatBytes(d.bytes_allocated)}
                 </span>
               </div>
@@ -1385,7 +1235,7 @@ function IngestionDetail({
       {metrics.silent_sources.length > 0 && (
         <SubPanel
           title={<Term id="silent-source">Silent sources</Term>}
-          subtitle={`${metrics.silent_sources.length} unexpectedly silent`}
+          meta={[`${metrics.silent_sources.length} unexpectedly silent`]}
         >
           <div className="divide-y divide-border">
             {metrics.silent_sources.map((src) => {
@@ -1396,16 +1246,10 @@ function IngestionDetail({
                 className="flex items-center gap-3 px-5 py-2.5 hover:bg-foreground/[.02]"
                 title={sv?.baseline?.assessment}
               >
-                <span
-                  className="h-[6px] w-[6px] shrink-0 rounded-full"
-                  style={{ background: TONE_DOT.critical }}
-                />
                 <span className="flex-1 truncate font-mono text-[12px] text-foreground">
                   {src}
                 </span>
-                <span className="rounded bg-foreground/5 px-1.5 py-px font-mono text-[10px] uppercase tracking-[0.08em] text-muted-foreground">
-                  silent
-                </span>
+                <StatusText tone="danger">Silent</StatusText>
               </div>
               );
             })}
@@ -1416,7 +1260,7 @@ function IngestionDetail({
       {metrics.source_volumes.length > 0 && (
         <SubPanel
           title="Active sources"
-          subtitle={`${metrics.source_volumes.length} types · sorted by volume`}
+          meta={[`${metrics.source_volumes.length} types`, 'Sorted by volume']}
         >
           <div className="divide-y divide-border">
             {[...metrics.source_volumes]
@@ -1427,49 +1271,36 @@ function IngestionDetail({
                 const displayDeltaPct = useMedian && sv.baseline
                   ? ((sv.count_24h - sv.baseline.median_daily) / sv.baseline.median_daily) * 100
                   : sv.change_pct;
-                const deltaColor = sv.baseline
+                const isAnomalous = sv.baseline
                   ? sv.baseline.unexpectedly_silent || sv.baseline.anomalous_drop
-                    ? 'text-red-700 dark:text-red-400'
-                    : displayDeltaPct > 0
-                      ? 'text-emerald-700 dark:text-emerald-400'
+                  : displayDeltaPct < -10;
+                const deltaColor = sv.baseline
+                  ? sv.baseline.unexpectedly_silent
+                    ? 'text-destructive'
+                    : sv.baseline.anomalous_drop
+                      ? 'text-warning'
                       : 'text-muted-foreground'
-                  : displayDeltaPct < 0
-                    ? 'text-red-700 dark:text-red-400'
-                    : displayDeltaPct > 0
-                      ? 'text-emerald-700 dark:text-emerald-400'
+                  : displayDeltaPct < -50
+                    ? 'text-destructive'
+                    : displayDeltaPct < -10
+                      ? 'text-warning'
                       : 'text-muted-foreground';
                 return (
               <div
                 key={sv.source_type}
                 className="flex items-center gap-3 px-5 py-2.5 hover:bg-foreground/[.02]"
+                title={sv.baseline?.assessment}
               >
-                <span
-                  className="h-[6px] w-[6px] shrink-0 rounded-full"
-                  style={{
-                    background: sv.baseline
-                      ? sv.baseline.unexpectedly_silent
-                        ? TONE_DOT.critical
-                        : sv.baseline.anomalous_drop
-                          ? TONE_DOT.high
-                          : TONE_DOT.good
-                      : sv.change_pct < -50
-                        ? TONE_DOT.critical
-                        : sv.change_pct < -10
-                          ? TONE_DOT.high
-                          : TONE_DOT.good,
-                  }}
-                  title={sv.baseline?.assessment}
-                />
                 <span className="flex-1 truncate font-mono text-[12px] text-foreground">
                   {sv.source_type}
                 </span>
                 {sv.baseline && sv.baseline.cadence !== 'steady' && (
                   <span
-                    className="rounded bg-foreground/5 px-1.5 py-px font-mono text-[10px] uppercase tracking-[0.06em] text-muted-foreground"
+                    className="text-[11px] text-muted-foreground"
                     title={sv.baseline.assessment}
                   >
                     {sv.baseline.cadence === 'low_volume'
-                      ? 'low-vol'
+                      ? 'Low volume'
                       : sv.baseline.cadence}
                   </span>
                 )}
@@ -1487,6 +1318,7 @@ function IngestionDetail({
                 <span
                   className={cn(
                     'w-[60px] text-right font-mono text-[11px] tabular-nums',
+                    isAnomalous && 'font-medium',
                     deltaColor,
                   )}
                   title={
@@ -1564,7 +1396,7 @@ function ParsingDetail({
       {cov.length > 0 && (
         <SubPanel
           title={<Term id="field-coverage">Field coverage</Term>}
-          subtitle={`${cov.length} sources · per-field fill rate`}
+          meta={[`${cov.length} sources`, 'Per-field fill rate']}
         >
           <div className="divide-y divide-border">
             {cov.slice(0, 12).map((c) => (
@@ -1652,26 +1484,13 @@ function DetectionDetail({
       {metrics.alerts_24h_by_severity.length > 0 && (
         <SubPanel
           title="Alerts by severity"
-          subtitle="last 24h"
+          meta={['Last 24h']}
         >
-          <div className="flex flex-wrap gap-2 px-5 py-3">
+          <div className="flex flex-wrap items-center gap-x-5 gap-y-2 px-5 py-3">
             {metrics.alerts_24h_by_severity.map((a) => (
-              <div
-                key={a.severity}
-                className={cn(
-                  'flex items-center gap-2 rounded border px-2.5 py-1',
-                  TONE_BG[priorityToTone(a.severity)],
-                )}
-              >
-                <span className="font-mono text-[10px] uppercase tracking-[0.08em] text-muted-foreground">
-                  {a.severity}
-                </span>
-                <span
-                  className={cn(
-                    'font-mono text-[12px] font-semibold tabular-nums',
-                    TONE_FG[priorityToTone(a.severity)],
-                  )}
-                >
+              <div key={a.severity} className="inline-flex items-center gap-2">
+                <SeverityBadge severity={a.severity} />
+                <span className="font-mono text-[12px] font-semibold tabular-nums text-foreground">
                   {a.count}
                 </span>
               </div>
@@ -1682,7 +1501,7 @@ function DetectionDetail({
       {metrics.stale_rules.length > 0 && (
         <SubPanel
           title={<Term id="stale-rule">Stale rules</Term>}
-          subtitle={`${metrics.stale_rules.length} haven't matched in 30d+`}
+          meta={[`${metrics.stale_rules.length} haven't matched in 30d+`]}
         >
           <div className="divide-y divide-border">
             {metrics.stale_rules.slice(0, 10).map((r) => (
@@ -1690,16 +1509,12 @@ function DetectionDetail({
                 key={r.rule_name}
                 className="flex items-center gap-3 px-5 py-2.5 hover:bg-foreground/[.02]"
               >
-                <span
-                  className="h-[6px] w-[6px] shrink-0 rounded-full"
-                  style={{ background: TONE_DOT.medium }}
-                />
                 <span className="flex-1 truncate font-mono text-[12px] text-foreground">
                   {r.rule_name}
                 </span>
-                <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
+                <StatusText tone="warning" className="font-mono tabular-nums">
                   {r.days_since_match}d since match
-                </span>
+                </StatusText>
               </div>
             ))}
           </div>
@@ -1708,10 +1523,13 @@ function DetectionDetail({
       {metrics.noisy_rules.length > 0 && (
         <SubPanel
           title={<Term id="noisy-rule">Noisy rules</Term>}
-          subtitle={
+          meta={
             alertingNoisyCount === metrics.noisy_rules.length
-              ? `${metrics.noisy_rules.length} firing heavily`
-              : `${alertingNoisyCount} alerting · ${metrics.noisy_rules.length - alertingNoisyCount} live signal-only`
+              ? [`${metrics.noisy_rules.length} firing heavily`]
+              : [
+                  `${alertingNoisyCount} alerting`,
+                  `${metrics.noisy_rules.length - alertingNoisyCount} live signal-only`,
+                ]
           }
         >
           <div className="divide-y divide-border">
@@ -1720,13 +1538,13 @@ function DetectionDetail({
                 key={r.rule_name}
                 className="flex items-center gap-3 px-5 py-2.5 hover:bg-foreground/[.02]"
               >
-                <SevPill priority={r.severity} size="xs" />
+                <SeverityBadge severity={r.severity} />
                 <span className="flex-1 truncate font-mono text-[12px] text-foreground">
                   {r.rule_name}
                 </span>
                 {r.mode && (
                   <span
-                    className="rounded bg-foreground/5 px-1.5 py-px font-mono text-[10px] uppercase tracking-[0.06em] text-muted-foreground"
+                    className="text-[11px] text-muted-foreground"
                     title={
                       r.mode.toLowerCase() === 'live'
                         ? 'Live signal-only rule (does not generate alerts or dock detection score)'
@@ -1783,7 +1601,7 @@ function EnrichmentDetail({
       {metrics.per_source_coverage.length > 0 && (
         <SubPanel
           title="Per-source coverage"
-          subtitle={`top ${metrics.per_source_coverage.length} sources by volume · last 24h`}
+          meta={[`Top ${metrics.per_source_coverage.length} sources by volume`, 'Last 24h']}
         >
           <div className="divide-y divide-border">
             {metrics.per_source_coverage.slice(0, 12).map((sv) => (
@@ -1867,15 +1685,12 @@ function AlertingDetail({
         ]}
       />
       {metrics.by_status.length > 0 && (
-        <SubPanel title="Alerts by status" subtitle="last 24h">
-          <div className="flex flex-wrap gap-2 px-5 py-3">
+        <SubPanel title="Alerts by status" meta={['Last 24h']}>
+          <div className="flex flex-wrap items-center gap-x-5 gap-y-2 px-5 py-3">
             {metrics.by_status.map((s) => (
-              <div
-                key={s.status}
-                className="flex items-center gap-2 rounded border border-border bg-foreground/5 px-2.5 py-1"
-              >
-                <span className="font-mono text-[10px] uppercase tracking-[0.08em] text-muted-foreground">
-                  {s.status}
+              <div key={s.status} className="inline-flex items-center gap-2">
+                <span className="text-[11px] capitalize text-muted-foreground">
+                  {s.status.replace(/_/g, ' ')}
                 </span>
                 <span className="font-mono text-[12px] font-semibold tabular-nums text-foreground">
                   {s.count}
@@ -1885,28 +1700,28 @@ function AlertingDetail({
           </div>
         </SubPanel>
       )}
-      <SubPanel title="Routing & delivery" subtitle="current state">
+      <SubPanel title="Routing & delivery" meta={['Current state']}>
         <div className="grid grid-cols-2 gap-4 px-5 py-3 text-[12px] md:grid-cols-4">
           <div>
-            <Eyebrow2>Active webhooks</Eyebrow2>
+            <SectionLabel as="div">Active webhooks</SectionLabel>
             <div className="mt-1 font-mono text-[16px] font-semibold tabular-nums text-foreground">
               {metrics.active_webhooks}
             </div>
           </div>
           <div>
-            <Eyebrow2>Deliveries / 24h</Eyebrow2>
+            <SectionLabel as="div">Deliveries / 24h</SectionLabel>
             <div className="mt-1 font-mono text-[16px] font-semibold tabular-nums text-foreground">
               {metrics.webhook_deliveries_24h.toLocaleString()}
             </div>
           </div>
           <div>
-            <Eyebrow2>Routing rules</Eyebrow2>
+            <SectionLabel as="div">Routing rules</SectionLabel>
             <div className="mt-1 font-mono text-[16px] font-semibold tabular-nums text-foreground">
               {metrics.active_routing_rules}
             </div>
           </div>
           <div>
-            <Eyebrow2>Prior 24h volume</Eyebrow2>
+            <SectionLabel as="div">Prior 24h volume</SectionLabel>
             <div className="mt-1 font-mono text-[16px] font-semibold tabular-nums text-muted-foreground">
               {prior.toLocaleString()}
             </div>
@@ -1943,28 +1758,27 @@ function MetricsGrid({ items }: { items: MetricSpec[] }) {
             i < items.length - 1 && 'border-r border-border',
           )}
         >
-          <Eyebrow2>{m.label}</Eyebrow2>
+          <SectionLabel as="div">{m.label}</SectionLabel>
           <div
             className={cn(
-              'mt-1.5 font-semibold tabular-nums',
+              'mt-1.5 text-[20px] font-semibold leading-[1.05] tabular-nums',
               TONE_FG[m.tone],
             )}
-            style={{ fontSize: '20px', lineHeight: '1.05' }}
           >
             {m.value}
           </div>
           {m.delta != null && (
             <div
               className={cn(
-                'mt-1 font-mono text-[10.5px]',
+                'mt-1 text-[10.5px] tabular-nums',
                 m.delta < 0
-                  ? 'text-red-700 dark:text-red-400'
+                  ? 'text-destructive'
                   : m.delta > 0
-                    ? 'text-emerald-700 dark:text-emerald-400'
+                    ? 'text-success'
                     : 'text-muted-foreground',
               )}
             >
-              {signed(m.delta)} · 24h
+              <span className="font-mono">{signed(m.delta)}</span> vs prior 24h
             </div>
           )}
         </div>
@@ -1992,7 +1806,7 @@ function CoverageCell({ label, pct }: { label: string; pct: number }) {
   const tone = coverageTone(pct);
   return (
     <div className="flex items-center gap-1.5">
-      <span className="font-mono text-[10px] uppercase tracking-[0.08em] text-muted-foreground/70">
+      <span className="font-mono text-[10.5px] text-muted-foreground">
         {label}
       </span>
       <span
@@ -2008,12 +1822,12 @@ function CoverageCell({ label, pct }: { label: string; pct: number }) {
 }
 
 /** NAN-5450: data volume usage; mirrors DISK_WARN_FRACTION / DISK_CRITICAL_FRACTION. */
-const DISK_TONE: Record<DiskHealthReport['status'], Tone> = {
-  ok: 'good',
-  unknown: 'fg-3',
-  warning: 'high',
-  critical: 'critical',
-  imminent: 'critical',
+const DISK_STATUS_TONE: Record<DiskHealthReport['status'], StatusTone> = {
+  ok: 'neutral',
+  unknown: 'neutral',
+  warning: 'warning',
+  critical: 'danger',
+  imminent: 'danger',
 };
 
 const DISK_COMPONENT_LABEL: Record<DiskHealthReport['volumes'][number]['component'], string> = {
@@ -2037,28 +1851,38 @@ export function DiskPanel({ disk }: { disk: DiskHealthReport }) {
   return (
     <SubPanel
       title="Disks"
-      subtitle={
+      meta={
         alarming > 0
-          ? `${alarming} volume${alarming === 1 ? '' : 's'} at or above ${Math.round(disk.warn_fraction * 100)}%`
-          : `warn ${Math.round(disk.warn_fraction * 100)}% · critical ${Math.round(disk.critical_fraction * 100)}%`
+          ? [`${alarming} volume${alarming === 1 ? '' : 's'} at or above ${Math.round(disk.warn_fraction * 100)}%`]
+          : [
+              `Warn ${Math.round(disk.warn_fraction * 100)}%`,
+              `Critical ${Math.round(disk.critical_fraction * 100)}%`,
+            ]
       }
     >
       <div className="divide-y divide-border">
         {disk.volumes.map((v) => {
-          const tone = DISK_TONE[v.level];
+          const isAlarming =
+            v.level === 'warning' || v.level === 'critical' || v.level === 'imminent';
           const key = `${v.component}:${v.host ?? '-'}:${v.name}`;
+          const usageLabel =
+            v.usage_fraction !== undefined ? `${(v.usage_fraction * 100).toFixed(1)}%` : v.level;
           return (
             <div key={key} className="flex items-center gap-3 px-5 py-2.5 hover:bg-foreground/[.02]">
-              <span className="h-[6px] w-[6px] shrink-0 rounded-full" style={{ background: TONE_DOT[tone] }} />
               <span className="w-[110px] shrink-0 text-[12px] text-foreground">
                 {DISK_COMPONENT_LABEL[v.component]}
               </span>
-              <span className="flex-1 truncate font-mono text-[11px] text-muted-foreground" title={v.detail}>
-                {[v.host, v.name].filter(Boolean).join(' · ')}
-                {v.total_bytes !== undefined &&
-                  v.free_bytes !== undefined &&
-                  ` · ${formatBytes(v.total_bytes - v.free_bytes)} / ${formatBytes(v.total_bytes)}`}
-              </span>
+              <MetaRow
+                className="flex-1 gap-x-3 font-mono text-[11px]"
+                title={v.detail}
+                items={[
+                  v.host,
+                  v.name,
+                  v.total_bytes !== undefined && v.free_bytes !== undefined
+                    ? `${formatBytes(v.total_bytes - v.free_bytes)} / ${formatBytes(v.total_bytes)}`
+                    : null,
+                ]}
+              />
               <span
                 className="w-[96px] shrink-0 text-right font-mono text-[10.5px] tabular-nums text-muted-foreground"
                 data-testid="disk-forecast"
@@ -2066,14 +1890,25 @@ export function DiskPanel({ disk }: { disk: DiskHealthReport }) {
               >
                 {v.forecast?.hours_to_full !== undefined ? `full ~${formatHours(v.forecast.hours_to_full)}` : ''}
               </span>
-              <span className={cn('w-[64px] shrink-0 text-right font-mono text-[11px] tabular-nums', TONE_FG[tone])}>
-                {v.usage_fraction !== undefined ? `${(v.usage_fraction * 100).toFixed(1)}%` : v.level}
-              </span>
+              <div className="w-[72px] shrink-0 text-right">
+                {isAlarming ? (
+                  <StatusText
+                    tone={DISK_STATUS_TONE[v.level]}
+                    className="justify-end font-mono text-[11px] tabular-nums"
+                  >
+                    {usageLabel}
+                  </StatusText>
+                ) : (
+                  <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
+                    {usageLabel}
+                  </span>
+                )}
+              </div>
             </div>
           );
         })}
         {disk.notes.map((note) => (
-          <div key={note} className="px-5 py-2 font-mono text-[10.5px] text-muted-foreground/70">
+          <div key={note} className="px-5 py-2 text-[11px] text-muted-foreground">
             {note}
           </div>
         ))}
@@ -2084,27 +1919,18 @@ export function DiskPanel({ disk }: { disk: DiskHealthReport }) {
 
 function SubPanel({
   title,
-  subtitle,
+  meta,
   children,
 }: {
   title: React.ReactNode;
-  subtitle?: string;
+  meta?: React.ReactNode[];
   children: React.ReactNode;
 }) {
   return (
     <div className="border-b border-border last:border-b-0">
-      <div className="flex items-center gap-2 border-b border-border bg-card/40 px-5 py-3">
-        <Eyebrow2>{title}</Eyebrow2>
-        {subtitle && (
-          <>
-            <span className="font-mono text-[10px] text-muted-foreground/40">
-              ·
-            </span>
-            <span className="font-mono text-[10.5px] text-muted-foreground">
-              {subtitle}
-            </span>
-          </>
-        )}
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-card/40 px-5 py-2.5">
+        <SectionLabel as="h3">{title}</SectionLabel>
+        {meta && meta.length > 0 && <MetaRow className="gap-x-3 text-[10.5px]" items={meta} />}
       </div>
       {children}
     </div>
@@ -2280,16 +2106,13 @@ export function SiemHealth() {
   if (isLoading) {
     return (
       <div className="flex flex-col px-6 pt-5 pb-6">
-        <div className="flex items-end gap-3">
-          <div>
-            <Eyebrow icon={HeartPulse}>SIEM health</Eyebrow>
-            <h1 className="mt-1 text-[20px] font-semibold tracking-[-0.015em] text-foreground">
-              Loading latest health report…
-            </h1>
-          </div>
-        </div>
+        <PageHeader
+          breadcrumb="SIEM Health"
+          title="Loading latest health report…"
+          description="Monitor storage capacity, ingestion latency, detection health, and scheduled platform checks."
+        />
         <div className="mt-8 flex items-center justify-center py-16">
-          <RefreshCw className="h-5 w-5 animate-spin text-muted-foreground" />
+          <RefreshCw className="h-5 w-5 animate-spin text-muted-foreground" strokeWidth={1.5} />
         </div>
         <SystemHealthEventsPanel />
       </div>
@@ -2300,14 +2123,11 @@ export function SiemHealth() {
   if (reportError) {
     return (
       <div className="flex flex-col px-6 pt-5 pb-6">
-        <div className="flex items-end gap-3">
-          <div className="min-w-0">
-            <Eyebrow icon={HeartPulse}>SIEM health</Eyebrow>
-            <h1 className="mt-1 text-[20px] font-semibold tracking-[-0.015em] text-foreground">
-              Health report unavailable
-            </h1>
-          </div>
-        </div>
+        <PageHeader
+          breadcrumb="SIEM Health"
+          title="Health report unavailable"
+          description="Monitor storage capacity, ingestion latency, detection health, and scheduled platform checks."
+        />
         <LoadErrorBanner
           className="mt-4"
           what="the latest health report"
@@ -2325,21 +2145,22 @@ export function SiemHealth() {
   if (!report) {
     return (
       <div className="flex flex-col px-6 pt-5 pb-6">
-        <div className="flex items-end gap-3">
-          <div className="min-w-0">
-            <Eyebrow icon={HeartPulse}>SIEM health</Eyebrow>
-            <h1 className="mt-1 text-[20px] font-semibold tracking-[-0.015em] text-foreground">
-              No health reports yet
-            </h1>
-            <p className="mt-0.5 font-mono text-[10.5px] text-muted-foreground">
-              checks run every <span className="text-foreground">12h</span>
-            </p>
-          </div>
-        </div>
+        <PageHeader
+          breadcrumb="SIEM Health"
+          title="No health reports yet"
+          description="Monitor storage capacity, ingestion latency, detection health, and scheduled platform checks."
+          meta={
+            <MetaRow>
+              <span>
+                Checks run every <span className="font-mono text-foreground">12h</span>
+              </span>
+            </MetaRow>
+          }
+        />
         <SystemHealthEventsPanel />
         {sourceHealth}
         <div className="mt-8 rounded-md border border-border bg-card px-6 py-12 text-center">
-          <HeartPulse className="mx-auto mb-3 h-8 w-8 text-muted-foreground/40" />
+          <HeartPulse className="mx-auto mb-3 h-8 w-8 text-muted-foreground/40" strokeWidth={1.5} />
           <p className="text-[12px] text-muted-foreground">
             Results appear after the first check.
           </p>
@@ -2355,6 +2176,7 @@ export function SiemHealth() {
                   'h-[12px] w-[12px]',
                   triggerMutation.isPending && 'animate-spin',
                 )}
+                strokeWidth={1.5}
               />
               {triggerMutation.isPending
                 ? 'Running…'
@@ -2378,17 +2200,20 @@ export function SiemHealth() {
   return (
     <div className="flex flex-col px-6 pt-5 pb-6">
       {/* Header */}
-      <div className="flex items-end justify-between gap-4">
-        <div className="flex min-w-0 items-center gap-4">
-          <ScoreDial value={report.overall_score} tone={overallTone} size={84} />
-          <div>
-            <Eyebrow icon={HeartPulse}>SIEM health</Eyebrow>
-            <h1 className="mt-1 flex items-center gap-2.5 text-[20px] font-semibold tracking-[-0.015em] text-foreground">
+      <div className="flex items-center gap-4">
+        <ScoreDial value={report.overall_score} tone={overallTone} size={76} />
+        <PageHeader
+          className="min-w-0 flex-1 items-center"
+          breadcrumb="SIEM Health"
+          title={
+            <>
               {headline.prefix}{' '}
               <span className={TONE_FG[overallTone]}>{headline.label}</span>
-              <StatusPill status={overallStatus} />
-            </h1>
-            <p className="mt-1 flex flex-wrap items-center gap-2 text-[12px] text-muted-foreground">
+            </>
+          }
+          description="Monitor storage capacity, ingestion latency, detection health, and scheduled platform checks."
+          meta={
+            <MetaRow>
               <span>
                 <Term id="siem-health-score">Score</Term>{' '}
                 <span
@@ -2398,43 +2223,40 @@ export function SiemHealth() {
                   {report.overall_score}
                 </span>
               </span>
-              <span className="text-muted-foreground/40">·</span>
-              <span className="flex items-center gap-1 font-mono">
-                <Clock className="h-3 w-3" />
+              <span className="inline-flex items-center gap-1 font-mono">
+                <Clock className="h-3 w-3" strokeWidth={1.5} />
                 {checkedAt}
               </span>
               {report.duration_ms != null && (
-                <>
-                  <span className="text-muted-foreground/40">·</span>
-                  <span className="font-mono">
-                    completed in{' '}
-                    <span className="text-foreground">
-                      {report.duration_ms}ms
-                    </span>
+                <span>
+                  Completed in{' '}
+                  <span className="font-mono tabular-nums text-foreground">
+                    {report.duration_ms}ms
                   </span>
-                </>
+                </span>
               )}
-            </p>
-          </div>
-        </div>
-        {isAdmin && (
-          <div className="flex shrink-0 items-center gap-2">
-            <button
-              type="button"
-              onClick={() => triggerMutation.mutate()}
-              disabled={triggerMutation.isPending}
-              className="flex h-8 items-center gap-1.5 rounded-md bg-primary px-3 text-[11.5px] font-medium text-primary-foreground hover:bg-primary/90 disabled:opacity-60"
-            >
-              <RefreshCw
-                className={cn(
-                  'h-[12px] w-[12px]',
-                  triggerMutation.isPending && 'animate-spin',
-                )}
-              />
-              {triggerMutation.isPending ? 'Running…' : 'Run health check'}
-            </button>
-          </div>
-        )}
+            </MetaRow>
+          }
+          actions={
+            isAdmin ? (
+              <button
+                type="button"
+                onClick={() => triggerMutation.mutate()}
+                disabled={triggerMutation.isPending}
+                className="flex h-8 items-center gap-1.5 rounded-md bg-primary px-3 text-[11.5px] font-medium text-primary-foreground hover:bg-primary/90 disabled:opacity-60"
+              >
+                <RefreshCw
+                  className={cn(
+                    'h-[12px] w-[12px]',
+                    triggerMutation.isPending && 'animate-spin',
+                  )}
+                  strokeWidth={1.5}
+                />
+                {triggerMutation.isPending ? 'Running…' : 'Run health check'}
+              </button>
+            ) : undefined
+          }
+        />
       </div>
 
       <SystemHealthEventsPanel />
@@ -2486,16 +2308,20 @@ export function SiemHealth() {
       </div>
 
       {/* Footer hint */}
-      <div className="mt-3 flex items-center font-mono text-[10.5px] tabular-nums text-muted-foreground">
-        health checks run every{' '}
-        <span className="px-1 text-foreground">12h</span>
-        <span className="mx-2 text-muted-foreground/40">·</span>
-        {aiAuthored
-          ? 'narrative regenerated when scores change materially'
-          : 'summary recomputed from live metrics on every run'}
-        <span className="flex-1" />
-        <span>click a stage to drill in</span>
-      </div>
+      <MetaRow className="mt-3 justify-between text-[10.5px]">
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+          <span>
+            Health checks run every{' '}
+            <span className="font-mono text-foreground">12h</span>
+          </span>
+          <span>
+            {aiAuthored
+              ? 'Narrative regenerated when scores change materially'
+              : 'Summary recomputed from live metrics on every run'}
+          </span>
+        </div>
+        <span>Click a stage to drill in</span>
+      </MetaRow>
     </div>
   );
 }

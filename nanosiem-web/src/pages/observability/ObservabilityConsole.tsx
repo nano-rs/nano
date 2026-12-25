@@ -28,6 +28,7 @@ import { useDocumentTitle } from '@/hooks/useDocumentTitle';
 import { useBreadcrumbTitle } from '@/hooks/useBreadcrumbTitle';
 import { toApiTimeRange, type TimeRangeValue } from '@/hooks/use-api';
 import { DateTimeRangePicker } from '@/components/ui/date-time-range-picker';
+import { PageHeader } from '@/components/ui/page-header';
 import { cn } from '@/lib/utils';
 import { useAuth } from '@/contexts/AuthContext';
 import type { ObservabilityTab, ObservabilityTabProps } from './types';
@@ -210,13 +211,13 @@ export function ObservabilityConsole() {
 
   return (
     <div className="px-4 py-3 w-full">
-      {/* Page header matching Pipelines chrome: title + time range. Global TopBar owns the breadcrumb. */}
-      <header className="mb-2.5 flex flex-wrap items-center gap-2">
-        <h1 className="mr-auto text-[16px] font-semibold tracking-[-0.01em] text-foreground">
-          Observability
-        </h1>
-        <DateTimeRangePicker value={timeRange} onChange={setTimeRange} variant="search" />
-      </header>
+      {/* Page header: title + 1-line description + time range. Global TopBar owns the breadcrumb. */}
+      <PageHeader
+        className="mb-2.5"
+        title="Observability"
+        description="Inspect service health, distributed traces, metrics, infrastructure, and SLOs."
+        actions={<DateTimeRangePicker value={timeRange} onChange={setTimeRange} variant="search" />}
+      />
 
       {/* Tab row */}
       <div className="flex items-center gap-3 border-b border-border pb-2.5 mb-3">

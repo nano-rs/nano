@@ -1022,6 +1022,15 @@ impl DetectionService {
         query: &str,
         dataset: Option<&str>,
     ) -> Result<(), DetectionError> {
+        if Self::query_targets_deviations(dataset, query)
+            && !self.search_service.supports_deviations_dataset()
+        {
+            return Err(DetectionError::InvalidQuery(
+                "DEVIATIONS_UNSUPPORTED_BACKEND: Continuous baselines and dataset=deviations \
+                 require the nano/spool storage engine."
+                    .to_string(),
+            ));
+        }
         Self::validate_rule_query_with_profile(self.active_profile.as_ref(), query, dataset)
     }
 
@@ -1036,33 +1045,44 @@ impl DetectionService {
         query: &str,
         dataset: Option<&str>,
     ) -> Result<(), DetectionError> {
-        let parsed =
-            parse_query(query).map_err(|e| DetectionError::QueryParseError(e.to_string()))?;
-        if query.to_ascii_lowercase().contains("dataset=") {
+        let (parseable_query, parsed_dataset, inline_selected) =
+            Self::resolve_effective_rule_dataset(dataset, query)?;
+        let parsed = parse_query(&parseable_query)
+            .map_err(|e| DetectionError::QueryParseError(e.to_string()))?;
+        // 2.7.3-rc.1: behavioral rules targeting `Dataset::Deviations` (explicitly,
+        // via inline `dataset=deviations` / `dataset=deviation`, or via subsearch)
+        // MUST consume reproducible statistical measurements only — NEVER relative
+        // `rank` or `priority_score`.
+        Self::validate_deviations_rule_query_ast(parsed_dataset, &parsed)?;
+        if inline_selected && parsed_dataset != crate::query::Dataset::Deviations {
             return Ok(());
         }
         let dataset_profile;
-        let profile: &dyn crate::schema::SchemaProfile =
-            match crate::query::Dataset::from_selector(dataset.unwrap_or("logs")) {
-                crate::query::Dataset::Logs => logs_profile,
-                crate::query::Dataset::Spans => {
-                    dataset_profile = crate::schema::profile_for_id(crate::schema::SchemaId::Spans);
-                    dataset_profile.as_ref()
-                }
-                crate::query::Dataset::Metrics => {
-                    dataset_profile =
-                        crate::schema::profile_for_id(crate::schema::SchemaId::Metrics);
-                    dataset_profile.as_ref()
-                }
-                crate::query::Dataset::Risk => {
-                    dataset_profile = crate::schema::profile_for_id(crate::schema::SchemaId::Risk);
-                    dataset_profile.as_ref()
-                }
-                crate::query::Dataset::Signals => {
-                    dataset_profile = crate::schema::profile_for_id(crate::schema::SchemaId::Signals);
-                    dataset_profile.as_ref()
-                }
-            };
+        let profile: &dyn crate::schema::SchemaProfile = match parsed_dataset {
+            crate::query::Dataset::Logs => logs_profile,
+            crate::query::Dataset::Deviations => {
+                dataset_profile =
+                    crate::schema::profile_for_id(crate::schema::SchemaId::Deviations);
+                dataset_profile.as_ref()
+            }
+            crate::query::Dataset::Spans => {
+                dataset_profile = crate::schema::profile_for_id(crate::schema::SchemaId::Spans);
+                dataset_profile.as_ref()
+            }
+            crate::query::Dataset::Metrics => {
+                dataset_profile =
+                    crate::schema::profile_for_id(crate::schema::SchemaId::Metrics);
+                dataset_profile.as_ref()
+            }
+            crate::query::Dataset::Risk => {
+                dataset_profile = crate::schema::profile_for_id(crate::schema::SchemaId::Risk);
+                dataset_profile.as_ref()
+            }
+            crate::query::Dataset::Signals => {
+                dataset_profile = crate::schema::profile_for_id(crate::schema::SchemaId::Signals);
+                dataset_profile.as_ref()
+            }
+        };
         match crate::query::validation::validate_query_fields_with_profile(&parsed, Some(profile))
             .into_iter()
             .next()

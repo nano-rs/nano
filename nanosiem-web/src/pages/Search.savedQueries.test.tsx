@@ -85,7 +85,6 @@ vi.mock('@/components/search', () => ({
   TimelineVisualization: () => null,
   FieldsPanel: () => null,
   SearchJobsModal: () => null,
-  PrevalenceSlider: () => null,
   DatasetSelector: () => null,
   SearchResults: () => null,
   SearchQueryInput: ({ onQueryChange, onSearch }: { onQueryChange: (q: string) => void; onSearch: (...a: unknown[]) => void }) => (

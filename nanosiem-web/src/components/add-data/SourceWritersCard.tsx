@@ -20,20 +20,21 @@ import { LoadingIcon } from '@/components/icons/LoadingIcon';
 
 import { Button } from '@/components/ui/button';
 import { ConfirmDialog } from '@/components/ui/confirm-dialog';
+import { SectionLabel } from '@/components/ui/section-label';
+import { StatusText, type StatusTone } from '@/components/ui/status-text';
 import { useToast } from '@/hooks/use-toast';
 import { api, ApiClientError } from '@/lib/api';
 import { INGEST_TOKENS_QUERY_KEY, type IngestToken } from '@/lib/api/ingest-tokens';
 import { CONNECT_STATUS_QUERY_KEY, connectDetailQueryKey } from '@/lib/api/log-source-connect';
 import { DIRECT_PROTOCOLS, INGEST_ENDPOINT_QUERY_KEY, issuableSlugs, type AddDataSource } from '@/lib/add-data-sources';
 import { formatRelativeCompact, formatUTC } from '@/lib/date-utils';
-import { cn } from '@/lib/utils';
 import { IssueCredentialPanel, ISSUE_TOKEN_PERMISSION } from './IssueCredentialPanel';
 import { Term } from '@/components/ui/term';
 
-const STATE_TONE: Record<IngestToken['state'], string> = {
-  active: 'text-emerald-500 border-emerald-500/40',
-  unbound: 'text-amber-500 border-amber-500/40',
-  revoked: 'text-muted-foreground border-border',
+const STATE_TONE: Record<IngestToken['state'], StatusTone> = {
+  active: 'success',
+  unbound: 'warning',
+  revoked: 'neutral',
 };
 
 export function SourceWritersCard({
@@ -105,7 +106,7 @@ export function SourceWritersCard({
   return (
     <div id="source-credentials" className="rounded-md border border-border bg-card" data-testid="source-writers">
       <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 px-4 py-2 border-b border-border">
-        <span className="font-mono text-[10.5px] font-semibold uppercase tracking-[0.12em] text-muted-foreground">Credentials</span>
+        <SectionLabel as="div">Credentials</SectionLabel>
         <span className="text-[12px] font-semibold text-foreground">Can write this source</span>
         <span className="font-mono text-[11px] px-1.5 py-px rounded-[3px] bg-muted text-muted-foreground tabular-nums">
           {detail ? writers.length : '—'}
@@ -140,7 +141,7 @@ export function SourceWritersCard({
           {endpoint.data ? (
             <IssueCredentialPanel endpoint={endpoint.data} source={source} logSourceId={logSourceId} searchField={searchField} />
           ) : endpoint.error ? (
-            <div className="text-[11.5px] text-red-500" role="alert">Could not load the <Term id="ingest-endpoint">ingest endpoint</Term>: {endpoint.error.message}</div>
+            <div className="text-[11.5px] text-destructive" role="alert">Could not load the <Term id="ingest-endpoint">ingest endpoint</Term>: {endpoint.error.message}</div>
           ) : (
             <div className="flex items-center gap-2 text-[11.5px] text-muted-foreground"><LoadingIcon className="w-3.5 h-3.5" /> Loading your ingest endpoint…</div>
           )}
@@ -152,7 +153,7 @@ export function SourceWritersCard({
           <LoadingIcon className="w-3.5 h-3.5" /> Loading credentials…
         </div>
       ) : query.error ? (
-        <div className="px-4 py-3 text-[11.5px] text-red-500" role="alert">Credentials unavailable: {query.error.message}</div>
+        <div className="px-4 py-3 text-[11.5px] text-destructive" role="alert">Credentials unavailable: {query.error.message}</div>
       ) : writers.length === 0 ? (
         <div className="flex items-center gap-2 px-4 py-3 text-[11.5px] text-muted-foreground">
           <span>No active token can write this source.</span>
@@ -165,13 +166,13 @@ export function SourceWritersCard({
         <div className="overflow-x-auto">
           <table className="w-full text-left min-w-[720px]" data-testid="source-writers-table">
             <thead>
-              <tr className="font-mono text-[10px] uppercase tracking-[0.1em] text-muted-foreground">
-                <th className="px-4 py-2 font-semibold">Name</th>
-                <th className="px-4 py-2 font-semibold">Token</th>
-                <th className="px-4 py-2 font-semibold">State</th>
-                <th className="px-4 py-2 font-semibold">Last used</th>
-                <th className="px-4 py-2 font-semibold">Requests</th>
-                <th className="px-4 py-2 font-semibold text-right" />
+              <tr className="text-[11px] font-medium text-muted-foreground">
+                <th className="px-4 py-2 font-medium">Name</th>
+                <th className="px-4 py-2 font-medium">Token</th>
+                <th className="px-4 py-2 font-medium">State</th>
+                <th className="px-4 py-2 font-medium">Last used</th>
+                <th className="px-4 py-2 font-medium">Requests</th>
+                <th className="px-4 py-2 font-medium text-right" />
               </tr>
             </thead>
             <tbody>
@@ -180,7 +181,9 @@ export function SourceWritersCard({
                   <td className="px-4 py-1.5 font-mono text-foreground truncate max-w-[260px]" title={w.name}>{w.name}</td>
                   <td className="px-4 py-1.5 font-mono text-[11px] text-muted-foreground">{w.token_prefix}…</td>
                   <td className="px-4 py-1.5">
-                    <span className={cn('inline-flex items-center h-4 px-1.5 rounded-sm border font-mono text-[9.5px]', STATE_TONE[w.state])}>{w.state}</span>
+                    <StatusText tone={STATE_TONE[w.state]} dot={w.state !== 'active'}>
+                      {w.state}
+                    </StatusText>
                   </td>
                   <td className="px-4 py-1.5 font-mono text-[10.5px] text-muted-foreground" title={w.last_used_at ? formatUTC(w.last_used_at) : undefined}>
                     {w.last_used_at ? formatRelativeCompact(w.last_used_at) : 'never'}
@@ -191,7 +194,7 @@ export function SourceWritersCard({
                       <button
                         type="button"
                         onClick={() => setRevokeTarget(w)}
-                        className="inline-flex items-center gap-1.5 h-6 px-2 rounded-md border border-red-500/30 text-[11.5px] font-medium text-red-500 hover:bg-red-500/10"
+                        className="inline-flex items-center gap-1.5 h-6 px-2 rounded-md border border-destructive/30 text-[11.5px] font-medium text-destructive hover:bg-destructive/10"
                       >
                         <ShieldOff className="w-3.5 h-3.5" strokeWidth={1.5} /> Revoke
                       </button>

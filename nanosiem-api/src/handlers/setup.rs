@@ -358,6 +358,17 @@ pub async fn initialize_system(
                 "Initial built-in AI Case Triage flow seed failed — will retry automatically"
             );
         }
+        if let Err(e) =
+            nanosiem_enterprise::soar::builtin_flows::ensure_default_baseline_escalation_flow(
+                &state.pool,
+            )
+            .await
+        {
+            tracing::warn!(
+                error = %e,
+                "Initial built-in Continuous Anomaly Escalation flow seed failed — will retry automatically"
+            );
+        }
         let pool = state.pool.clone();
         tokio::spawn(async move {
             let service = ModelCatalogSyncService::new(pool);

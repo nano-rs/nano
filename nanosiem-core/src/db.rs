@@ -25,9 +25,10 @@ pub use clickhouse_migrate::{ClickHouseMigrateError, ClickHouseMigrator};
 pub use config::DatabaseConfig;
 pub use dual_pool::{DualPool, DualPoolConfig, DualPoolError, HealthStatus, TableNames};
 pub use migrations::{
-    ensure_migrator_is_current, ensure_postgres_schema_is_current, run_postgres_migrations,
-    MigrationError, MigrationMode, SchemaCheckError,
-    migrator_has_pending_work, postgres_migrations_pending, schema_check_means_pending,
+    ensure_migrator_is_current, ensure_postgres_schema_is_current,
+    patch_enterprise_overlay_migrator, run_postgres_migrations, MigrationError, MigrationMode,
+    SchemaCheckError, migrator_has_pending_work, postgres_migrations_pending,
+    schema_check_means_pending,
 };
 pub use pool::Database;
 pub use postgres_preflight::{

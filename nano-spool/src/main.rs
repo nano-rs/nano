@@ -837,6 +837,10 @@ fn build_embedded_compactor_gc_config(
     } else {
         comp_cfg.max_chunks_per_cycle.min(8)
     };
+    comp_cfg.behavior_ledger_enabled = true;
+    comp_cfg.behavior_ledger_publish_min_interval_secs =
+        nano_spool::storage::behavior_ledger::DEFAULT_BEHAVIOR_CHECKPOINT_MIN_INTERVAL_SECS;
+    comp_cfg.behavior_ledger_budget = nano_spool::sizing::resolved_behavior_ledger_budget();
     comp_cfg
 }
 
@@ -2943,6 +2947,69 @@ async fn async_main() -> Result<()> {
                             } else {
                                 (None, None)
                             };
+                        let behavior_ledger_budget =
+                            nano_spool::sizing::resolved_behavior_ledger_budget();
+                        let behavior_ledger_disabled = std::env::var("NANO_BEHAVIOR_LEDGER_DISABLED")
+                            .ok()
+                            .is_some_and(|v| {
+                                matches!(
+                                    v.trim().to_ascii_lowercase().as_str(),
+                                    "1" | "true" | "yes" | "on"
+                                )
+                            });
+                        let behavior_ledger_handle = if behavior_ledger_disabled {
+                            tracing::warn!(
+                                "multi-VM behavior ledger explicitly disabled via NANO_BEHAVIOR_LEDGER_DISABLED"
+                            );
+                            None
+                        } else {
+                            match nano_spool::storage::BehaviorLedgerHandle::open_or_create(
+                                &work_dir,
+                                nano_spool::storage::BehaviorLedgerConfig {
+                                    budget: behavior_ledger_budget,
+                                    ..Default::default()
+                                },
+                            ) {
+                                Ok(handle) => Some(Arc::new(handle)),
+                                Err(err) => {
+                                    tracing::error!(
+                                        dir = %work_dir.display(),
+                                        error = %err,
+                                        "failed to open multi-VM behavior ledger; refusing silent startup degradation (set NANO_BEHAVIOR_LEDGER_DISABLED=true to opt out)"
+                                    );
+                                    return Err(err).with_context(|| {
+                                        format!(
+                                            "open multi-VM behavior ledger in {}",
+                                            work_dir.display()
+                                        )
+                                    });
+                                }
+                            }
+                        };
+                        let (behavior_sync_stop_tx, behavior_sync_stop_rx) =
+                            tokio::sync::watch::channel(false);
+                        let behavior_sync_handle = if let Some(ref bhl) = behavior_ledger_handle {
+                            // Wire live GDPR RAM/mmap scrub + remote learn-only delta publication
+                            // + periodic background ObjectStore `.bhl` sync so
+                            // `GET /internal/baseline/{entity,routes}` always serves live baselines!
+                            flusher.attach_behavior_ledger(Arc::clone(bhl));
+                            bhl.set_remote_delta_store(
+                                Arc::clone(&store),
+                                multivm_cfg.key_prefix.clone(),
+                            );
+                            let sync_interval_secs = eff_entity_dir_sync_secs.clamp(5, 30);
+                            let sync_loop = nano_spool::storage::BehaviorLedgerSyncLoop::new(
+                                Arc::clone(&store),
+                                &multivm_cfg.key_prefix,
+                                work_dir.join(nano_spool::storage::BEHAVIOR_LEDGER_FILE_NAME),
+                                Arc::clone(bhl),
+                                Duration::from_secs(sync_interval_secs),
+                                behavior_ledger_budget.disk_cap_bytes,
+                            );
+                            Some(tokio::spawn(sync_loop.run(behavior_sync_stop_rx)))
+                        } else {
+                            None
+                        };
                         let mut server_cfg = IngestServerConfig {
                             shard_id: 0,
                             enricher: enricher.clone(),
@@ -2950,6 +3017,7 @@ async fn async_main() -> Result<()> {
                             enrichment_reload_handler: feed_watcher
                                 .as_ref()
                                 .map(|w| w.reload_http_handler()),
+                            behavior_ledger: behavior_ledger_handle.clone(),
                             disk_pressure: Some(Arc::clone(mv_handle.disk_pressure_status())),
                             fallible_sink: Some(Arc::clone(&fallible_sink_wrapped)),
                             sink_backpressure_probe: Some(sink_backpressure_probe),
@@ -3287,11 +3355,16 @@ async fn async_main() -> Result<()> {
                             let embedded_min_segs = comp_cfg.min_segments_to_compact;
                             let embedded_max_chunks = comp_cfg.max_chunks_per_cycle;
                             let embedded_budget_secs = comp_cfg.compaction_cycle_budget_secs;
-                            let embedded_compactor = Arc::new(DistributedCompactorGc::new(
+                            let mut embedded_compactor_raw = DistributedCompactorGc::new(
                                 comp_cfg,
                                 Arc::clone(&catalog),
                                 Arc::clone(&store),
-                            ));
+                            );
+                            if let Some(ref bhl) = behavior_ledger_handle {
+                                embedded_compactor_raw =
+                                    embedded_compactor_raw.with_behavior_ledger_handle(Arc::clone(bhl));
+                            }
+                            let embedded_compactor = Arc::new(embedded_compactor_raw);
                             let (comp_stop_tx, comp_stop_rx) =
                                 tokio::sync::watch::channel(false);
                             let comp_daemon = tokio::spawn(run_compactor_daemon(
@@ -3386,6 +3459,7 @@ async fn async_main() -> Result<()> {
                         // reserved for HTTP drain and Multi-VM WAL/retry flushing.
                         let _ = prevalence_stop_tx.send(true);
                         let _ = entity_dir_stop_tx.send(true);
+                        let _ = behavior_sync_stop_tx.send(true);
                         if let Some((ref comp, ref comp_stop_tx, _)) = embedded_compactor_handle {
                             comp.request_shutdown();
                             let _ = comp_stop_tx.send(true);
@@ -3436,6 +3510,11 @@ async fn async_main() -> Result<()> {
                             async {
                                 if let Some(edh) = entity_dir_sync_handle {
                                     let _ = tokio::time::timeout(Duration::from_secs(5), edh).await;
+                                }
+                            },
+                            async {
+                                if let Some(bsh) = behavior_sync_handle {
+                                    let _ = tokio::time::timeout(Duration::from_secs(5), bsh).await;
                                 }
                             },
                         );
@@ -3963,6 +4042,24 @@ async fn async_main() -> Result<()> {
                 } else {
                     None
                 };
+            let behavior_ledger_handle = pipeline_handle
+                .as_ref()
+                .map(|ph| ph.behavior_ledger_handle())
+                .or_else(|| {
+                    out_dir
+                        .as_deref()
+                        .and_then(|d| {
+                            nano_spool::storage::BehaviorLedgerHandle::open_or_create(
+                                d,
+                                nano_spool::storage::BehaviorLedgerConfig {
+                                    budget: nano_spool::sizing::resolved_behavior_ledger_budget(),
+                                    ..Default::default()
+                                },
+                            )
+                            .ok()
+                        })
+                        .map(Arc::new)
+                });
             let mut server_cfg = IngestServerConfig {
                 shard_id: 0,
                 enricher: enricher.clone(),
@@ -3970,6 +4067,7 @@ async fn async_main() -> Result<()> {
                 enrichment_reload_handler: feed_watcher
                     .as_ref()
                     .map(|w| w.reload_http_handler()),
+                behavior_ledger: behavior_ledger_handle,
                 disk_pressure: disk_pressure_opt.clone(),
                 fallible_sink: fallible_sink_opt.clone(),
                 tier0_engine: Some(Arc::clone(&tier0_engine)),

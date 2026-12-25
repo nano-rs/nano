@@ -62,7 +62,7 @@ use uuid::Uuid;
 use super::detections::{bucket_floor_ms, NanoDetectionAlert};
 use super::risk_audit::{
     build_ocsf_detection_finding_2004, extract_origin_source_types,
-    extract_risk_entity_from_alert, infer_risk_entity_type, resolve_nano_ocsf_ingest_url,
+    extract_risk_entity_from_alert, infer_risk_entity_type_for_rows, resolve_nano_ocsf_ingest_url,
     DetectionFinding2004Input,
 };
 
@@ -1332,8 +1332,16 @@ impl NanoSignalEvaluator {
             }
         } else {
             explicit_entity_type.unwrap_or_else(|| {
-                infer_risk_entity_type(&risk_result.entity, risk_result.entity_field.as_deref())
-                    .to_string()
+                let target_rows: &[Value] = match winning_idx {
+                    Some(idx) => events.get(idx).map(std::slice::from_ref).unwrap_or(&[]),
+                    None => events,
+                };
+                infer_risk_entity_type_for_rows(
+                    &risk_result.entity,
+                    risk_result.entity_field.as_deref(),
+                    target_rows,
+                )
+                .to_string()
             })
         };
         (risk_result, entity_type, winning_idx)
@@ -9748,6 +9756,7 @@ mod tests {
             source_repo_url: None,
             kind: "standard".to_string(),
             alert_cooldown_minutes: None,
+            baseline_version: None,
             consecutive_failures: 0,
             failing_since: None,
             last_error: None,

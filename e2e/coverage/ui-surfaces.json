@@ -116,6 +116,13 @@
         "tests/enterprise/ui/test_deep_soar.py::test_deep_soar_real_alert_flow_two_person_approval_on_the_case"
       ]
     },
+    "/baselines": {
+      "smoke": true,
+      "tests": [
+        "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean"
+      ],
+      "note": "Unified Baselines & Rarity workspace (2.7.3-rc.1 WS-E): Unusual activity, Baselines (Entity/Routes), Definitions, and Rarity tabs on nano/spool; Rarity-only on ClickHouse."
+    },
     "/cases/:id": {
       "edition": "enterprise",
       "tests": [
@@ -925,7 +932,7 @@
       ],
       "edition": "enterprise"
     },
-    "/settings/cases/queues?tab=queues": {
+    "/settings/cases?tab=queues": {
       "smoke": true,
       "tests": [
         "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean",
@@ -933,7 +940,7 @@
       ],
       "edition": "enterprise"
     },
-    "/settings/cases/queues?tab=routing": {
+    "/settings/cases?tab=routing": {
       "smoke": true,
       "tests": [
         "tests/ui/test_page_smoke.py::test_every_top_level_page_loads_clean",
@@ -2346,7 +2353,7 @@
         "menuitem:components/shared/CommandPalette.tsx:Go to AI Tuning",
         "menuitem:components/shared/CommandPalette.tsx:Go to Hunts",
         "menuitem:components/shared/CommandPalette.tsx:Go to Notebooks",
-        "menuitem:components/shared/CommandPalette.tsx:Go to Prevalence",
+        "menuitem:components/shared/CommandPalette.tsx:Go to Baselines",
         "menuitem:components/shared/CommandPalette.tsx:Go to Risk Scoring",
         "menuitem:components/shared/CommandPalette.tsx:Go to SIEM Health",
         "menuitem:components/shared/CommandPalette.tsx:Go to Marketplace",
@@ -2466,6 +2473,30 @@
       ],
       "edition": "enterprise",
       "note": "Signed enclave release catalog, single/batch/ring/fleet rolling upgrades with manual-action & irreversibility notices, timed rollback windows, and old-image disk janitor."
+    },
+    "action:baselines.unusual-activity": {
+      "tests": [
+        "tests/ui/test_v273_baselines_ui.py::test_v273_baselines_episode_deep_link_promote_case_and_return"
+      ],
+      "note": "Unusual activity tab with family/status/subject/window/shadow filters, ?episode=<id> deep link, EpisodeDetailSheet drilldown, promote-to-case, and Case BaselineCard View episode round-trip."
+    },
+    "action:baselines.explorer": {
+      "tests": [
+        "tests/ui/test_v273_baselines_ui.py::test_v273_baselines_explorer_entity_and_host_routes"
+      ],
+      "note": "Baselines explorer tab (Entity normal behaviors + Web & API host route baselines) and Search AssetBaselineCard."
+    },
+    "action:baselines.definitions": {
+      "tests": [
+        "tests/ui/test_v273_baselines_ui.py::test_v273_baselines_definitions_filters_inspect_and_clone"
+      ],
+      "note": "Baselines Definitions tab with built-in/pack/custom filters, inline Enabled and Shadow/Live toggles, baselines.main pack sync, read-only DetailSheet inspection with clone-as-custom, and right-side FormSheet CRUD for custom OCSF definitions."
+    },
+    "action:search.deviations-dataset": {
+      "tests": [
+        "tests/ui/test_v273_baselines_ui.py::test_v273_search_and_rule_editor_deviations_dataset"
+      ],
+      "note": "Search DatasetSelector deviations option and Rule Editor dataset=deviations with baseline_version pinning and rank/priority_score guard."
     }
   }
 }

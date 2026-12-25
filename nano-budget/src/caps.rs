@@ -12,6 +12,79 @@ use crate::RuntimeResourceBudget;
 const MIB_USIZE: usize = MIB as usize;
 const GIB_USIZE: usize = GIB as usize;
 
+/// Cgroup-scaled memory, route-HLL, reducer, and disk budget for the `nano/spool` Continuous
+/// Behavior Ledger (`OCSFBHL1` SSTable + hot profiles + route admission / ID-cardinality HLLs).
+///
+/// Every in-memory table in the behavior ledger enforces strict shed-to-overflow caps derived
+/// from this struct so high-cardinality floods (scanner storms, failed-login sprays, ephemeral
+/// pods) can never grow unbounded or OOM hosted enclaves:
+/// - `<= 4 GiB` (`standard-1` hosted): `48 MiB` RAM cap (`12 MiB` hot profiles, `1,024` route
+///   HLLs, `12 MiB` reducer, `256 MiB` disk cap)
+/// - `6–8 GiB` (`standard-2` 10 GB/day hosted): `96 MiB` RAM cap (`24 MiB` hot profiles,
+///   `4,096` route HLLs, `24 MiB` reducer, `256 MiB` disk cap)
+/// - `>= 32 GiB` (self-run high scale): `256 MiB` RAM cap (`64 MiB` hot profiles, `32,768` route
+///   HLLs, `64 MiB` reducer, `4 GiB` disk cap)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BehaviorLedgerBudget {
+    /// Total incremental working RAM cap for behavior ledger structures.
+    pub total_ram_bytes: usize,
+    /// Hot subject profiles (28-day log volume ring, rolling 28d novelty counters, lagged CUSUM,
+    /// 5-min seasonal EWMA fast lane, and 64-entry privileged novelty set) byte cap.
+    pub hot_profiles_bytes: usize,
+    /// Maximum tracked web routes per host/pool (each carrying client + discarded-ID `CompactHll64`
+    /// sketches); routes beyond this cap shed deterministically into a single overflow bucket.
+    pub route_hll_capacity: usize,
+    /// Window reducer & merge buffer byte cap before spilling sorted `.bhr` runs to disk.
+    pub reducer_bytes: usize,
+    /// Local disk cap for `.bhl` SSTables, spill runs, and checkpoints.
+    pub disk_cap_bytes: u64,
+    /// Maximum resident hot subjects derived from `hot_profiles_bytes` (shed-to-overflow cap).
+    pub max_hot_subjects: usize,
+    /// Maximum in-RAM edge entries in the reducer before spilling to sorted runs.
+    pub max_edges_in_ram: usize,
+    /// Maximum tracked `(principal, hour)` denied-operation cardinality sketches before overflow.
+    pub max_denied_op_trackers: usize,
+    /// Maximum tracked auth spray/stuffing sketches before overflow.
+    pub max_spray_buckets: usize,
+}
+
+impl BehaviorLedgerBudget {
+    /// Derive sub-table entry caps deterministically from byte budgets.
+    #[inline]
+    pub const fn from_tiers(
+        total_ram_bytes: usize,
+        hot_profiles_bytes: usize,
+        route_hll_capacity: usize,
+        reducer_bytes: usize,
+        disk_cap_bytes: u64,
+    ) -> Self {
+        // ~512 B per hot subject profile (SubjectProfileState struct + key + string + BTreeMap overhead).
+        let max_hot_subjects = hot_profiles_bytes / 512;
+        // ~128 B per in-RAM edge entry (96 B SSTable entry + map/string overhead).
+        let max_edges_in_ram = reducer_bytes / 128;
+        // ~96 B per denied-op / spray tracker (48 B CompactHll64 + key/meta); split 1/32 RAM each
+        // so the two pools jointly stay inside ~1/16 of `total_ram_bytes`.
+        let per_pool_entries = (total_ram_bytes / 32) / 96;
+        let max_denied_op_trackers = if per_pool_entries < 256 {
+            256
+        } else {
+            per_pool_entries
+        };
+        let max_spray_buckets = max_denied_op_trackers;
+        Self {
+            total_ram_bytes,
+            hot_profiles_bytes,
+            route_hll_capacity,
+            reducer_bytes,
+            disk_cap_bytes,
+            max_hot_subjects,
+            max_edges_in_ram,
+            max_denied_op_trackers,
+            max_spray_buckets,
+        }
+    }
+}
+
 #[inline]
 fn pct_usize(bytes: u64, pct: u64, min: usize, max: usize) -> usize {
     let val = ((bytes as u128).saturating_mul(pct as u128) / 100) as u64;
@@ -432,6 +505,76 @@ impl RuntimeResourceBudget {
             .unwrap_or(u32::MAX)
             .clamp(4, 32)
     }
+
+    // -------------------------------------------------------------------------
+    // Continuous Behavior Ledger (`OCSFBHL1`)
+    // -------------------------------------------------------------------------
+
+    /// Cgroup-scaled [`BehaviorLedgerBudget`] for `nano/spool` continuous baselining:
+    /// - `<= 512 MiB` (tiny sub-GiB container): `8 MiB` RAM (`2 MiB` hot profiles, `256` route
+    ///   HLLs, `2 MiB` reducer, `64 MiB` disk cap)
+    /// - `< 1 GiB` (513..1023 MiB sub-GiB container): `16 MiB` RAM (`4 MiB` hot profiles, `512`
+    ///   route HLLs, `4 MiB` reducer, `128 MiB` disk cap)
+    /// - `<= 4 GiB` (`standard-1` hosted): `48 MiB` RAM (`12 MiB` hot profiles, `1,024` route
+    ///   HLLs, `12 MiB` reducer, `256 MiB` disk cap)
+    /// - `<= 12 GiB` (`standard-2` 6–8 GiB 10 GB/day hosted): `96 MiB` RAM (`24 MiB` hot
+    ///   profiles, `4,096` route HLLs, `24 MiB` reducer, `256 MiB` disk cap)
+    /// - `< 32 GiB` (mid-tier 16 GiB): `160 MiB` RAM (`40 MiB` hot profiles, `16,384` route HLLs,
+    ///   `40 MiB` reducer, `1 GiB` disk cap)
+    /// - `>= 32 GiB` (self-run high scale): `256 MiB` RAM (`64 MiB` hot profiles, `32,768` route
+    ///   HLLs, `64 MiB` reducer, `4 GiB` disk cap)
+    #[inline]
+    pub fn behavior_ledger_budget(&self) -> BehaviorLedgerBudget {
+        if self.effective_memory_bytes <= 512 * MIB {
+            BehaviorLedgerBudget::from_tiers(
+                8 * MIB_USIZE,
+                2 * MIB_USIZE,
+                256,
+                2 * MIB_USIZE,
+                64 * MIB,
+            )
+        } else if self.effective_memory_bytes < GIB {
+            BehaviorLedgerBudget::from_tiers(
+                16 * MIB_USIZE,
+                4 * MIB_USIZE,
+                512,
+                4 * MIB_USIZE,
+                128 * MIB,
+            )
+        } else if self.effective_memory_bytes <= 4 * GIB {
+            BehaviorLedgerBudget::from_tiers(
+                48 * MIB_USIZE,
+                12 * MIB_USIZE,
+                1_024,
+                12 * MIB_USIZE,
+                256 * MIB,
+            )
+        } else if self.effective_memory_bytes <= 12 * GIB {
+            BehaviorLedgerBudget::from_tiers(
+                96 * MIB_USIZE,
+                24 * MIB_USIZE,
+                4_096,
+                24 * MIB_USIZE,
+                256 * MIB,
+            )
+        } else if self.effective_memory_bytes < 32 * GIB {
+            BehaviorLedgerBudget::from_tiers(
+                160 * MIB_USIZE,
+                40 * MIB_USIZE,
+                16_384,
+                40 * MIB_USIZE,
+                GIB,
+            )
+        } else {
+            BehaviorLedgerBudget::from_tiers(
+                256 * MIB_USIZE,
+                64 * MIB_USIZE,
+                32_768,
+                64 * MIB_USIZE,
+                4 * GIB,
+            )
+        }
+    }
 }
 
 #[cfg(test)]
@@ -508,6 +651,76 @@ mod tests {
                 b.gear1_agg_heap_budget_bytes() <= b.gear1_agg_global_heap_budget_bytes(),
                 "per-query cap must never exceed global pool cap"
             );
+        }
+    }
+
+    #[test]
+    fn behavior_ledger_budget_scales_across_hosted_and_self_run_tiers() {
+        // <= 512 MiB (tiny sub-GiB container): 8 MiB RAM, 2 MiB hot profiles, 256 route HLLs, 2 MiB reducer, 64 MiB disk.
+        for ram in [256 * MIB, 512 * MIB] {
+            let b = RuntimeResourceBudget::for_testing(ram, 1).behavior_ledger_budget();
+            assert_eq!(b.total_ram_bytes, 8 * MIB_USIZE, "ram={ram}");
+            assert_eq!(b.hot_profiles_bytes, 2 * MIB_USIZE, "ram={ram}");
+            assert_eq!(b.route_hll_capacity, 256, "ram={ram}");
+            assert_eq!(b.reducer_bytes, 2 * MIB_USIZE, "ram={ram}");
+            assert_eq!(b.disk_cap_bytes, 64 * MIB, "ram={ram}");
+            assert_eq!(b.max_hot_subjects, (2 * MIB_USIZE) / 512);
+            assert_eq!(b.max_denied_op_trackers, (8 * MIB_USIZE / 32) / 96);
+            assert_eq!(b.max_spray_buckets, b.max_denied_op_trackers);
+            assert!(
+                (b.max_denied_op_trackers + b.max_spray_buckets) * 96 <= b.total_ram_bytes / 16,
+                "denied_ops + spray pools must jointly stay inside 1/16 RAM"
+            );
+            assert!(b.hot_profiles_bytes + b.reducer_bytes < b.total_ram_bytes);
+        }
+
+        // 513..1023 MiB sub-GiB tier: 16 MiB RAM, 4 MiB hot profiles, 512 route HLLs, 4 MiB reducer, 128 MiB disk.
+        let b768 = RuntimeResourceBudget::for_testing(768 * MIB, 2).behavior_ledger_budget();
+        assert_eq!(b768.total_ram_bytes, 16 * MIB_USIZE);
+        assert_eq!(b768.hot_profiles_bytes, 4 * MIB_USIZE);
+        assert_eq!(b768.route_hll_capacity, 512);
+        assert_eq!(b768.reducer_bytes, 4 * MIB_USIZE);
+        assert_eq!(b768.disk_cap_bytes, 128 * MIB);
+
+        // 1..=4 GiB (standard-1 hosted): 48 MiB RAM, 12 MiB hot profiles, 1,024 route HLLs, 12 MiB reducer, 256 MiB disk.
+        for ram in [GIB, 2 * GIB, 4 * GIB] {
+            let b = RuntimeResourceBudget::for_testing(ram, 2).behavior_ledger_budget();
+            assert_eq!(b.total_ram_bytes, 48 * MIB_USIZE, "ram={ram}");
+            assert_eq!(b.hot_profiles_bytes, 12 * MIB_USIZE, "ram={ram}");
+            assert_eq!(b.route_hll_capacity, 1_024, "ram={ram}");
+            assert_eq!(b.reducer_bytes, 12 * MIB_USIZE, "ram={ram}");
+            assert_eq!(b.disk_cap_bytes, 256 * MIB, "ram={ram}");
+            assert_eq!(b.max_hot_subjects, (12 * MIB_USIZE) / 512);
+            assert_eq!(b.max_denied_op_trackers, (48 * MIB_USIZE / 32) / 96);
+            assert_eq!(b.max_spray_buckets, b.max_denied_op_trackers);
+            assert!(b.hot_profiles_bytes + b.reducer_bytes < b.total_ram_bytes);
+        }
+
+        // 6-8 GiB (standard-2 10 GB/day hosted): 96 MiB RAM, 24 MiB hot profiles, 4,096 route HLLs, 24 MiB reducer, 256 MiB disk.
+        for ram in [6 * GIB, 8 * GIB] {
+            let b = RuntimeResourceBudget::for_testing(ram, 4).behavior_ledger_budget();
+            assert_eq!(b.total_ram_bytes, 96 * MIB_USIZE, "ram={ram}");
+            assert_eq!(b.hot_profiles_bytes, 24 * MIB_USIZE, "ram={ram}");
+            assert_eq!(b.route_hll_capacity, 4_096, "ram={ram}");
+            assert_eq!(b.reducer_bytes, 24 * MIB_USIZE, "ram={ram}");
+            assert_eq!(b.disk_cap_bytes, 256 * MIB, "ram={ram}");
+            assert!(b.hot_profiles_bytes + b.reducer_bytes < b.total_ram_bytes);
+        }
+
+        // 16 GiB intermediate tier.
+        let b16 = RuntimeResourceBudget::for_testing(16 * GIB, 8).behavior_ledger_budget();
+        assert_eq!(b16.total_ram_bytes, 160 * MIB_USIZE);
+        assert_eq!(b16.route_hll_capacity, 16_384);
+
+        // >= 32 GiB (self-run high scale): 256 MiB RAM, 32,768 route HLLs.
+        for ram in [32 * GIB, 64 * GIB, 256 * GIB] {
+            let b = RuntimeResourceBudget::for_testing(ram, 16).behavior_ledger_budget();
+            assert_eq!(b.total_ram_bytes, 256 * MIB_USIZE, "ram={ram}");
+            assert_eq!(b.hot_profiles_bytes, 64 * MIB_USIZE, "ram={ram}");
+            assert_eq!(b.route_hll_capacity, 32_768, "ram={ram}");
+            assert_eq!(b.reducer_bytes, 64 * MIB_USIZE, "ram={ram}");
+            assert_eq!(b.disk_cap_bytes, 4 * GIB, "ram={ram}");
+            assert!(b.hot_profiles_bytes + b.reducer_bytes < b.total_ram_bytes);
         }
     }
 }

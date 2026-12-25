@@ -9,5 +9,4 @@ export const AutomationFlowsRoute = EnterprisePagePlaceholder;
 export const AutomationFlowRoute = EnterprisePagePlaceholder;
 export const AutomationApprovalsRoute = EnterprisePagePlaceholder;
 export const AutomationCapabilitiesRoute = EnterprisePagePlaceholder;
-export const AutomationSettingsRoute = EnterprisePagePlaceholder;
 export default AutomationRunsRoute;

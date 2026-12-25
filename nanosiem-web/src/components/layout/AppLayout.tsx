@@ -18,6 +18,7 @@ import {
   BookOpen,
   ChevronDown,
   ChevronRight,
+  ChevronsLeft,
   ChevronsUpDown,
   Code,
   ExternalLink,
@@ -676,7 +677,7 @@ const casesNavigation: NavItem[] = [
 const secondaryMainNavigation: NavItem[] = [
   { name: 'Notebooks', href: '/notebooks', icon: NavList, permissions: 'notebooks:view', capability: 'notebooks' },
   { name: 'Risk', href: '/risk', icon: NavBars, permissions: 'risk:view', capability: 'risk' },
-  { name: 'Prevalence', href: '/prevalence', icon: NavChart, permissions: 'prevalence:view' },
+  { name: 'Baselines', href: '/baselines', icon: NavChart, permissions: 'prevalence:view', activePrefixes: ['/prevalence'] },
   // NAN-2357: every /api/siem-health handler requires SETTINGS_SYSTEM.
   { name: 'Health', href: '/platform/health', icon: NavInfo, permissions: 'settings:system' },
 ];
@@ -746,17 +747,27 @@ function isTopLevelItemActive(pathname: string, item: NavItem): boolean {
   );
 }
 
+type SidebarMode = 'expanded' | 'collapsed' | 'hidden';
+
 /**
  * Top bar — compact 42px-tall strip on --panel bg.
- * Desktop collapse lives in the rail header; topbar keeps mobile drawer toggle,
- * breadcrumbs, and right-hand utility actions.
+ * Desktop collapse lives in the rail header; when fully hidden, a compact
+ * restore pill appears before the breadcrumbs to expand the nav back out.
  */
 function TopBar({
   onMobileMenuOpen,
   pivt,
+  sidebarHidden = false,
+  onExpandSidebar,
+  hasNavAttention = false,
+  modGlyph = '⌘',
 }: {
   onMobileMenuOpen: () => void;
   pivt: PivtState;
+  sidebarHidden?: boolean;
+  onExpandSidebar?: () => void;
+  hasNavAttention?: boolean;
+  modGlyph?: string;
 }) {
   const currentTitle = useCurrentPageTitle();
   const { hasPermission } = useAuth();
@@ -780,6 +791,27 @@ function TopBar({
       >
         <Menu className="h-[15px] w-[15px]" />
       </Button>
+
+      {/* Desktop restore pill when the left rail is fully hidden */}
+      {sidebarHidden && onExpandSidebar && (
+        <>
+          <button
+            type="button"
+            data-testid="nav-restore-pill"
+            onClick={onExpandSidebar}
+            className="nano-nav-restore-pill hidden md:inline-flex"
+            aria-label="Expand navigation"
+            title={`Expand navigation (${modGlyph}B)`}
+          >
+            <Logo className="w-[13px] h-[13px] shrink-0" size="small" />
+            <NavCollapse className="w-3.5 h-3.5 rotate-180 text-muted-foreground" />
+            {hasNavAttention && (
+              <span className="w-1.5 h-1.5 rounded-full bg-warning shrink-0" aria-hidden="true" />
+            )}
+          </button>
+          <span className="hidden md:block h-3.5 w-px bg-border shrink-0" aria-hidden="true" />
+        </>
+      )}
 
       {/* Breadcrumb: ancestor trail then current page title (matching SettingsTopbar & CLAUDE.md) */}
       <div
@@ -1013,8 +1045,8 @@ function MainAppShell({ children }: AppLayoutProps) {
     () => filteredSecondaryMainNavigation.find((item) => item.href === '/risk') ?? null,
     [filteredSecondaryMainNavigation],
   );
-  const prevalenceItem = useMemo(
-    () => filteredSecondaryMainNavigation.find((item) => item.href === '/prevalence') ?? null,
+  const baselinesItem = useMemo(
+    () => filteredSecondaryMainNavigation.find((item) => item.href === '/baselines') ?? null,
     [filteredSecondaryMainNavigation],
   );
   const healthItem = useMemo(
@@ -1051,7 +1083,7 @@ function MainAppShell({ children }: AppLayoutProps) {
     filteredHuntsNavigation.length > 0 ||
     Boolean(notebooksItem);
   const hasDetectItems =
-    filteredDetectionNavigation.length > 0 || Boolean(riskItem) || Boolean(prevalenceItem);
+    filteredDetectionNavigation.length > 0 || Boolean(riskItem) || Boolean(baselinesItem);
   const hasPlatformItems =
     Boolean(observabilityItem) ||
     Boolean(healthItem) ||
@@ -1276,15 +1308,21 @@ function MainAppShell({ children }: AppLayoutProps) {
   // Mobile menu state
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
-  // Collapsed sidebar state (persisted in localStorage)
-  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
+  // 3-state sidebar mode (expanded 244px → collapsed 60px → hidden 0px with header pill)
+  const [sidebarMode, setSidebarMode] = useState<SidebarMode>(() => {
     try {
-      const saved = localStorage.getItem('nanosiem-sidebar-collapsed');
-      return saved ? Boolean(JSON.parse(saved)) : false;
+      const savedMode = localStorage.getItem('nanosiem-sidebar-mode');
+      if (savedMode === 'expanded' || savedMode === 'collapsed' || savedMode === 'hidden') {
+        return savedMode;
+      }
+      const savedLegacy = localStorage.getItem('nanosiem-sidebar-collapsed');
+      return savedLegacy && Boolean(JSON.parse(savedLegacy)) ? 'collapsed' : 'expanded';
     } catch {
-      return false;
+      return 'expanded';
     }
   });
+  const sidebarCollapsed = sidebarMode !== 'expanded';
+  const sidebarHidden = sidebarMode === 'hidden';
 
   const autoCollapsedRef = useRef(
     localStorage.getItem('nanosiem-sidebar-auto-collapsed') === 'true',
@@ -1296,29 +1334,48 @@ function MainAppShell({ children }: AppLayoutProps) {
 
     const notebookVisible = notebook?.isOpen && !notebook?.isMinimized;
     if (notebookVisible) {
-      setSidebarCollapsed((prev) => {
-        if (!prev) {
+      setSidebarMode((prev) => {
+        if (prev === 'expanded') {
           autoCollapsedRef.current = true;
           localStorage.setItem('nanosiem-sidebar-auto-collapsed', 'true');
-          return true;
+          return 'collapsed';
         }
         return prev;
       });
     } else if (autoCollapsedRef.current) {
       autoCollapsedRef.current = false;
       localStorage.setItem('nanosiem-sidebar-auto-collapsed', 'false');
-      setSidebarCollapsed(false);
+      setSidebarMode('expanded');
     }
   }, [notebook?.isOpen, notebook?.isMinimized]);
 
   useEffect(() => {
-    localStorage.setItem('nanosiem-sidebar-collapsed', JSON.stringify(sidebarCollapsed));
-  }, [sidebarCollapsed]);
+    localStorage.setItem('nanosiem-sidebar-mode', sidebarMode);
+    localStorage.setItem('nanosiem-sidebar-collapsed', JSON.stringify(sidebarMode !== 'expanded'));
+  }, [sidebarMode]);
 
   const toggleSidebar = useCallback(() => {
     autoCollapsedRef.current = false;
     localStorage.setItem('nanosiem-sidebar-auto-collapsed', 'false');
-    setSidebarCollapsed((prev) => !prev);
+    setSidebarMode((prev) => (prev === 'expanded' ? 'collapsed' : 'expanded'));
+  }, []);
+
+  const hideSidebar = useCallback(() => {
+    autoCollapsedRef.current = false;
+    localStorage.setItem('nanosiem-sidebar-auto-collapsed', 'false');
+    setSidebarMode('hidden');
+  }, []);
+
+  const toggleHideSidebar = useCallback(() => {
+    autoCollapsedRef.current = false;
+    localStorage.setItem('nanosiem-sidebar-auto-collapsed', 'false');
+    setSidebarMode((prev) => (prev === 'hidden' ? 'expanded' : 'hidden'));
+  }, []);
+
+  const expandSidebar = useCallback(() => {
+    autoCollapsedRef.current = false;
+    localStorage.setItem('nanosiem-sidebar-auto-collapsed', 'false');
+    setSidebarMode('expanded');
   }, []);
 
   // Scroll current page into view inside the nav list on route change or group open.
@@ -1368,11 +1425,16 @@ function MainAppShell({ children }: AppLayoutProps) {
   };
 
   // Keyboard shortcuts:
-  // - Cmd/Ctrl + B toggles sidebar collapse
+  // - Cmd/Ctrl + B toggles sidebar between expanded and collapsed (or restores from hidden)
+  // - Cmd/Ctrl + Shift + B toggles full-hidden sidebar into the top-bar pill
   // - Cmd/Ctrl + / starts a New search (Cmd/Ctrl + K stays owned by CommandPalette)
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
-      if ((event.ctrlKey || event.metaKey) && !event.shiftKey && !event.altKey && event.key.toLowerCase() === 'b') {
+      if ((event.ctrlKey || event.metaKey) && event.shiftKey && !event.altKey && event.key.toLowerCase() === 'b') {
+        if (isEditableElement(event.target)) return;
+        event.preventDefault();
+        toggleHideSidebar();
+      } else if ((event.ctrlKey || event.metaKey) && !event.shiftKey && !event.altKey && event.key.toLowerCase() === 'b') {
         if (isEditableElement(event.target)) return;
         event.preventDefault();
         toggleSidebar();
@@ -1384,7 +1446,7 @@ function MainAppShell({ children }: AppLayoutProps) {
     };
     document.addEventListener('keydown', handleKeyDown);
     return () => document.removeEventListener('keydown', handleKeyDown);
-  }, [toggleSidebar, canSearch, handleNewSearch]);
+  }, [toggleSidebar, toggleHideSidebar, canSearch, handleNewSearch]);
 
   const [environmentLabel, setEnvironmentLabel] = useState<string>(() => resolveEnvironmentLabel());
   useEffect(() => {
@@ -1529,7 +1591,7 @@ function MainAppShell({ children }: AppLayoutProps) {
             />
           )}
           {riskItem && renderFlatLink(riskItem)}
-          {prevalenceItem && renderFlatLink(prevalenceItem)}
+          {baselinesItem && renderFlatLink(baselinesItem)}
         </>
       )}
 
@@ -1583,10 +1645,17 @@ function MainAppShell({ children }: AppLayoutProps) {
         {/* Desktop left rail: fixed header + New search, scrollable nav list, fixed env card + account */}
         <aside
           data-testid="app-rail"
+          data-mode={sidebarMode}
           data-collapsed={sidebarCollapsed ? 'true' : 'false'}
+          aria-hidden={sidebarHidden || undefined}
+          inert={sidebarHidden}
           className={cn(
             'nano-left-nav hidden md:flex',
-            sidebarCollapsed ? 'is-collapsed w-[60px]' : 'w-[244px]',
+            sidebarMode === 'hidden'
+              ? 'is-collapsed is-hidden w-0'
+              : sidebarMode === 'collapsed'
+                ? 'is-collapsed w-[60px]'
+                : 'w-[244px]',
           )}
         >
           {/* Fixed top: Logo + Collapse button + New search */}
@@ -1609,16 +1678,41 @@ function MainAppShell({ children }: AppLayoutProps) {
                   <Logo className="h-[17px]" size="normal" />
                 )}
               </Link>
-              <button
-                type="button"
-                data-testid="nav-collapse-toggle"
-                onClick={toggleSidebar}
-                className="nano-nav-sq"
-                aria-label={sidebarCollapsed ? 'Expand navigation' : 'Collapse navigation'}
-                title={sidebarCollapsed ? `Expand navigation (${modGlyph}B)` : `Collapse navigation (${modGlyph}B)`}
-              >
-                <NavCollapse className={cn('w-4 h-4', sidebarCollapsed && 'rotate-180')} />
-              </button>
+              {sidebarCollapsed ? (
+                <div className="flex items-center justify-center gap-0.5">
+                  <button
+                    type="button"
+                    data-testid="nav-hide-toggle"
+                    onClick={hideSidebar}
+                    className="nano-nav-sq !w-6 !h-6"
+                    aria-label="Hide navigation"
+                    title={`Hide navigation (${modGlyph}⇧B)`}
+                  >
+                    <ChevronsLeft className="w-3.5 h-3.5" strokeWidth={1.75} />
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="nav-collapse-toggle"
+                    onClick={toggleSidebar}
+                    className="nano-nav-sq !w-6 !h-6"
+                    aria-label="Expand navigation"
+                    title={`Expand navigation (${modGlyph}B)`}
+                  >
+                    <NavCollapse className="w-3.5 h-3.5 rotate-180" />
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  data-testid="nav-collapse-toggle"
+                  onClick={toggleSidebar}
+                  className="nano-nav-sq"
+                  aria-label="Collapse navigation"
+                  title={`Collapse navigation (${modGlyph}B)`}
+                >
+                  <NavCollapse className="w-4 h-4" />
+                </button>
+              )}
             </div>
 
             {canSearch && (
@@ -1736,7 +1830,7 @@ function MainAppShell({ children }: AppLayoutProps) {
                       />
                     )}
                     {riskItem && renderFlatLink(riskItem, { collapsed: true })}
-                    {prevalenceItem && renderFlatLink(prevalenceItem, { collapsed: true })}
+                    {baselinesItem && renderFlatLink(baselinesItem, { collapsed: true })}
                   </>
                 )}
 
@@ -1868,7 +1962,20 @@ function MainAppShell({ children }: AppLayoutProps) {
         {/* Main column */}
         <div className="flex-1 flex flex-col min-w-0 overflow-hidden">
           <BreadcrumbProvider>
-            <TopBar onMobileMenuOpen={() => setMobileMenuOpen(true)} pivt={pivt} />
+            <TopBar
+              onMobileMenuOpen={() => setMobileMenuOpen(true)}
+              pivt={pivt}
+              sidebarHidden={sidebarHidden}
+              onExpandSidebar={expandSidebar}
+              hasNavAttention={Boolean(
+                readouts.alertsChip ||
+                  automationNav.pendingApprovals ||
+                  readouts.tuningPendingCount ||
+                  readouts.silentSourcesCount ||
+                  platformProblem,
+              )}
+              modGlyph={modGlyph}
+            />
 
             <div className="flex-1 flex min-w-0 overflow-hidden">
               {(() => {

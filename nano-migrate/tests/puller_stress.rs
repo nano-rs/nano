@@ -75,6 +75,8 @@ async fn stress_splunk_multipage_auth_and_correlation_filter() {
             ..Default::default()
         },
         max_rules: 300,
+        ca_pem: None,
+        allow_insecure_tls: false,
     };
 
     let res = pull_vendor_rules_with_policy(&req, &PullNetworkPolicy::loopback_test_only())
@@ -152,6 +154,8 @@ async fn stress_sentinel_3page_nextlink_and_bearer_auth() {
             ..Default::default()
         },
         max_rules: 50,
+        ca_pem: None,
+        allow_insecure_tls: false,
     };
 
     let res = pull_vendor_rules_with_policy(&req, &PullNetworkPolicy::loopback_test_only())
@@ -221,6 +225,8 @@ async fn stress_chronicle_3page_pagetoken_pagination() {
             ..Default::default()
         },
         max_rules: 50,
+        ca_pem: None,
+        allow_insecure_tls: false,
     };
 
     let res = pull_vendor_rules_with_policy(&req, &PullNetworkPolicy::loopback_test_only())
@@ -289,6 +295,8 @@ async fn stress_elastic_kibana_space_multipage_and_xsrf_header() {
             ..Default::default()
         },
         max_rules: 50,
+        ca_pem: None,
+        allow_insecure_tls: false,
     };
 
     let res = pull_vendor_rules_with_policy(&req, &PullNetworkPolicy::loopback_test_only())
@@ -349,6 +357,8 @@ async fn stress_wazuh_jwt_exchange_and_multipage_rules() {
         credentials: PullCredentials::basic("wazuh-wui", "super-secret-wazuh-pw"),
         options: VendorPullOptions::default(),
         max_rules: 200,
+        ca_pem: None,
+        allow_insecure_tls: false,
     };
 
     let res = pull_vendor_rules_with_policy(&req, &PullNetworkPolicy::loopback_test_only())
@@ -407,6 +417,8 @@ async fn stress_datadog_multipage_and_dual_key_headers() {
         credentials: PullCredentials::datadog("dd-api-secret", "dd-app-secret"),
         options: VendorPullOptions::default(),
         max_rules: 200,
+        ca_pem: None,
+        allow_insecure_tls: false,
     };
 
     let res = pull_vendor_rules_with_policy(&req, &PullNetworkPolicy::loopback_test_only())
@@ -459,6 +471,8 @@ async fn stress_sumo_logic_multipage_offset_pagination() {
         credentials: PullCredentials::basic("sumo-access-id", "sumo-access-key"),
         options: VendorPullOptions::default(),
         max_rules: 200,
+        ca_pem: None,
+        allow_insecure_tls: false,
     };
 
     let res = pull_vendor_rules_with_policy(&req, &PullNetworkPolicy::loopback_test_only())
@@ -517,6 +531,8 @@ async fn stress_qradar_range_header_multipage_and_sec_version_headers() {
         credentials: PullCredentials::sec_token("qradar-sec-token"),
         options: VendorPullOptions::default(),
         max_rules: 150,
+        ca_pem: None,
+        allow_insecure_tls: false,
     };
 
     let res = pull_vendor_rules_with_policy(&req, &PullNetworkPolicy::loopback_test_only())
@@ -560,6 +576,8 @@ async fn stress_500_rule_cap_truncates_cleanly_across_pages() {
         credentials: PullCredentials::bearer("cap-test-tok"),
         options: VendorPullOptions::default(),
         max_rules: 9999, // Caller asks for 9999; engine must hard-clamp at MAX_PULL_RULES (500)
+        ca_pem: None,
+        allow_insecure_tls: false,
     };
 
     let res = pull_vendor_rules_with_policy(&req, &PullNetworkPolicy::loopback_test_only())
@@ -600,6 +618,8 @@ async fn stress_max_pages_cap_halts_infinite_pagination_loop() {
             ..Default::default()
         },
         max_rules: 500,
+        ca_pem: None,
+        allow_insecure_tls: false,
     };
 
     let res = pull_vendor_rules_with_policy(&req, &policy)
@@ -634,6 +654,8 @@ async fn stress_http_429_500_401_errors_never_leak_credentials() {
             credentials: PullCredentials::api_key(secret),
             options: VendorPullOptions::default(),
             max_rules: 10,
+            ca_pem: None,
+            allow_insecure_tls: false,
         };
         let err = pull_vendor_rules_with_policy(&req, &PullNetworkPolicy::loopback_test_only())
             .await
@@ -668,6 +690,8 @@ async fn stress_malformed_json_and_xml_fail_cleanly_without_panic() {
         credentials: PullCredentials::api_key("k"),
         options: VendorPullOptions::default(),
         max_rules: 10,
+        ca_pem: None,
+        allow_insecure_tls: false,
     };
     let err = pull_vendor_rules_with_policy(&req, &PullNetworkPolicy::loopback_test_only())
         .await
@@ -714,6 +738,8 @@ async fn stress_ssrf_blocks_loopback_rfc1918_imds_userinfo_redirects_and_bad_reg
             credentials: PullCredentials::bearer("secret-tok"),
             options: VendorPullOptions::default(),
             max_rules: 10,
+            ca_pem: None,
+            allow_insecure_tls: false,
         };
         let err = pull_vendor_rules_with_policy(&req, &strict)
             .await
@@ -732,6 +758,8 @@ async fn stress_ssrf_blocks_loopback_rfc1918_imds_userinfo_redirects_and_bad_reg
             credentials: PullCredentials::bearer("secret-tok"),
             options: VendorPullOptions::default(),
             max_rules: 10,
+            ca_pem: None,
+            allow_insecure_tls: false,
         };
         let err = pull_vendor_rules_with_policy(&req, &onprem)
             .await
@@ -750,6 +778,8 @@ async fn stress_ssrf_blocks_loopback_rfc1918_imds_userinfo_redirects_and_bad_reg
             credentials: PullCredentials::bearer("tok"),
             options: VendorPullOptions::default(),
             max_rules: 10,
+            ca_pem: None,
+            allow_insecure_tls: false,
         };
         let err = pull_vendor_rules_with_policy(&req, &strict)
             .await
@@ -773,6 +803,8 @@ async fn stress_ssrf_blocks_loopback_rfc1918_imds_userinfo_redirects_and_bad_reg
         credentials: PullCredentials::bearer("tok"),
         options: VendorPullOptions::default(),
         max_rules: 10,
+        ca_pem: None,
+        allow_insecure_tls: false,
     };
     let err = pull_vendor_rules_with_policy(&redir_req, &PullNetworkPolicy::loopback_test_only())
         .await
@@ -804,6 +836,8 @@ async fn stress_ssrf_blocks_loopback_rfc1918_imds_userinfo_redirects_and_bad_reg
             ..Default::default()
         },
         max_rules: 10,
+        ca_pem: None,
+        allow_insecure_tls: false,
     };
     let err = pull_vendor_rules_with_policy(&sentinel_req, &PullNetworkPolicy::loopback_test_only())
         .await
@@ -820,6 +854,8 @@ async fn stress_ssrf_blocks_loopback_rfc1918_imds_userinfo_redirects_and_bad_reg
             ..Default::default()
         },
         max_rules: 10,
+        ca_pem: None,
+        allow_insecure_tls: false,
     };
     assert!(matches!(
         pull_vendor_rules_with_policy(&bad_dd, &strict).await,
@@ -835,6 +871,8 @@ async fn stress_ssrf_blocks_loopback_rfc1918_imds_userinfo_redirects_and_bad_reg
             ..Default::default()
         },
         max_rules: 10,
+        ca_pem: None,
+        allow_insecure_tls: false,
     };
     assert!(matches!(
         pull_vendor_rules_with_policy(&bad_sumo, &strict).await,
@@ -852,6 +890,8 @@ async fn stress_ssrf_blocks_loopback_rfc1918_imds_userinfo_redirects_and_bad_reg
             ..Default::default()
         },
         max_rules: 10,
+        ca_pem: None,
+        allow_insecure_tls: false,
     };
     assert!(matches!(
         pull_vendor_rules_with_policy(&bad_chron, &strict).await,
@@ -868,6 +908,8 @@ async fn stress_ssrf_blocks_loopback_rfc1918_imds_userinfo_redirects_and_bad_reg
             ..Default::default()
         },
         max_rules: 10,
+        ca_pem: None,
+        allow_insecure_tls: false,
     };
     assert!(matches!(
         pull_vendor_rules_with_policy(&bad_app, &PullNetworkPolicy::loopback_test_only()).await,

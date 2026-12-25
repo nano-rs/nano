@@ -1,0 +1,35 @@
+slug: edr_lsass_process_access_actor
+name: Novel process accessing LSASS
+description: Baselines actor binary paths opening a handle to lsass.exe on an endpoint (credential dumping / memory scraping), starting in shadow mode so Day-0 Defender/EDR/system actors do not flood fresh installs.
+family: process
+mode: categorical
+privileged: true
+default_enabled: true
+default_shadow: true
+spec:
+  match:
+    class_uids: [1007]
+    source_types: []
+    where:
+      - field: activity_id
+        op: eq
+        value: "3"
+      - field: process.name
+        op: contains
+        value: lsass
+  subject:
+    fields:
+      - device.hostname
+      - device.name
+    kind: host
+    normalizer: lower
+  object:
+    fields:
+      - actor.process.file.path|actor.process.name|process.parent_process.name
+    normalizer: file_path
+  thresholds:
+    min_active_days: 0
+    surprise_floor_bits: 6.0
+    fleet_common_damping: false
+  limits:
+    max_edges_per_tenant: 25000

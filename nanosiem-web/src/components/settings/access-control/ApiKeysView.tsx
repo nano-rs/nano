@@ -194,7 +194,7 @@ function AgentLaneConnectCard({ secretKey }: { secretKey?: string }) {
         <div className="min-w-0 flex-1">
           <div className="text-[12px] font-medium text-foreground">Connect your AI agent</div>
           <div className="text-[11px] text-muted-foreground mt-0.5">
-            Live OCSF 1.10.0 <span className="font-mono text-[10.5px]">SKILL.md</span> for Claude Code, Codex, or MCP — queries automatically run inside the isolated Agent Lane pool on nano/spool.
+            Live <Term id="ocsf">OCSF</Term> 1.10.0 <span className="font-mono text-[10.5px]">SKILL.md</span> for Claude Code, Codex, or MCP — queries automatically run inside the isolated Agent Lane pool on nano/spool.
           </div>
         </div>
       </div>

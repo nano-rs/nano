@@ -4,6 +4,9 @@
 // Port of design-ref/shadcn/rules-row.jsx against the real DetectionRule model.
 
 import { Term } from '@/components/ui/term';
+import { MetaRow } from '@/components/ui/page-header';
+import { SectionLabel } from '@/components/ui/section-label';
+import { SeverityBadge, StatusText } from '@/components/ui/status-text';
 import { useEffect, useRef } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import {
@@ -37,15 +40,14 @@ import {
 } from '@/components/ui/tooltip';
 import { useDetectionMatches } from '@/hooks/use-api';
 import { useAuth } from '@/contexts/AuthContext';
+import { DEVIATIONS_ALERTING_DISABLED_REASON, isDeviationsRule } from '@/lib/detection-metadata';
 import {
-  SEV_META,
   formatLastMatch,
   formatUtcMinute,
   highlightLogic,
   matchSummary,
   ruleEditPath,
   type RuleView,
-  type SeverityKey,
 } from './helpers';
 
 interface ChkProps {
@@ -168,43 +170,26 @@ function ActivityStrip({ data }: { data: number[] }) {
   );
 }
 
-function SevTag({ severity }: { severity: SeverityKey }) {
-  const meta = SEV_META[severity];
-  if (!meta) return null;
-  return (
-    <div className="inline-flex items-center gap-1.5">
-      <span className="w-[6px] h-[6px] rounded-full" style={{ background: meta.color }} />
-      <span className="text-[11px] text-foreground capitalize">{meta.label}</span>
-    </div>
-  );
-}
-
-function StatusPill({ detectionStatus }: { detectionStatus: string }) {
-  if (detectionStatus === 'live' || detectionStatus === 'alerting') {
-    return (
-      <div className="inline-flex items-center gap-1.5">
-        <span className="w-[5px] h-[5px] rounded-full bg-[var(--success)]" />
-        <span className="text-[11px] text-foreground capitalize">{detectionStatus}</span>
-      </div>
-    );
+function RuleStatusCell({ detectionStatus }: { detectionStatus: string }) {
+  // Normal running states stay calm plain text — reserve colored status dots
+  // for non-running exceptions (staging, paused, disabled).
+  if (detectionStatus === 'live') {
+    return <span className="text-[11px] text-muted-foreground">Live</span>;
+  }
+  if (detectionStatus === 'alerting') {
+    return <span className="text-[11px] text-foreground">Alerting</span>;
   }
   if (detectionStatus === 'staging') {
-    return (
-      <div className="inline-flex items-center gap-1.5">
-        <span className="w-[5px] h-[5px] rounded-full bg-warning" />
-        <span className="text-[11px] text-foreground">Staging</span>
-      </div>
-    );
+    return <StatusText tone="warning">Staging</StatusText>;
   }
   if (detectionStatus === 'paused' || detectionStatus === 'disabled') {
-    return (
-      <div className="inline-flex items-center gap-1.5">
-        <span className="w-[5px] h-[5px] rounded-full bg-muted-foreground/50" />
-        <span className="text-[11px] text-muted-foreground capitalize">{detectionStatus}</span>
-      </div>
-    );
+    const label = detectionStatus === 'paused' ? 'Paused' : 'Disabled';
+    return <StatusText tone="neutral">{label}</StatusText>;
   }
-  return <span className="text-[11px] text-muted-foreground capitalize">{detectionStatus}</span>;
+  const label = detectionStatus
+    ? detectionStatus.charAt(0).toUpperCase() + detectionStatus.slice(1)
+    : '—';
+  return <span className="text-[11px] text-muted-foreground">{label}</span>;
 }
 
 function LogicLine({ n, t }: { n: number; t: string }) {
@@ -245,19 +230,17 @@ function RuleRowExpanded({ rule, canEdit }: { rule: RuleView; canEdit: boolean }
       {/* Logic */}
       <div className="rounded-md border border-border overflow-hidden bg-[var(--panel)]">
         <div className="h-[28px] px-3 flex items-center gap-2 border-b border-border">
-          <Terminal className="w-3 h-3 text-muted-foreground" strokeWidth={2} />
-          <span className="font-mono text-[9.5px] uppercase tracking-[0.12em] text-muted-foreground font-semibold">
-            Rule logic
-          </span>
+          <Terminal className="w-3 h-3 text-muted-foreground" strokeWidth={1.5} />
+          <SectionLabel as="div">Rule logic</SectionLabel>
           <div className="flex-1" />
-          <span className="font-mono text-[10px] text-muted-foreground/60"><Term id="npl">nPL</Term></span>
+          <span className="font-mono text-[10.5px] text-muted-foreground/70"><Term id="npl">nPL</Term></span>
         </div>
         <div className="p-3 font-mono text-[11.5px] overflow-x-auto max-h-[240px]">
           {logicLines.map((l) => (
             <LogicLine key={l.n} n={l.n} t={l.t} />
           ))}
         </div>
-        <div className="px-3 pb-2.5 pt-1 flex items-center gap-1.5 border-t border-border">
+        <div className="px-3 pb-2.5 pt-1 flex items-center gap-2 border-t border-border">
           {canEdit && (
             <Link
               // NAN-1791: a retro-hunt rule has no nPL query — edit it on its own
@@ -265,7 +248,7 @@ function RuleRowExpanded({ rule, canEdit }: { rule: RuleView; canEdit: boolean }
               to={ruleEditPath(rule)}
               className="h-6 px-2 rounded-md text-[11px] flex items-center gap-1.5 text-foreground hover:bg-foreground/5"
             >
-              <Pencil className="w-3 h-3" strokeWidth={2} />
+              <Pencil className="w-3 h-3" strokeWidth={1.5} />
               Edit
             </Link>
           )}
@@ -278,30 +261,45 @@ function RuleRowExpanded({ rule, canEdit }: { rule: RuleView; canEdit: boolean }
             }}
             title="Copy query"
           >
-            <Copy className="w-3 h-3" strokeWidth={2} />
+            <Copy className="w-3 h-3" strokeWidth={1.5} />
             Copy
           </button>
           <div className="flex-1" />
-          <span className="text-[10.5px] font-mono text-muted-foreground truncate">
-            owner: {rule.author}
-            {rule.tactic ? <> · {rule.tactic}</> : null}
-            {rule.tech ? <> · <span className="text-foreground">{rule.tech}</span></> : null}
-          </span>
+          <MetaRow
+            className="gap-x-3 text-[10.5px]"
+            items={[
+              <span key="owner">
+                Owner <span className="font-mono text-foreground">{rule.author}</span>
+              </span>,
+              rule.tactic || null,
+              rule.tech ? (
+                <span key="tech" className="font-mono text-foreground">
+                  {rule.tech}
+                </span>
+              ) : null,
+            ]}
+          />
         </div>
       </div>
 
       {/* Recent matches */}
       <div className="rounded-md border border-border overflow-hidden flex flex-col bg-[var(--panel)]">
         <div className="h-[28px] px-3 flex items-center gap-2 border-b border-border">
-          <Clock className="w-3 h-3 text-muted-foreground" strokeWidth={2} />
-          <span className="font-mono text-[9.5px] uppercase tracking-[0.12em] text-muted-foreground font-semibold">
-            Recent matches
-          </span>
+          <Clock className="w-3 h-3 text-muted-foreground" strokeWidth={1.5} />
+          <SectionLabel as="div">Recent matches</SectionLabel>
           <div className="flex-1" />
           {matches.length > 0 && (
-            <span className="font-mono text-[10px] text-muted-foreground tabular-nums">
-              {matches.length} shown · {rule.today.toLocaleString()} today
-            </span>
+            <MetaRow
+              className="gap-x-3 text-[10.5px]"
+              items={[
+                <span key="shown">
+                  <span className="font-mono tabular-nums">{matches.length}</span> shown
+                </span>,
+                <span key="today">
+                  <span className="font-mono tabular-nums">{rule.today.toLocaleString()}</span> today
+                </span>,
+              ]}
+            />
           )}
         </div>
         {matches.length === 0 ? (
@@ -320,23 +318,19 @@ function RuleRowExpanded({ rule, canEdit }: { rule: RuleView; canEdit: boolean }
                 className="px-3 py-2 border-b border-border/60 last:border-0 flex items-center gap-3 hover:bg-foreground/5 cursor-pointer group"
                 onClick={(e) => e.stopPropagation()}
               >
-                <span
-                  className="w-[5px] h-[5px] rounded-full shrink-0"
-                  style={{ background: SEV_META[(m.severity || 'low') as SeverityKey]?.color }}
-                />
                 <div className="font-mono text-[10.5px] text-foreground tabular-nums shrink-0">
                   {formatUtcMinute(m.detected_at)}
                 </div>
-                <div className="text-[11.5px] text-foreground truncate flex-1 font-mono min-w-0">
-                  {summary.label || m.severity || 'match'}
+                <div className="flex items-center gap-2 text-[11px] text-foreground truncate flex-1 min-w-0">
+                  <span className="truncate">{summary.label || m.severity || 'Match'}</span>
                   {summary.entity && (
-                    <span className="text-muted-foreground"> · {summary.entity}</span>
+                    <span className="font-mono text-muted-foreground truncate">{summary.entity}</span>
                   )}
                 </div>
                 <div className="font-mono text-[10.5px] text-muted-foreground tabular-nums shrink-0">
                   {m.event_count} evt
                 </div>
-                <ChevronRight className="w-3 h-3 text-muted-foreground/60 group-hover:text-foreground shrink-0" />
+                <ChevronRight className="w-3 h-3 text-muted-foreground/60 group-hover:text-foreground shrink-0" strokeWidth={1.5} />
               </Link>
               );
             })}
@@ -384,23 +378,21 @@ export function RuleRow({
   const canCreate = hasPermission('detections:create');
   const canPromote = hasPermission('detections:promote');
   const canDelete = hasPermission('detections:delete');
-  const sev = SEV_META[rule.severity];
-  const isDisabled = rule.detectionStatus === 'paused';
+  const alertingDisabled = isDeviationsRule(rule.raw.dataset, rule.query);
   return (
     <>
       <tr
         className={cn(
           'group transition-colors border-b border-border relative',
-          expanded ? 'bg-foreground/5' : 'hover:bg-foreground/5',
+          selected
+            ? 'bg-primary/5'
+            : expanded
+              ? 'bg-foreground/5'
+              : 'hover:bg-foreground/5',
         )}
       >
-        {/* Severity accent edge */}
-        <td className="p-0 w-[3px]">
-          <div
-            className="h-8 w-[2px]"
-            style={{ background: sev?.color, opacity: isDisabled ? 0.25 : 1 }}
-          />
-        </td>
+        {/* Leading gutter matching BandHeader colSpan={11} (no colored left accent) */}
+        <td className="p-0 w-[3px]" />
 
         {/* Checkbox */}
         <td className="w-[28px] py-1.5 pl-1 pr-0">
@@ -426,7 +418,7 @@ export function RuleRow({
               expanded && 'rotate-90',
             )}
           >
-            <ChevronRight className="w-3 h-3" strokeWidth={2} />
+            <ChevronRight className="w-3 h-3" strokeWidth={1.5} />
           </button>
         </td>
 
@@ -459,21 +451,21 @@ export function RuleRow({
               {/* NAN-1791: retro-hunt rules hunt newly-landed intel over history. */}
               {rule.kind === 'retro_hunt' && (
                 <span
-                  className="shrink-0 h-[15px] px-1 rounded border border-border text-[9.5px] font-mono uppercase tracking-wide text-muted-foreground leading-[13px]"
+                  className="shrink-0 rounded-sm border border-border px-1.5 text-[10.5px] leading-4 text-muted-foreground"
                   onClick={(e) => e.stopPropagation()}
                 >
-                  <Term id="retro-hunt">retro</Term>
+                  <Term id="retro-hunt">Retro</Term>
                 </span>
               )}
             </div>
             {(rule.tactic || rule.tech) && (
-              <span className="font-mono text-[10px] text-muted-foreground truncate">
-                {rule.tactic || '—'}
-                {rule.tech ? ` · ${rule.tech}` : ''}
-                <span className="hidden @max-[960px]:inline text-muted-foreground/60">
-                  {' '}· {rule.mode}
+              <div className="flex items-center gap-x-2 text-[10.5px] text-muted-foreground truncate">
+                {rule.tactic && <span className="truncate">{rule.tactic}</span>}
+                {rule.tech && <span className="font-mono shrink-0">{rule.tech}</span>}
+                <span className="hidden @max-[960px]:inline shrink-0 capitalize text-muted-foreground/75">
+                  {rule.mode}
                 </span>
-              </span>
+              </div>
             )}
           </div>
         </td>
@@ -490,17 +482,17 @@ export function RuleRow({
 
         {/* Severity */}
         <td className="w-[92px] py-1.5 pr-3">
-          <SevTag severity={rule.severity} />
+          <SeverityBadge severity={rule.severity} />
         </td>
 
         {/* Mode */}
         <td className="w-[92px] py-1.5 pr-3 @max-[960px]:hidden">
-          <span className="text-[11px] text-foreground capitalize">{rule.mode}</span>
+          <span className="text-[11px] text-muted-foreground capitalize">{rule.mode}</span>
         </td>
 
         {/* Status */}
         <td className="w-[82px] py-1.5 pr-3">
-          <StatusPill detectionStatus={rule.detectionStatus} />
+          <RuleStatusCell detectionStatus={rule.detectionStatus} />
         </td>
 
         {/* Row actions */}
@@ -510,20 +502,20 @@ export function RuleRow({
               <button
                 type="button"
                 aria-label="Rule actions"
-                className="w-6 h-6 rounded hover:bg-foreground/5 text-muted-foreground hover:text-foreground flex items-center justify-center"
+                className="w-6 h-6 rounded hover:bg-foreground/5 text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring flex items-center justify-center"
                 onClick={(e) => e.stopPropagation()}
               >
-                <MoreVertical className="w-3.5 h-3.5" strokeWidth={2} />
+                <MoreVertical className="w-3.5 h-3.5" strokeWidth={1.5} />
               </button>
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end" className="w-[180px]" onClick={(e) => e.stopPropagation()}>
               <DropdownMenuItem className="text-[11.5px] py-1 gap-2" onSelect={() => navigate(`/rules/${rule.id}/matches`)}>
-                <ListFilter className="w-3.5 h-3.5" strokeWidth={2} />
+                <ListFilter className="w-3.5 h-3.5" strokeWidth={1.5} />
                 View matches
               </DropdownMenuItem>
               {canEdit && (
                 <DropdownMenuItem className="text-[11.5px] py-1 gap-2" onSelect={() => navigate(ruleEditPath(rule))}>
-                  <Pencil className="w-3.5 h-3.5" strokeWidth={2} />
+                  <Pencil className="w-3.5 h-3.5" strokeWidth={1.5} />
                   Edit rule
                 </DropdownMenuItem>
               )}
@@ -531,7 +523,7 @@ export function RuleRow({
                   rule has no nPL body for the query editor to copy. */}
               {canCreate && rule.kind !== 'retro_hunt' && (
                 <DropdownMenuItem className="text-[11.5px] py-1 gap-2" onSelect={() => navigate(`/rules/editor/new?duplicate=${rule.id}`)}>
-                  <Copy className="w-3.5 h-3.5" strokeWidth={2} />
+                  <Copy className="w-3.5 h-3.5" strokeWidth={1.5} />
                   Duplicate
                 </DropdownMenuItem>
               )}
@@ -540,13 +532,19 @@ export function RuleRow({
                   <DropdownMenuSeparator />
                   <DropdownMenuSub>
                     <DropdownMenuSubTrigger className="text-[11.5px] py-1 gap-2">
-                      <Power className="w-3.5 h-3.5" strokeWidth={2} />
+                      <Power className="w-3.5 h-3.5" strokeWidth={1.5} />
                       Set mode
                     </DropdownMenuSubTrigger>
-                    <DropdownMenuSubContent className="w-36">
+                    <DropdownMenuSubContent className="w-40">
                       <ModeItem label="Staging" target="staging" current={rule.detectionStatus} onSelect={() => onSetMode(rule.id, 'staging')} />
                       <ModeItem label="Live" target="live" current={rule.detectionStatus} onSelect={() => onSetMode(rule.id, 'live')} />
-                      <ModeItem label="Alerting" target="alerting" current={rule.detectionStatus} onSelect={() => onSetMode(rule.id, 'alerting')} />
+                      <ModeItem
+                        label="Alerting"
+                        target="alerting"
+                        current={rule.detectionStatus}
+                        disabledReason={alertingDisabled ? DEVIATIONS_ALERTING_DISABLED_REASON : undefined}
+                        onSelect={() => onSetMode(rule.id, 'alerting')}
+                      />
                       <DropdownMenuSeparator />
                       <ModeItem label="Paused" target="paused" current={rule.detectionStatus} onSelect={() => onSetMode(rule.id, 'paused')} />
                     </DropdownMenuSubContent>
@@ -560,7 +558,7 @@ export function RuleRow({
                     className="text-[11.5px] py-1 gap-2 text-destructive focus:text-destructive focus:bg-destructive/10"
                     onSelect={() => onDelete(rule.id)}
                   >
-                    <Trash2 className="w-3.5 h-3.5" strokeWidth={2} />
+                    <Trash2 className="w-3.5 h-3.5" strokeWidth={1.5} />
                     Delete
                   </DropdownMenuItem>
                 </>
@@ -584,18 +582,30 @@ function ModeItem({
   label,
   target,
   current,
+  disabledReason,
   onSelect,
 }: {
   label: string;
   target: string;
   current: string;
+  disabledReason?: string;
   onSelect: () => void;
 }) {
   const active = current === target;
+  const blocked = !active && Boolean(disabledReason);
   return (
-    <DropdownMenuItem className="text-[11.5px] py-1" onSelect={onSelect} disabled={active}>
-      {label}
-      {active && <CircleCheck className="w-3 h-3 ml-auto" strokeWidth={2} />}
+    <DropdownMenuItem
+      className="text-[11.5px] py-1"
+      onSelect={active || blocked ? undefined : onSelect}
+      disabled={active || blocked}
+      title={blocked ? disabledReason : undefined}
+      aria-description={blocked ? disabledReason : undefined}
+    >
+      <span>{label}</span>
+      {active && <CircleCheck className="w-3 h-3 ml-auto" strokeWidth={1.5} />}
+      {blocked && (
+        <span className="ml-auto font-mono text-[9.5px] text-muted-foreground">2.7.3 cap</span>
+      )}
     </DropdownMenuItem>
   );
 }

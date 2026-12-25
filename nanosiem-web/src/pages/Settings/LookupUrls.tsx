@@ -26,6 +26,7 @@ import { usePivtPage } from '@/contexts/pivt-page';
 import { api } from '@/lib/api';
 import type { LookupAllowlistSettings } from '@/lib/api/lookup-url-allowlist';
 import { ConfirmDialog } from '@/components/ui/confirm-dialog';
+import { MetaRow, PageHeader } from '@/components/ui/page-header';
 import { Term } from '@/components/ui/term';
 
 interface Row {
@@ -150,31 +151,36 @@ export function LookupUrls() {
 
   return (
     <div className="h-full flex flex-col min-h-0">
-      {/* Title + meta row (breadcrumb comes from the global Settings TopBar) */}
-      <div className="shrink-0 px-6 pt-5 pb-3 border-b border-border">
-        <h1 className="text-[18px] font-semibold tracking-tight text-foreground"><Term id="lookup-url-allowlist">Lookup URLs</Term></h1>
-        <p className="text-[11.5px] text-muted-foreground mt-0.5">
-          Web hosts a search may download a lookup table from with{' '}
-          <span className="font-mono">inputlookup url=…</span>. Each host also allows its subdomains.
-        </p>
-        {settings && (
-          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 mt-2 font-mono text-[10.5px] text-muted-foreground">
-            <span data-testid="lookup-mode">
-              {settings.mode === 'allowlist'
-                ? `allowlist · ${settings.effective.length} host${settings.effective.length === 1 ? '' : 's'}`
-                : 'any public host'}
-            </span>
-            <span>{settings.domains.length}/{settings.max_domains} from settings</span>
-            <span>{settings.deployment_domains.length} from deployment</span>
-            <span>applies within {settings.refresh_interval_secs}s</span>
-            {settings.locked && (
-              <span className="inline-flex items-center gap-1 text-amber-500">
-                <Lock className="w-[11px] h-[11px]" /> locked by deployment
+      {/* Title + description + meta row (breadcrumb comes from the global Settings TopBar) */}
+      <PageHeader
+        className="shrink-0 px-6 pt-5 pb-3 border-b border-border"
+        title={<Term id="lookup-url-allowlist">Lookup URLs</Term>}
+        description={
+          <>
+            Web hosts a search may download a lookup table from with{' '}
+            <span className="font-mono">inputlookup url=…</span>. Each host also allows its subdomains.
+          </>
+        }
+        meta={
+          settings ? (
+            <MetaRow className="mt-2 gap-x-3 font-mono text-[10.5px]">
+              <span data-testid="lookup-mode">
+                {settings.mode === 'allowlist'
+                  ? `allowlist · ${settings.effective.length} host${settings.effective.length === 1 ? '' : 's'}`
+                  : 'any public host'}
               </span>
-            )}
-          </div>
-        )}
-      </div>
+              <span>{settings.domains.length}/{settings.max_domains} from settings</span>
+              <span>{settings.deployment_domains.length} from deployment</span>
+              <span>applies within {settings.refresh_interval_secs}s</span>
+              {settings.locked && (
+                <span className="inline-flex items-center gap-1 text-amber-500">
+                  <Lock className="w-[11px] h-[11px]" /> locked by deployment
+                </span>
+              )}
+            </MetaRow>
+          ) : undefined
+        }
+      />
 
       <div className="flex-1 overflow-y-auto scrollbar-thin px-6 py-4 space-y-3 max-w-[880px]">
         {settings?.mode === 'any_public_host' && (

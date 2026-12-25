@@ -70,8 +70,11 @@ export function SearchStatsBar({
     if (asyncJobStatus === 'queued') {
       return (
         <>
-          <Stat icon={<Clock className="w-3 h-3 text-amber-500" />}>
-            Queued{queuePosition ? <> &middot; Slot {queuePosition}</> : ''}
+          <Stat icon={<Clock className="w-3 h-3 text-warning" strokeWidth={1.5} />}>
+            <span className="inline-flex items-center gap-2">
+              <span>Queued</span>
+              {queuePosition && <span className="font-mono tabular-nums">Slot {queuePosition}</span>}
+            </span>
           </Stat>
           {onCancel && (
             <button onClick={onCancel} className="ml-auto hover:text-foreground transition-colors" aria-label="Cancel search">
@@ -163,11 +166,11 @@ export function SearchStatsBar({
             </Stat>
           )}
           {tailActive && (
-            <Stat icon={<Terminal className="w-3 h-3" style={{ color: 'var(--success)' }} />}>
+            <Stat icon={<Terminal className="w-3 h-3 text-success" strokeWidth={1.5} />}>
               <Term id="tail" className="font-mono" data-testid="stats-tail">
-                <span style={{ color: 'var(--success)' }}>tail -f</span>
+                <span className="text-success">tail -f</span>
               </Term>
-              {tailLabel && <span className="text-muted-foreground">&middot; {tailLabel}</span>}
+              {tailLabel && <span className="font-mono tabular-nums text-muted-foreground">{tailLabel}</span>}
             </Stat>
           )}
         </>

@@ -85,9 +85,9 @@ fn build_direct_ocsf_response(
 }
 
 /// Top-level names nano sets itself. Search rows and detection signals keep a value the event
-/// already carries, so a sender's `tenant_id` or `source_type` would be shown as nano's own. They
-/// are moved under `unmapped`, where nothing is lost and nothing trusts them.
-const RESERVED_KEYS: [&str; 9] = [
+/// already carries, so a sender's `tenant_id`, `source_type`, or `deviation` would be shown as
+/// nano's own. They are moved under `unmapped`, where nothing is lost and nothing trusts them.
+const RESERVED_KEYS: [&str; 10] = [
     "id",
     "_id",
     "tenant_id",
@@ -97,6 +97,7 @@ const RESERVED_KEYS: [&str; 9] = [
     "ingest_time_ms",
     "ocsf_version",
     "_ocsf_json",
+    "deviation",
 ];
 
 /// Minimum interval between rejected-batch warning logs so a steadily broken sender cannot flood
@@ -794,7 +795,14 @@ fn is_pipeline_quarantined_record(rec: &OcsfRecord) -> bool {
 /// (`201001..=208099`, e.g. 201001 Registry Key Activity). Each class and day becomes its own
 /// segment, so an id outside the schema's shape would let one sender create them at will; Base
 /// Event (`0`) adds a single constant segment key with zero cardinality risk.
+///
+/// Strictly rejects `DEVIATION_CLASS_UID` (`2099`): behavioral deviations are synthesized
+/// exclusively by `nano-spool`'s internal behavior ledger and MUST NOT be forged over external
+/// ingest doors.
 fn is_ocsf_class(class_uid: u32) -> bool {
+    if class_uid == crate::storage::behavior_ledger::DEVIATION_CLASS_UID {
+        return false;
+    }
     class_uid == 0
         || (matches!(class_uid / 100_000, 0 | 2)
             && (1..=8).contains(&(class_uid % 100_000 / 1_000))
@@ -1309,5 +1317,34 @@ mod idempotency_tests {
         assert_eq!(j3["deduplicated"], true, "{j3}");
         assert_eq!(j3["original_accepted"], 1, "{j3}");
         assert_eq!(written.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn direct_ocsf_rejects_class_2099_and_relocates_deviation_key() {
+        assert!(
+            !is_ocsf_class(crate::storage::behavior_ledger::DEVIATION_CLASS_UID),
+            "direct-OCSF must reject internal class_uid 2099"
+        );
+        assert!(is_ocsf_class(3002));
+        assert!(is_ocsf_class(0));
+
+        let mut obj = serde_json::json!({
+            "class_uid": 3002,
+            "time": 1_787_083_500_000i64,
+            "deviation": {
+                "relation": "iam.policy_write",
+                "privileged": true,
+                "subject": "forged-admin"
+            }
+        });
+        move_reserved_keys(obj.as_object_mut().unwrap());
+        assert!(
+            obj.get("deviation").is_none(),
+            "top-level deviation must be stripped from direct-OCSF payloads"
+        );
+        assert_eq!(
+            obj["unmapped"]["deviation"]["privileged"],
+            serde_json::json!(true)
+        );
     }
 }

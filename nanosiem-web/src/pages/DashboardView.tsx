@@ -12,6 +12,9 @@ import { useIsOcsfOptional, useKnownSchemaFieldsOptional } from '@/hooks/useSche
 import { dashboardHasVariables } from '@/lib/dashboard-first-run-hint';
 import { Button } from '@/components/ui/button';
 import { ConfirmDialog } from '@/components/ui/confirm-dialog';
+import { MetaRow } from '@/components/ui/page-header';
+import { SectionLabel } from '@/components/ui/section-label';
+import { StatusText } from '@/components/ui/status-text';
 import { ScheduleReportDialog } from '@/components/reports/ScheduleReportDialog';
 import { DateTimeRangePicker } from '@/components/ui/date-time-range-picker';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
@@ -1057,7 +1060,7 @@ export function DashboardView() {
       dashboard
         ? {
             pageKey: 'dashboard',
-            title: `Dashboard · ${dashboard.name}`,
+            title: `Dashboard: ${dashboard.name}`,
             entity: { kind: 'dashboard', id: dashboard.id, name: dashboard.name },
             facts: [
               { label: 'panels', value: String(dashboard.panels?.length ?? 0) },
@@ -1096,10 +1099,10 @@ export function DashboardView() {
   if (error || !dashboard) {
     return (
       <div className="p-4">
-        <div className="rounded-md border border-rose-500/30 bg-rose-500/10 p-4">
+        <div className="rounded-md border border-destructive/30 bg-destructive/10 p-4">
           <div className="flex items-center gap-2.5">
-            <CircleAlert className="w-[14px] h-[14px] text-rose-400" />
-            <p className="text-[12.5px] text-rose-400">
+            <CircleAlert className="w-[14px] h-[14px] text-destructive" strokeWidth={1.5} />
+            <p className="text-[12.5px] text-destructive">
               {error?.message || 'Dashboard not found'}
             </p>
           </div>
@@ -1169,23 +1172,21 @@ export function DashboardView() {
         >
           <ArrowLeft className="w-[13px] h-[13px]" />
         </button>
-        <div className="flex items-baseline gap-2 min-w-0">
+        <div className="flex items-center gap-3 min-w-0">
           <span className="text-[13.5px] font-semibold text-foreground truncate max-w-[400px]">
             {dashboard.name}
           </span>
-          <span className="text-[10.5px] font-mono text-muted-foreground/60">·</span>
-          <span className="text-[10.5px] font-mono text-muted-foreground tabular-nums">
-            {dashboard.panels.length} {dashboard.panels.length === 1 ? 'panel' : 'panels'}
-          </span>
-          {autoRefresh !== 'off' && (
-            <>
-              <span className="text-[10.5px] font-mono text-muted-foreground/60">·</span>
-              <span className="text-[10.5px] font-mono text-emerald-500 flex items-center gap-1">
-                <span className="w-[5px] h-[5px] rounded-full bg-emerald-500 animate-pulse" />
-                live · {AUTO_REFRESH_OPTIONS.find(o => o.value === autoRefresh)?.label}
-              </span>
-            </>
-          )}
+          <MetaRow
+            className="gap-x-3 text-[11px] tabular-nums"
+            items={[
+              `${dashboard.panels.length} ${dashboard.panels.length === 1 ? 'panel' : 'panels'}`,
+              autoRefresh !== 'off' && (
+                <StatusText key="live" tone="success">
+                  Live ({AUTO_REFRESH_OPTIONS.find(o => o.value === autoRefresh)?.label})
+                </StatusText>
+              ),
+            ]}
+          />
         </div>
 
         <span className="flex-1" />
@@ -1371,20 +1372,17 @@ export function DashboardView() {
         )}
       </div>
 
-      {/* Status bar — small mono footer with last-updated stamp */}
-      <div className="shrink-0 h-[24px] border-t border-border px-4 flex items-center gap-3 font-mono text-[10px] text-muted-foreground/70 bg-card/40">
+      {/* Status bar — compact footer with last-updated stamp */}
+      <div className="shrink-0 h-[24px] border-t border-border px-4 flex items-center gap-4 text-[10.5px] text-muted-foreground bg-card/40">
         <span className="tabular-nums">
           {dashboard.panels.length} {dashboard.panels.length === 1 ? 'panel' : 'panels'}
         </span>
         {lastUpdated && (
-          <>
-            <span className="text-muted-foreground/50">·</span>
-            <span>Updated {formatRelativeUTC(lastUpdated)}</span>
-          </>
+          <span className="tabular-nums">Updated {formatRelativeUTC(lastUpdated)}</span>
         )}
         <span className="flex-1" />
         {dashboard.description && (
-          <span className="truncate max-w-[60%] text-muted-foreground/60">{dashboard.description}</span>
+          <span className="truncate max-w-[60%] text-muted-foreground/80">{dashboard.description}</span>
         )}
       </div>
 
@@ -1395,11 +1393,11 @@ export function DashboardView() {
           className="w-[480px] max-w-[min(480px,calc(100vw-24px))] bg-card border-border p-0 overflow-hidden flex flex-col gap-0"
         >
           <div className="px-4 py-3 pr-12 border-b border-border flex items-center gap-2 shrink-0">
-            <Settings className="w-[13px] h-[13px] text-primary" />
+            <Settings className="w-[13px] h-[13px] text-primary" strokeWidth={1.5} />
             <div className="flex-1 min-w-0">
-              <div className="font-mono text-[10px] uppercase tracking-[0.14em] text-muted-foreground font-semibold">
+              <SectionLabel as="div" className="text-foreground">
                 Dashboard settings
-              </div>
+              </SectionLabel>
               <div className="text-[11px] text-muted-foreground mt-0.5">
                 Update the name and description.
               </div>
@@ -1411,9 +1409,7 @@ export function DashboardView() {
           </SheetHeader>
           <div className="flex-1 min-h-0 overflow-y-auto p-4 flex flex-col gap-3">
             <div className="flex flex-col gap-1.5">
-              <label className="font-mono text-[10px] uppercase tracking-[0.12em] text-muted-foreground font-semibold">
-                Name
-              </label>
+              <SectionLabel as="label">Name</SectionLabel>
               <Input
                 value={settingsForm.name}
                 onChange={e => setSettingsForm({ ...settingsForm, name: e.target.value })}
@@ -1422,9 +1418,7 @@ export function DashboardView() {
               />
             </div>
             <div className="flex flex-col gap-1.5">
-              <label className="font-mono text-[10px] uppercase tracking-[0.12em] text-muted-foreground font-semibold">
-                Description (optional)
-              </label>
+              <SectionLabel as="label">Description (optional)</SectionLabel>
               <Textarea
                 value={settingsForm.description}
                 onChange={e => setSettingsForm({ ...settingsForm, description: e.target.value })}

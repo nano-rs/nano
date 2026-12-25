@@ -6,6 +6,8 @@ import { INGEST_BASE_URL_ENV, isDevServerOrigin } from '@/lib/ingest-endpoint-or
 import { normalizeDefaultPortUrl } from '@/lib/hosted-ingest';
 import { cn } from '@/lib/utils';
 import { CopyButton } from './CopyButton';
+import { SectionLabel } from '@/components/ui/section-label';
+import { StatusText } from '@/components/ui/status-text';
 import { Term } from '@/components/ui/term';
 
 /**
@@ -51,22 +53,23 @@ export function IngestEndpointCard({
   return (
     <div className="rounded-md border border-border bg-card" data-testid="ingest-endpoint-card">
       <div className="flex items-center gap-2 px-3 h-7 border-b border-border">
-        <span className="text-[9.5px] font-mono uppercase tracking-[0.14em] text-muted-foreground/70">Your <Term id="ingest-endpoint">ingest endpoint</Term></span>
+        <SectionLabel as="div">
+          Your <Term id="ingest-endpoint">ingest endpoint</Term>
+        </SectionLabel>
         <span className="flex-1" />
-        <span
-          className={cn(
-            'inline-flex items-center h-4 px-1.5 rounded-sm border font-mono text-[9.5px]',
-            endpoint.configured && !devServer ? 'text-emerald-500 border-emerald-500/40' : 'text-amber-500 border-amber-500/40',
-          )}
+        <StatusText
+          tone={endpoint.configured && !devServer ? 'success' : 'warning'}
+          dot={!(endpoint.configured && !devServer)}
+          className="font-mono text-[10.5px]"
           title={badgeTitle}
           data-testid="ingest-endpoint-state"
         >
           {badge}
-        </span>
+        </StatusText>
       </div>
       {devServer && (
-        <div className="flex items-start gap-2 px-3 py-1.5 border-b border-amber-500/30 bg-amber-500/[0.04] text-[11px] leading-relaxed" role="alert" data-testid="ingest-endpoint-dev-server">
-          <AlertTriangle className="w-3 h-3 mt-0.5 text-amber-500 shrink-0" strokeWidth={1.5} />
+        <div className="flex items-start gap-2 px-3 py-1.5 border-b border-warning/30 bg-warning/[0.04] text-[11px] leading-relaxed" role="alert" data-testid="ingest-endpoint-dev-server">
+          <AlertTriangle className="w-3 h-3 mt-0.5 text-warning shrink-0" strokeWidth={1.5} />
           <span className="text-foreground/80">
             <span className="font-mono">{endpoint.base_url}</span> is a dev server: it does not serve{' '}
             <span className="font-mono">/ingest</span> or <span className="font-mono">/otlp</span>, so senders get an empty 404.

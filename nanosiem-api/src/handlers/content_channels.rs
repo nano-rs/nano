@@ -114,7 +114,7 @@ impl AppContentApplier {
             #[cfg(not(feature = "enterprise"))]
             Kind::Playbooks => return Ok(0),
             Kind::MarketplaceCatalog => "enrichment_marketplace_repos",
-            Kind::ModelCatalog | Kind::MitreCatalog | Kind::Extension => return Ok(0),
+            Kind::ModelCatalog | Kind::MitreCatalog | Kind::Baselines | Kind::Extension => return Ok(0),
         };
         let ids = self.due_ids(table, channel).await.map_err(|e| e.to_string())?;
         let n = ids.len();
@@ -186,7 +186,7 @@ impl AppContentApplier {
                         .await
                         .map(|_| None)
                         .map_err(|e| e.to_string()),
-                    Kind::ModelCatalog | Kind::MitreCatalog | Kind::Extension => Ok(None),
+                    Kind::ModelCatalog | Kind::MitreCatalog | Kind::Baselines | Kind::Extension => Ok(None),
                 };
                 match result {
                     Ok(Some((item_kind, source_name, added, updated, removed, link))) => {
@@ -278,6 +278,51 @@ impl ContentApplier for AppContentApplier {
                 .apply_installed_channel(tree_changed)
                 .await
                 .map_err(|e| e.to_string());
+        }
+        // 2.7.3 GA: `baselines.main` applies curated YAML baseline packs straight
+        // into `baseline_definitions` across active tenants (preserving customer
+        // enabled/shadow toggles) and fans out the updated snapshot to `nano-spool`.
+        if channel.kind == Kind::Baselines {
+            if !tree_changed {
+                return Ok("tree unchanged".into());
+            }
+            let files: Vec<(String, Vec<u8>)> = verified
+                .files()
+                .iter()
+                .map(|(path, bytes)| (path.clone(), bytes.clone()))
+                .collect();
+            let repo = nanosiem_core::behavior::BaselineDefinitionRepository::new(
+                self.state.pool.clone(),
+            );
+            let default_tenant =
+                nanosiem_core::search::external_executor::resolve_default_gdpr_tenant_id();
+            let tenants = repo
+                .list_known_tenants(&default_tenant)
+                .await
+                .map_err(|e| e.to_string())?;
+            let mut total_added = 0usize;
+            let mut total_updated = 0usize;
+            let mut total_unchanged = 0usize;
+            for tenant in &tenants {
+                // Auto-applied channel pack updates safely default newly added `privileged`
+                // packs to `shadow = true` so background channel updates never surprise
+                // existing tenants with un-soaked privileged escalations.
+                let stats = repo
+                    .apply_channel_yaml_files_with_policy(tenant, channel.id, &files, true)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                total_added += stats.added;
+                total_updated += stats.updated;
+                total_unchanged += stats.unchanged;
+            }
+            self.state.spawn_nano_baseline_definitions_sync();
+            return Ok(format!(
+                "Baselines pack applied across {} tenant(s) (+{} added, ~{} updated, {} unchanged)",
+                tenants.len(),
+                total_added,
+                total_updated,
+                total_unchanged
+            ));
         }
         // NAN-4955: an air-gapped install never ran the first-party catalog
         // reconcile (it lives in the egress schedulers, which do not start

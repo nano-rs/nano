@@ -4,6 +4,7 @@ import { useState } from 'react';
 import { Check, Copy } from 'lucide-react';
 
 import { Button } from '@/components/ui/button';
+import { SectionLabel } from '@/components/ui/section-label';
 
 /** A titled, copyable code block (sender snippets on Ingest tokens and Add data). */
 export function Snippet({ title, body, testId }: { title: string; body: string; testId: string }) {
@@ -11,7 +12,7 @@ export function Snippet({ title, body, testId }: { title: string; body: string; 
   return (
     <div className="border border-border">
       <div className="flex items-center h-7 px-2 border-b border-border">
-        <span className="font-mono text-[10.5px] uppercase tracking-wide text-muted-foreground">{title}</span>
+        <SectionLabel as="div">{title}</SectionLabel>
         <span className="flex-1" />
         <Button
           variant="ghost"

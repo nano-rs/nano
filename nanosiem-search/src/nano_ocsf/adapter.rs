@@ -318,6 +318,95 @@ pub fn compile_core_query(
     compile_core_query_with_dataset(query_str, None, time_range, now_ms)
 }
 
+/// Custom OCSF `class_uid` for materialized pre-Top-K single-source Behavioral Deviations
+/// (`dataset="deviations"`), strictly `nano/spool`-only and excluded from default `dataset="logs"`.
+pub const DEVIATION_CLASS_UID: u32 = nano_spool::storage::DEVIATION_CLASS_UID;
+
+/// Returns `true` if a dataset selector token names the `nano/spool`-only `deviations` dataset
+/// (accepting both plural `"deviations"` and singular `"deviation"`, matching
+/// `nanosiem_core::query::Dataset::from_selector_strict`).
+#[inline]
+pub(crate) fn is_deviations_dataset_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    trimmed.eq_ignore_ascii_case("deviations") || trimmed.eq_ignore_ascii_case("deviation")
+}
+
+/// Returns `true` if `dataset` or a leading inline `dataset=deviations` / `dataset=deviation`
+/// token targets the `nano/spool`-native `deviations` dataset.
+pub fn is_deviations_dataset_request(query_str: &str, explicit_dataset: Option<&str>) -> bool {
+    if explicit_dataset.is_some_and(is_deviations_dataset_name) {
+        return true;
+    }
+    let trimmed = query_str.trim_start();
+    if let Some(rest) = trimmed
+        .get(..8)
+        .filter(|p| p.eq_ignore_ascii_case("dataset="))
+        .map(|_| &trimmed[8..])
+    {
+        let name_len = rest
+            .find(|c: char| !c.is_ascii_alphabetic())
+            .unwrap_or(rest.len());
+        let (name, tail) = rest.split_at(name_len);
+        if is_deviations_dataset_name(name)
+            && (tail.is_empty() || tail.starts_with(char::is_whitespace) || tail.starts_with('|'))
+        {
+            return explicit_dataset
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_none_or(is_deviations_dataset_name);
+        }
+    }
+    false
+}
+
+/// Resolve leading `dataset=<name>` or explicit `explicit_dataset` for `nano/spool`, supporting
+/// `"deviations"` / `"deviation"` seamlessly while delegating all other datasets to
+/// `resolve_dataset_selector`.
+pub fn resolve_spool_dataset_selector(
+    query_str: &str,
+    explicit_dataset: Option<&str>,
+) -> Result<(String, Option<String>), String> {
+    let trimmed = query_str.trim_start();
+    if let Some(rest) = trimmed
+        .get(..8)
+        .filter(|p| p.eq_ignore_ascii_case("dataset="))
+        .map(|_| &trimmed[8..])
+    {
+        let name_len = rest
+            .find(|c: char| !c.is_ascii_alphabetic())
+            .unwrap_or(rest.len());
+        let (name, tail) = rest.split_at(name_len);
+        if is_deviations_dataset_name(name)
+            && (tail.is_empty() || tail.starts_with(char::is_whitespace) || tail.starts_with('|'))
+        {
+            let explicit_clean = explicit_dataset.map(str::trim).filter(|s| !s.is_empty());
+            if explicit_clean.is_none_or(is_deviations_dataset_name) {
+                let tail_trimmed = tail.trim();
+                let rewritten = if tail_trimmed.is_empty() {
+                    "*".to_string()
+                } else {
+                    tail_trimmed.to_string()
+                };
+                return Ok((rewritten, Some("deviations".to_string())));
+            }
+        }
+    }
+    let (rewritten, resolved) =
+        nanosiem_core::search::query_processing::resolve_dataset_selector(
+            query_str,
+            explicit_dataset,
+        )
+        .map_err(|e| e.to_string())?;
+    let normalized = resolved.map(|ds| {
+        if is_deviations_dataset_name(&ds) {
+            "deviations".to_string()
+        } else {
+            ds
+        }
+    });
+    Ok((rewritten, normalized))
+}
+
 /// Preprocess and parse an nPL query string along with optional explicit `dataset` selector.
 ///
 /// Returns `(parsed_ast, earliest_ms, latest_ms, resolved_dataset, preprocess_meta)`.
@@ -327,11 +416,7 @@ pub fn preprocess_and_parse_query(
     now_ms: i64,
 ) -> Result<(Query, Option<i64>, Option<i64>, Option<String>, QueryPreprocessMeta), String> {
     let (without_dataset, resolved_dataset) =
-        nanosiem_core::search::query_processing::resolve_dataset_selector(
-            query_str,
-            explicit_dataset,
-        )
-        .map_err(|e| e.to_string())?;
+        resolve_spool_dataset_selector(query_str, explicit_dataset)?;
 
     let trimmed = without_dataset.trim();
     if trimmed.is_empty() || trimmed == "*" || trimmed.eq_ignore_ascii_case("search *") {
@@ -354,7 +439,7 @@ pub fn preprocess_and_parse_query(
     Ok((ast, pre.earliest_ms, pre.latest_ms, resolved_dataset, pre.meta))
 }
 
-/// Compile a NanoSIEM UI nPL query with an optional dataset selector (`logs`, `signals`, `risk`).
+/// Compile a NanoSIEM UI nPL query with an optional dataset selector (`logs`, `deviations`, `signals`, `risk`).
 pub fn compile_core_query_with_dataset(
     query_str: &str,
     explicit_dataset: Option<&str>,
@@ -363,11 +448,7 @@ pub fn compile_core_query_with_dataset(
 ) -> Result<CompiledUiQuery, String> {
     let (mut start_ms, mut end_ms) = resolve_time_range_ms(time_range, now_ms)?;
     let (without_dataset, resolved_dataset) =
-        nanosiem_core::search::query_processing::resolve_dataset_selector(
-            query_str,
-            explicit_dataset,
-        )
-        .map_err(|e| e.to_string())?;
+        resolve_spool_dataset_selector(query_str, explicit_dataset)?;
     let trimmed = without_dataset.trim();
 
     // Fast path for empty / match-all queries (`""`, `"*"`, `"search *"`).
@@ -387,16 +468,23 @@ pub fn compile_core_query_with_dataset(
         } else {
             DisplayType::Events
         };
-        let dataset_class_hint = match resolved_dataset
+        let mut dataset_class_hint = match resolved_dataset
             .as_deref()
             .map(str::to_ascii_lowercase)
             .as_deref()
         {
             Some("signals") | Some("risk") => Some(2004u32),
+            Some("deviations" | "deviation") => Some(DEVIATION_CLASS_UID),
             _ => None,
         };
-        let class_uid_set =
+        let mut class_uid_set =
             combine_class_uid_set(dataset_class_hint, plan.class_uid_set.as_ref());
+        enforce_dataset_class_isolation(
+            resolved_dataset.as_deref(),
+            &mut dataset_class_hint,
+            &mut class_uid_set,
+            &mut plan,
+        );
         return Ok(CompiledUiQuery {
             plan,
             duckdb_stages: Vec::new(),
@@ -527,11 +615,7 @@ pub fn try_compile_native_npl_fallback_for_scope(
     core_err: &str,
 ) -> Result<(CompiledUiQuery, Option<i64>, Option<i64>, Option<String>), String> {
     let (without_dataset, resolved_dataset) =
-        nanosiem_core::search::query_processing::resolve_dataset_selector(
-            query_str,
-            explicit_dataset,
-        )
-        .map_err(|e| e.to_string())?;
+        resolve_spool_dataset_selector(query_str, explicit_dataset)?;
 
     // Derived datasets (`signals`, `risk`, `spans`, `metrics`) have dedicated backend paths and
     // must not fall through into raw OCSF native nPL execution.
@@ -617,8 +701,14 @@ pub fn try_compile_native_npl_fallback_for_scope(
     if !is_aggregation {
         ensure_raw_event_id_column(&mut plan);
     }
-    let class_uid_hint = plan.class_uid_hint;
-    let class_uid_set = combine_class_uid_set(class_uid_hint, plan.class_uid_set.as_ref());
+    let mut class_uid_hint = plan.class_uid_hint;
+    let mut class_uid_set = combine_class_uid_set(class_uid_hint, plan.class_uid_set.as_ref());
+    enforce_dataset_class_isolation(
+        resolved_dataset.as_deref(),
+        &mut class_uid_hint,
+        &mut class_uid_set,
+        &mut plan,
+    );
 
     Ok((
         CompiledUiQuery {
@@ -694,9 +784,10 @@ pub fn compile_parsed_query_for_scope(
 
     let dataset_class_hint = match dataset.as_deref().map(str::to_ascii_lowercase).as_deref() {
         Some("signals") | Some("risk") => Some(2004u32),
+        Some("deviations" | "deviation") => Some(DEVIATION_CLASS_UID),
         _ => None,
     };
-    let class_uid_hint = extract_core_class_uid_hint(base_search).or(dataset_class_hint);
+    let mut class_uid_hint = extract_core_class_uid_hint(base_search).or(dataset_class_hint);
 
     let mut ctx = CompileCtx {
         now_ms,
@@ -1110,7 +1201,13 @@ pub fn compile_parsed_query_for_scope(
 
     let mut plan = optimize_plan(NplPlan { search, stages });
     ensure_raw_event_id_column(&mut plan);
-    let class_uid_set = combine_class_uid_set(class_uid_hint, plan.class_uid_set.as_ref());
+    let mut class_uid_set = combine_class_uid_set(class_uid_hint, plan.class_uid_set.as_ref());
+    enforce_dataset_class_isolation(
+        dataset.as_deref(),
+        &mut class_uid_hint,
+        &mut class_uid_set,
+        &mut plan,
+    );
 
     let mut compiled = CompiledUiQuery {
         plan,
@@ -1305,6 +1402,64 @@ fn combine_class_uid_set(
     }
 }
 
+/// Enforce strict dataset isolation for `DEVIATION_CLASS_UID` (`2099`):
+/// - `dataset="deviations"` (or `"deviation"`) may ONLY scan `class_uid = 2099`.
+/// - All other datasets (`logs`, `signals`, `risk`, etc.) MUST NEVER scan `class_uid = 2099`,
+///   even if the caller explicitly wrote `class_uid=2099` or `class_uid IN (6003, 2099)`.
+fn enforce_dataset_class_isolation(
+    dataset: Option<&str>,
+    class_uid_hint: &mut Option<u32>,
+    class_uid_set: &mut Option<ClassUidSet>,
+    plan: &mut OptimizedNplPlan,
+) {
+    if dataset.is_some_and(is_deviations_dataset_name) {
+        let dev_only = ClassUidSet::from_single(DEVIATION_CLASS_UID);
+        let intersect_dev = |opt: Option<ClassUidSet>| -> Option<ClassUidSet> {
+            Some(match opt {
+                Some(set) => set.intersect(&dev_only),
+                None => dev_only.clone(),
+            })
+        };
+        *class_uid_set = intersect_dev(class_uid_set.take());
+        plan.class_uid_set = intersect_dev(plan.class_uid_set.take());
+        if class_uid_hint.is_some_and(|c| c != DEVIATION_CLASS_UID) {
+            *class_uid_hint = None;
+            *class_uid_set = Some(ClassUidSet::empty());
+        } else {
+            *class_uid_hint = Some(DEVIATION_CLASS_UID);
+        }
+        if plan
+            .class_uid_hint
+            .is_some_and(|c| c != DEVIATION_CLASS_UID)
+        {
+            plan.class_uid_hint = None;
+            plan.class_uid_set = Some(ClassUidSet::empty());
+        } else {
+            plan.class_uid_hint = Some(DEVIATION_CLASS_UID);
+        }
+        return;
+    }
+
+    let explicitly_2099 = *class_uid_hint == Some(DEVIATION_CLASS_UID)
+        || plan.class_uid_hint == Some(DEVIATION_CLASS_UID);
+    if *class_uid_hint == Some(DEVIATION_CLASS_UID) {
+        *class_uid_hint = None;
+    }
+    if plan.class_uid_hint == Some(DEVIATION_CLASS_UID) {
+        plan.class_uid_hint = None;
+    }
+    *class_uid_set = match class_uid_set.take() {
+        Some(set) => Some(set.without(DEVIATION_CLASS_UID)),
+        None if explicitly_2099 => Some(ClassUidSet::empty()),
+        None => None,
+    };
+    plan.class_uid_set = match plan.class_uid_set.take() {
+        Some(set) => Some(set.without(DEVIATION_CLASS_UID)),
+        None if explicitly_2099 => Some(ClassUidSet::empty()),
+        None => None,
+    };
+}
+
 fn dataset_base_filter(dataset: Option<&str>) -> FilterExpr {
     dataset_base_filter_for_scope(dataset, false)
 }
@@ -1344,6 +1499,11 @@ fn signals_denied_exclusion_filter() -> FilterExpr {
 
 fn dataset_base_filter_for_scope(dataset: Option<&str>, signals_denied: bool) -> FilterExpr {
     match dataset.map(str::to_ascii_lowercase).as_deref() {
+        Some("deviations" | "deviation") => FilterExpr::Compare {
+            field: "class_uid".to_string(),
+            op: CmpOp::Eq,
+            value: DEVIATION_CLASS_UID.to_string(),
+        },
         Some("signals") | Some("risk") => {
             let class_2004 = FilterExpr::Compare {
                 field: "class_uid".to_string(),
@@ -1357,6 +1517,9 @@ fn dataset_base_filter_for_scope(dataset: Option<&str>, signals_denied: bool) ->
             }
         }
         _ if signals_denied => signals_denied_exclusion_filter(),
+        // Default `logs` dataset leaves `scan_filter` as `FilterExpr::True` so Tier-A
+        // header-only fast paths stay active, while `NanoOcsfBackend` prunes `class_uid == 2099`
+        // deviation segments at segment-selection time via `class_uid_allowed_for_query`.
         _ => FilterExpr::True,
     }
 }
@@ -13875,5 +14038,475 @@ mod tests {
             }
             other => panic!("expected Stats, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn deviations_dataset_isolation_and_clickhouse_capability_guard() {
+        use crate::nano_ocsf::backend::{NanoOcsfBackend, SearchServiceDeviationsExt};
+        use chrono::TimeZone;
+        use nano_spool::storage::live_store::{ManifestCoordinator, ManifestSegmentEntry};
+        use nano_spool::storage::{
+            BehaviorRelation, DeviationRecord, SegmentWriter, WriterConfig, DEVIATION_CLASS_UID,
+        };
+        use nano_spool::types::{mint_uuidv8, OcsfRecord, OcsfVersion};
+        use nanosiem_core::auth::ScopeSet;
+        use nanosiem_core::search::{SearchRequest, SearchService, TimeRangeInput};
+        use serde_json::json;
+
+        let now_ms = 1_735_500_000_000i64;
+
+        // 1. Filter compilation: default `logs` preserves `FilterExpr::True` for Tier-A
+        //    header-only fast paths (with segment-level 2099 pruning verified in step 2), while
+        //    `dataset="deviations"` (both explicit and inline `dataset=deviations`) matches ONLY 2099!
+        let logs_q = compile_core_query_with_dataset("*", None, None, now_ms).unwrap();
+        assert_eq!(logs_q.plan.scan_filter, FilterExpr::True);
+
+        let explicit_dev_q =
+            compile_core_query_with_dataset("*", Some("deviations"), None, now_ms).unwrap();
+        assert_eq!(explicit_dev_q.class_uid_hint, Some(DEVIATION_CLASS_UID));
+        let dev_cf =
+            nano_spool::query::npl::CiCompiledFilter::compile(&explicit_dev_q.plan.scan_filter).unwrap();
+        assert!(dev_cf.eval_json(&json!({"class_uid": DEVIATION_CLASS_UID})));
+        assert!(!dev_cf.eval_json(&json!({"class_uid": 6003})));
+
+        let inline_dev_q = compile_core_query_with_dataset(
+            "dataset=deviations deviation.subject=\"alice\"",
+            None,
+            None,
+            now_ms,
+        )
+        .unwrap();
+        assert_eq!(inline_dev_q.dataset.as_deref(), Some("deviations"));
+        assert_eq!(inline_dev_q.class_uid_hint, Some(DEVIATION_CLASS_UID));
+        assert!(is_deviations_dataset_request("dataset=deviations *", None));
+        assert!(is_deviations_dataset_request("*", Some("deviations")));
+        assert!(!is_deviations_dataset_request("*", Some("logs")));
+        assert!(!is_deviations_dataset_request("class_uid=6003", None));
+
+        // 2. End-to-end native `.seg` query via NanoOcsfBackend:
+        //    - `dataset="logs"` returns raw log ONLY (0 deviations!)
+        //    - `dataset="deviations"` returns ONLY `DEVIATION_CLASS_UID` rows!
+        //    - Restricted viewer with `denied_sources = ["secret_src"]` sees 0 secret deviations!
+        let dir = std::env::temp_dir().join(format!(
+            "nano_ocsf_deviations_iso_{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let coord = ManifestCoordinator::open(&dir).unwrap();
+        let log_rec = OcsfRecord {
+            id: mint_uuidv8(now_ms - 5_000, 6003, 1, 1),
+            event_time_ms: now_ms - 5_000,
+            ingest_time_ms: now_ms - 4_000,
+            class_uid: 6003,
+            ocsf_version: OcsfVersion::V1_10,
+            source_type_id: 1,
+            source_type: "public_src".to_string(),
+            payload: json!({
+                "class_uid": 6003,
+                "time": now_ms - 5_000,
+                "actor": {"user": {"name": "alice"}},
+                "api": {"operation": "ListBuckets"}
+            }),
+            wire_bytes: 128,
+            matched_rule_ids: Vec::new(),
+        };
+        let pub_dev = DeviationRecord {
+            tenant_id: "default".to_string(),
+            event_time_ms: now_ms - 3_000,
+            ingest_time_ms: now_ms - 2_000,
+            relation: BehaviorRelation::CloudPrivilegedOp,
+            subject: "alice".to_string(),
+            object: "iam:attachrolepolicy".to_string(),
+            observed: 1.0,
+            expected: 0.01,
+            peer_expected: 0.01,
+            surprise_bits: 6.64,
+            active_days: 5,
+            coverage: "warming".to_string(),
+            baseline_version: 1,
+            shadow: false,
+            origin_source_type: "public_src".to_string(),
+            parser_quarantined: false,
+            fast_lane_ewma: 0.1,
+            lexical_perplexity_bits: 0.0,
+            privileged_budget_30d: 1,
+            exemplar_event_uids: vec!["uid-pub-1".to_string()],
+            src_ip: None,
+            device_hostname: None,
+            source_segment_id: None,
+            custom_relation_name: None,
+            custom_family: None,
+            custom_privileged: None,
+            definition_id: None,
+            definition_version: None,
+        }
+        .to_ocsf_record(1, 2);
+        let secret_dev = DeviationRecord {
+            tenant_id: "default".to_string(),
+            event_time_ms: now_ms - 2_000,
+            ingest_time_ms: now_ms - 1_000,
+            relation: BehaviorRelation::CloudPrivilegedOp,
+            subject: "alice".to_string(),
+            object: "iam:createaccesskey".to_string(),
+            observed: 1.0,
+            expected: 0.01,
+            peer_expected: 0.01,
+            surprise_bits: 7.5,
+            active_days: 5,
+            coverage: "warming".to_string(),
+            baseline_version: 1,
+            shadow: false,
+            origin_source_type: "secret_src".to_string(),
+            parser_quarantined: false,
+            fast_lane_ewma: 0.1,
+            lexical_perplexity_bits: 0.0,
+            privileged_budget_30d: 1,
+            exemplar_event_uids: vec!["uid-secret-1".to_string()],
+            src_ip: None,
+            device_hostname: None,
+            source_segment_id: None,
+            custom_relation_name: None,
+            custom_family: None,
+            custom_privileged: None,
+            definition_id: None,
+            definition_version: None,
+        }
+        .to_ocsf_record(1, 3);
+
+        let log_meta = SegmentWriter::write_to_file(
+            &dir.join("seg_logs.seg"),
+            vec![log_rec],
+            WriterConfig {
+                segment_id: "seg-logs-1".to_string(),
+                tenant_id: "default".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        coord
+            .commit_segment(
+                ManifestSegmentEntry::from_meta(&log_meta, "seg_logs.seg".into(), "l0"),
+                None,
+            )
+            .unwrap();
+        let dev_meta = SegmentWriter::write_to_file(
+            &dir.join("seg_devs.seg"),
+            vec![pub_dev, secret_dev],
+            WriterConfig {
+                segment_id: "seg-devs-1".to_string(),
+                tenant_id: "default".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        coord
+            .commit_segment(
+                ManifestSegmentEntry::from_meta(&dev_meta, "seg_devs.seg".into(), "l0"),
+                None,
+            )
+            .unwrap();
+
+        let backend = std::sync::Arc::new(NanoOcsfBackend::open(&dir).unwrap());
+        assert!(
+            backend.supports_deviations_dataset(),
+            "NanoOcsfBackend must report supports_deviations_dataset() == true"
+        );
+
+        let tr = TimeRangeInput::new(
+            chrono::Utc.timestamp_millis_opt(now_ms - 60_000).unwrap(),
+            chrono::Utc.timestamp_millis_opt(now_ms + 60_000).unwrap(),
+        );
+        let mk_req = |query: &str, ds: Option<&str>| SearchRequest {
+            query: query.to_string(),
+            time_range: tr.clone(),
+            limit: Some(100),
+            offset: None,
+            table_view: false,
+            include_sql: Some(false),
+            skip_histogram: true,
+            skip_field_stats: true,
+            use_cache: false,
+            request_id: None,
+            async_mode: false,
+            dataset: ds.map(str::to_string),
+            priority: None,
+        };
+
+        let unrestricted = ScopeSet::unrestricted();
+        let logs_resp = backend
+            .execute_search(&mk_req("*", Some("logs")), &unrestricted)
+            .await
+            .unwrap();
+        assert_eq!(logs_resp.results.len(), 1, "logs must exclude 2099 deviations");
+        assert_eq!(logs_resp.results[0]["class_uid"], json!(6003));
+
+        let default_logs_resp = backend
+            .execute_search(&mk_req("*", None), &unrestricted)
+            .await
+            .unwrap();
+        assert_eq!(default_logs_resp.results.len(), 1, "omitted dataset must exclude 2099 deviations");
+
+        let all_devs_resp = backend
+            .execute_search(&mk_req("*", Some("deviations")), &unrestricted)
+            .await
+            .unwrap();
+        assert_eq!(all_devs_resp.results.len(), 2, "deviations dataset must return ONLY 2099 rows");
+        assert!(all_devs_resp
+            .results
+            .iter()
+            .all(|r| r["class_uid"] == json!(DEVIATION_CLASS_UID)));
+
+        let inline_devs_resp = backend
+            .execute_search(&mk_req("dataset=deviations *", None), &unrestricted)
+            .await
+            .unwrap();
+        assert_eq!(inline_devs_resp.results.len(), 2);
+
+        // Restricted viewer denying `secret_src` sees ONLY `public_src` deviation!
+        let restricted = ScopeSet::from_denied(["secret_src".to_string()].into_iter().collect());
+        let scoped_devs_resp = backend
+            .execute_search(&mk_req("*", Some("deviations")), &restricted)
+            .await
+            .unwrap();
+        assert_eq!(
+            scoped_devs_resp.results.len(),
+            1,
+            "denied_sources=[secret_src] must hide secret_src single-source deviation"
+        );
+        let origin = scoped_devs_resp.results[0]
+            .get("deviation.origin_source_type")
+            .or_else(|| {
+                scoped_devs_resp.results[0]
+                    .get("deviation")
+                    .and_then(|d| d.get("origin_source_type"))
+            })
+            .or_else(|| scoped_devs_resp.results[0].get("source_type"))
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
+        assert_eq!(
+            origin,
+            json!("public_src"),
+            "unexpected surviving deviation row: {:?}",
+            scoped_devs_resp.results[0]
+        );
+
+        // 3. ClickHouse vs nano/spool capability guard on `SearchService`!
+        let dual = nanosiem_core::db::DualPool::new_lazy_standalone("postgres://127.0.0.1:1/test")
+            .unwrap();
+
+        let clickhouse_svc = SearchService::with_dual_pool(&dual);
+        assert!(
+            !clickhouse_svc.supports_deviations_dataset(),
+            "ClickHouse SearchService must report supports_deviations_dataset() == false"
+        );
+
+        let spool_exec = std::sync::Arc::new(
+            crate::nano_ocsf::backend::NanoOcsfCoreSearchExecutor::new(std::sync::Arc::clone(
+                &backend,
+            )),
+        );
+        assert!(spool_exec.supports_deviations_dataset());
+        let spool_svc = SearchService::with_dual_pool(&dual).with_external_executor(spool_exec);
+        assert!(
+            spool_svc.supports_deviations_dataset(),
+            "nano/spool SearchService must report supports_deviations_dataset() == true"
+        );
+
+        // 4. P0-9 + P1-3 hardening checks:
+        //    a) Singular `dataset="deviation"` & inline `dataset=deviation` behave identically to `"deviations"`.
+        assert!(is_deviations_dataset_request("dataset=deviation *", None));
+        assert!(is_deviations_dataset_request("dataset=DEVIATION | head 5", None));
+        assert!(is_deviations_dataset_request("*", Some("deviation")));
+        let singular_devs_resp = backend
+            .execute_search(&mk_req("*", Some("deviation")), &unrestricted)
+            .await
+            .unwrap();
+        assert_eq!(singular_devs_resp.results.len(), 2);
+        let inline_singular_resp = backend
+            .execute_search(&mk_req("dataset=deviation *", None), &unrestricted)
+            .await
+            .unwrap();
+        assert_eq!(inline_singular_resp.results.len(), 2);
+
+        //    b) `dataset="logs"` MUST NEVER return `class_uid = 2099` even when explicitly requested!
+        let logs_explicit_2099 = backend
+            .execute_search(&mk_req("class_uid=2099", Some("logs")), &unrestricted)
+            .await
+            .unwrap();
+        assert_eq!(
+            logs_explicit_2099.results.len(),
+            0,
+            "P0-9: dataset=logs with explicit class_uid=2099 MUST return 0 rows!"
+        );
+        let logs_default_2099 = backend
+            .execute_search(&mk_req("class_uid=2099", None), &unrestricted)
+            .await
+            .unwrap();
+        assert_eq!(
+            logs_default_2099.results.len(),
+            0,
+            "P0-9: default dataset with explicit class_uid=2099 MUST return 0 rows!"
+        );
+        let logs_in_6003_2099 = backend
+            .execute_search(
+                &mk_req("class_uid IN (6003, 2099)", Some("logs")),
+                &unrestricted,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            logs_in_6003_2099.results.len(),
+            1,
+            "P0-9: dataset=logs with class_uid IN (6003, 2099) MUST exclude 2099 and return only 6003!"
+        );
+        assert_eq!(logs_in_6003_2099.results[0]["class_uid"], json!(6003));
+
+        //    c) Overview & field-discovery surfaces MUST exclude `class_uid = 2099`!
+        let now_dt = chrono::Utc.timestamp_millis_opt(now_ms).unwrap();
+        let overview = backend.telemetry_overview(&unrestricted, now_dt);
+        assert_eq!(
+            overview.total_events, 1,
+            "P0-9: telemetry_overview must exclude class_uid=2099 deviations"
+        );
+        let sys_counts = backend.system_overview_counts(24, now_dt, &unrestricted);
+        assert_eq!(
+            sys_counts.total_events, 1,
+            "P0-9: system_overview_counts must exclude class_uid=2099 deviations"
+        );
+        let live_fields = backend.discover_live_fields(&unrestricted);
+        assert!(
+            !live_fields
+                .iter()
+                .any(|f| f.name.starts_with("deviation.")),
+            "P0-9: discover_live_fields must exclude class_uid=2099 deviation fields"
+        );
+
+        //    d) `gear2_duckdb::prune_cold_segments` excludes `2099` when `class_uid_hint` is `None`!
+        let cold_refs = vec![
+            nano_spool::storage::live_store::ColdSegmentRef {
+                segment_id: "cold-log".to_string(),
+                object_key: "cold/log.parquet".to_string(),
+                object_uri: "file:///cold/log.parquet".to_string(),
+                provider: Default::default(),
+                class_uid: 6003,
+                ocsf_version: OcsfVersion::V1_10,
+                min_event_time_ms: now_ms - 10_000,
+                max_event_time_ms: now_ms,
+                row_count: 10,
+                raw_wire_bytes: 2048,
+                bytes: 1024,
+                source_type_ids: vec![1],
+                source_type_names: std::collections::BTreeMap::new(),
+                source_type_counts: std::collections::BTreeMap::new(),
+                tenant_ids: vec!["default".to_string()],
+                sha256: "0".repeat(64),
+                trailer_sha256: None,
+                tiered_at_ms: now_ms,
+            },
+            nano_spool::storage::live_store::ColdSegmentRef {
+                segment_id: "cold-dev".to_string(),
+                object_key: "cold/dev.parquet".to_string(),
+                object_uri: "file:///cold/dev.parquet".to_string(),
+                provider: Default::default(),
+                class_uid: DEVIATION_CLASS_UID,
+                ocsf_version: OcsfVersion::V1_10,
+                min_event_time_ms: now_ms - 10_000,
+                max_event_time_ms: now_ms,
+                row_count: 2,
+                raw_wire_bytes: 1024,
+                bytes: 512,
+                source_type_ids: vec![1],
+                source_type_names: std::collections::BTreeMap::new(),
+                source_type_counts: std::collections::BTreeMap::new(),
+                tenant_ids: vec!["default".to_string()],
+                sha256: "1".repeat(64),
+                trailer_sha256: None,
+                tiered_at_ms: now_ms,
+            },
+        ];
+        let (pruned_logs, _) = nano_spool::query::prune_cold_segments(
+            &cold_refs,
+            None,
+            (Some(now_ms - 60_000), Some(now_ms + 60_000)),
+            &nano_spool::types::RbacScope::unrestricted(),
+        );
+        assert_eq!(pruned_logs.len(), 1);
+        assert_eq!(pruned_logs[0].class_uid, 6003);
+        let (pruned_devs, _) = nano_spool::query::prune_cold_segments(
+            &cold_refs,
+            Some(DEVIATION_CLASS_UID),
+            (Some(now_ms - 60_000), Some(now_ms + 60_000)),
+            &nano_spool::types::RbacScope::unrestricted(),
+        );
+        assert_eq!(pruned_devs.len(), 1);
+        assert_eq!(pruned_devs[0].class_uid, DEVIATION_CLASS_UID);
+
+        //    e) Field endpoints (`field_inventory`, `field_stats_for_query`, `field_values`) work for
+        //       `dataset="deviations"` AND `"deviation"` on `nano/spool` with RBAC enforcement!
+        let finv = backend
+            .field_inventory_for_tenant(
+                &crate::handlers::search::FieldInventoryRequest {
+                    query: "*".to_string(),
+                    start: tr.start,
+                    end: tr.end,
+                    bucket: Some(nanosiem_core::search::service::DynamicFieldBucket::Extended),
+                    request_id: None,
+                    dataset: Some("deviations".to_string()),
+                },
+                &unrestricted,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(
+            finv.names.iter().any(|n| n == "deviation.subject" || n == "deviation.relation"),
+            "P1-3: field_inventory for dataset=deviations must return deviation fields, got {:?}",
+            finv.names
+        );
+
+        let fstats = backend
+            .field_stats_for_query_for_tenant(
+                &crate::handlers::search::FieldStatsRequest {
+                    query: "*".to_string(),
+                    start: tr.start,
+                    end: tr.end,
+                    columns: None,
+                    request_id: None,
+                    dataset: Some("deviation".to_string()),
+                },
+                &restricted,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            fstats.total_events, 1,
+            "P1-3: field_stats_for_query for dataset=deviation must return RBAC-scoped deviation stats"
+        );
+
+        let fvals = backend
+            .field_values_for_tenant(
+                &crate::handlers::search::FieldValuesRequest {
+                    field: "deviation.object".to_string(),
+                    query: "*".to_string(),
+                    start: tr.start,
+                    end: tr.end,
+                    limit: 10,
+                    dataset: Some("deviations".to_string()),
+                },
+                &restricted,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            fvals.values.len(),
+            1,
+            "P1-3: field_values for dataset=deviations must return RBAC-scoped values: {:?}",
+            fvals.values
+        );
+        assert_eq!(fvals.values[0].value, "iam:attachrolepolicy");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

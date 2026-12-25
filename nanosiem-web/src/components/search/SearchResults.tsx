@@ -103,7 +103,9 @@ function getDetailViewMode(): DetailViewMode {
   try {
     const saved = localStorage.getItem(DETAIL_VIEW_MODE_KEY);
     if (saved === 'inline' || saved === 'panel') return saved;
-  } catch {}
+  } catch {
+    // Ignore localStorage access failures in restricted environments.
+  }
   return 'inline';
 }
 
@@ -1016,7 +1018,6 @@ export function SearchResults({
   queuePosition,
   estimatedWait,
   onCancelAsyncJob,
-  isStreamingResults: _isStreamingResults,
   cachedAt,
   onRefreshCache,
   fieldsCollapsed,
@@ -1071,7 +1072,9 @@ export function SearchResults({
     setDetailViewModeRaw(next);
     try {
       localStorage.setItem(DETAIL_VIEW_MODE_KEY, next);
-    } catch {}
+    } catch {
+    // Ignore localStorage access failures in restricted environments.
+  }
     // Clear inspector selection when switching modes
     setSelectedEvent(null);
   }, []);
@@ -1182,38 +1185,38 @@ export function SearchResults({
   return (
     <div className={`flex w-full min-w-0 ${isInspectorOpen ? 'items-start' : ''}`}>
     <Card className={`search-workspace-section bg-card border border-border min-w-0 overflow-hidden flex flex-col ${
-      isInspectorOpen ? 'flex-1 rounded-l-lg rounded-r-none border-r-0' : 'w-full rounded-lg'
+      isInspectorOpen ? 'flex-1 rounded-l-md rounded-r-none border-r-0' : 'w-full rounded-md'
     }`}>
       <CardContent className="p-0 w-full min-w-0 flex flex-col min-h-0">
         {!embeddedHeaderView && (
-        <div className="py-2 px-3 border-b border-border flex flex-wrap items-center gap-1.5 font-mono text-[10.5px] tracking-[0.12em] uppercase text-foreground/70 font-semibold">
-          <span className="mr-1">Results</span>
+        <div className="py-2 px-3 border-b border-border flex flex-wrap items-center gap-2 text-[11px] font-medium text-muted-foreground">
+          <span className="mr-1 text-foreground/85">Results</span>
           {fieldsCollapsed && onExpandFields && (
             <button
+              type="button"
               onClick={onExpandFields}
-              className="inline-flex items-center gap-1.5 py-1 px-2 rounded-md border border-primary/25 bg-primary/8 text-primary text-[10px] font-medium cursor-pointer hover:bg-primary/14 transition-colors normal-case tracking-normal shrink-0"
+              className="inline-flex items-center gap-1.5 py-0.5 px-2 rounded-sm border border-border text-[11px] font-medium text-foreground cursor-pointer hover:bg-foreground/5 transition-colors shrink-0"
               title="Show field index"
             >
-              <span className="relative flex w-[7px] h-[7px] items-center justify-center">
-                <span className="absolute inset-0 rounded-full bg-primary/50 animate-ping" />
-                <span className="relative w-[4px] h-[4px] rounded-full bg-primary" />
-              </span>
-              <span className="font-mono uppercase tracking-[0.12em] text-[9.5px]">Fields</span>
+              <span aria-hidden="true" className="h-1.5 w-1.5 shrink-0 rounded-full bg-primary" />
+              <span>Fields</span>
               {fieldsCount !== undefined && (
-                <span className="text-primary/70 tabular-nums text-[10px]">{fieldsCount}</span>
+                <span className="font-mono text-[10.5px] text-muted-foreground tabular-nums">{fieldsCount}</span>
               )}
-              <ChevronRight className="w-[10px] h-[10px]" />
+              <ChevronRight className="w-3 h-3 text-muted-foreground" strokeWidth={1.5} />
             </button>
           )}
           <div className="contents">
             {/* Cached results indicator (suppressed for modes with their own CachedNotice — NAN-1602) */}
             {cachedAt && onRefreshCache && !hasOwnCacheNotice && (
               <button
+                type="button"
                 onClick={onRefreshCache}
-                className="text-amber-500 dark:text-amber-400 text-xs hover:underline cursor-pointer"
-title="These results were saved from an earlier run. Click to run the search again."
+                className="inline-flex items-center gap-1.5 text-warning text-[11px] hover:underline cursor-pointer"
+                title="These results were saved from an earlier run. Click to run the search again."
               >
-                cached {formatCacheAge(cachedAt)} ago · refresh
+                <span>Cached {formatCacheAge(cachedAt)} ago</span>
+                <span className="underline">Refresh</span>
               </button>
             )}
             {/* AI Analysis button */}
@@ -1298,12 +1301,12 @@ title="These results were saved from an earlier run. Click to run the search aga
             )}
             <span className="flex-1" aria-hidden />
             {effectiveDisplayType === 'tree' || results[0]?.fields?._display_type === 'tree' ? (
-              <span className="inline-flex items-center gap-1 text-emerald-400 text-[11px] font-medium tracking-wide normal-case">
-                <GitBranch className="w-3 h-3" />
-                Temporal Analysis
+              <span className="inline-flex items-center gap-1 text-success text-[11px] font-medium">
+                <GitBranch className="w-3 h-3" strokeWidth={1.5} />
+                Temporal analysis
               </span>
             ) : (
-              <span data-testid="results-count" data-shown={results.length} data-total={totalCount ?? results.length} data-display-type={effectiveDisplayType} className="text-foreground/70 text-[11px] font-medium tracking-wide">
+              <span data-testid="results-count" data-shown={results.length} data-total={totalCount ?? results.length} data-display-type={effectiveDisplayType} className="font-mono text-[11px] text-muted-foreground tabular-nums">
                 {results.length}{totalCount > results.length ? ` of ${totalCount}` : ''} {effectiveDisplayType !== 'events' ? 'rows' : 'events'}
               </span>
             )}
@@ -1343,7 +1346,7 @@ title="These results were saved from an earlier run. Click to run the search aga
                           size="sm"
                           data-notebook-action
                           onClick={() => onAddAllEntitiesToNotebook(extractedEntities)}
-                          className="h-7 w-7 p-0 text-amber-500 hover:text-amber-400 hover:bg-amber-500/10"
+                          className="h-7 w-7 p-0 text-warning hover:text-warning hover:bg-warning/10"
                         >
                           <BookOpen className="w-4 h-4" />
                         </Button>
@@ -1369,10 +1372,10 @@ title="These results were saved from an earlier run. Click to run the search aga
         )}>
           {((isSearching || asyncJobId) && results.length === 0) ? (
             // Loading state while searching (includes async job progress and queue status)
-            <div className="text-center py-16 bg-muted/50 rounded-xl border border-border">
+            <div className="text-center py-16 bg-muted/50 rounded-md border border-border">
               {asyncJobStatus === 'queued' ? (
                 <>
-                  <Clock className="w-12 h-12 text-amber-500/70 mx-auto mb-3" />
+                  <Clock className="w-12 h-12 text-warning/70 mx-auto mb-3" strokeWidth={1.5} />
                   <p className="text-foreground text-base font-medium">Search queued</p>
                   <p className="text-muted-foreground text-sm mt-2">
                     {queuePosition ? (
@@ -1399,10 +1402,10 @@ title="These results were saved from an earlier run. Click to run the search aga
                         ? 'It took too long to wait for, so it moved to the background. '
                         : ''}
                       Reopen it from <Term id="search-job">Search jobs</Term>; results are kept for 24 hours.
-                      <span className="block font-mono text-[10.5px] mt-1">
-                        {asyncJobId}
+                      <span className="mt-1 inline-flex items-center justify-center gap-2 font-mono text-[10.5px]">
+                        <span>{asyncJobId}</span>
                         {asyncJobInfo.attempt > 1 && (
-                          <> · attempt {asyncJobInfo.attempt}/{asyncJobInfo.max_attempts} (resumed after a service restart)</>
+                          <span>attempt {asyncJobInfo.attempt}/{asyncJobInfo.max_attempts} (resumed after a service restart)</span>
                         )}
                       </span>
                     </p>
@@ -1428,8 +1431,9 @@ title="These results were saved from an earlier run. Click to run the search aga
                           style={{ width: `${asyncJobProgress.percent}%` }}
                         />
                       </div>
-                      <p className="text-xs text-muted-foreground">
-                        {asyncJobProgress.percent}% complete · {(asyncJobProgress.elapsed_ms / 1000).toFixed(1)}s elapsed
+                      <p className="inline-flex items-center gap-3 text-xs text-muted-foreground tabular-nums">
+                        <span>{asyncJobProgress.percent}% complete</span>
+                        <span>{(asyncJobProgress.elapsed_ms / 1000).toFixed(1)}s elapsed</span>
                       </p>
                     </div>
                   )}
@@ -1755,12 +1759,12 @@ export function EmptyState({ hasSearched, isAggregateQuery, histogramHasData, qu
   const hasPrevalence = query?.toLowerCase().includes('| prevalence');
 
   return (
-    <div className="text-center py-16 bg-muted/50 rounded-xl border border-border">
+    <div className="text-center py-16 bg-muted/50 rounded-md border border-border">
       {hasSearched ? (
         (isAggregateQuery || hasPrevalence) && histogramHasData ? (
           // Aggregation/prevalence query with data but no results above threshold
           <>
-            <SearchIcon className="w-12 h-12 text-amber-500/50 mx-auto mb-3" />
+            <SearchIcon className="w-12 h-12 text-warning/50 mx-auto mb-3" strokeWidth={1.5} />
             <p className="text-foreground text-base font-medium">No results matched your criteria</p>
             <p className="text-muted-foreground text-sm mt-2 max-w-md mx-auto">
               {hasPrevalence && hasThreshold ? (
@@ -1833,7 +1837,6 @@ function RawView({
   totalCount,
   isSearching,
   onLoadMore,
-  onFetchLog: _onFetchLog,
   selectedEventId,
   onSelectEvent,
   fullLogData,
@@ -2126,7 +2129,7 @@ function RawView({
                 isRowOpen
                   ? (isInlineMode
                       ? 'bg-[color-mix(in_srgb,var(--primary)_7%,var(--card-2))] shadow-[inset_0_0_0_1px_color-mix(in_srgb,var(--primary)_22%,var(--border))]'
-                      : 'border-l-2 border-l-primary')
+                      : 'bg-primary/10')
                   : (isInlineMode
                       ? 'hover:bg-[color-mix(in_srgb,var(--primary)_4%,var(--card-2))]'
                       : 'hover:bg-muted/20')

@@ -315,7 +315,7 @@ pub fn resolve_dataset_selector(
     let explicit = dataset
         .map(str::trim)
         .filter(|d| !d.is_empty())
-        .map(crate::query::Dataset::from_selector);
+        .and_then(|d| crate::query::Dataset::from_selector(d).ok());
     if explicit.is_some_and(|d| d != selected) {
         return keep();
     }

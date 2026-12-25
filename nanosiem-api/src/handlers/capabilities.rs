@@ -92,6 +92,10 @@ pub struct Capabilities {
     /// the Settings > Storage tiering panel. Enterprise; open builds have no
     /// tiering surface, so the FE hides the panel when false.
     pub storage_tiering: bool,
+    /// Continuous OCSF baselining & `deviations` dataset (`/api/baselines/*`,
+    /// `2.7.3-rc.1`). Available in BOTH open and enterprise builds ONLY when
+    /// `nano/spool` is active; `false` on legacy ClickHouse deployments.
+    pub continuous_baselines: bool,
 }
 
 #[derive(Debug, Serialize, utoipa::ToSchema)]
@@ -135,21 +139,24 @@ pub(crate) const SSO_AVAILABLE: bool = ENTERPRISE;
     security(())
 )]
 pub async fn get_capabilities(State(state): State<AppState>) -> Json<CapabilitiesResponse> {
+    let continuous_baselines =
+        state.nano_ocsf.is_some() || state.search_service.supports_deviations_dataset();
+
     #[cfg(feature = "enterprise")]
     let licensed = crate::license_admission::licensed_features_available(
         &*state.license_status.read().await,
         chrono::Utc::now(),
     );
     #[cfg(not(feature = "enterprise"))]
-    let licensed = {
-        let _ = state;
-        false
-    };
+    let licensed = false;
 
-    Json(capabilities_response(licensed))
+    Json(capabilities_response(licensed, continuous_baselines))
 }
 
-pub(crate) fn capabilities_response(licensed: bool) -> CapabilitiesResponse {
+pub(crate) fn capabilities_response(
+    licensed: bool,
+    continuous_baselines: bool,
+) -> CapabilitiesResponse {
     CapabilitiesResponse {
         edition: EDITION,
         version: env!("CARGO_PKG_VERSION"),
@@ -174,6 +181,7 @@ pub(crate) fn capabilities_response(licensed: bool) -> CapabilitiesResponse {
             compliance_export: licensed,
             hunts: licensed,
             storage_tiering: licensed,
+            continuous_baselines,
         },
     }
 }
@@ -191,9 +199,15 @@ mod tests {
 
     #[tokio::test]
     async fn returns_known_edition() {
-        let body = capabilities_response(ENTERPRISE);
+        let body = capabilities_response(ENTERPRISE, false);
         assert!(matches!(body.edition, "open" | "enterprise"));
         assert!(!body.version.is_empty());
+        assert!(!body.capabilities.continuous_baselines);
+
+        let spool_body = capabilities_response(false, true);
+        assert!(spool_body.capabilities.continuous_baselines);
+        let json_val = serde_json::to_value(&spool_body).unwrap();
+        assert_eq!(json_val["capabilities"]["continuousBaselines"], true);
     }
 
     #[test]
@@ -209,7 +223,7 @@ mod tests {
 
     #[test]
     fn hard_stop_matches_open_capability_boundary() {
-        let body = capabilities_response(false);
+        let body = capabilities_response(false, false);
         let licensed_flags = [
             body.capabilities.cases,
             body.capabilities.notebooks,
@@ -232,5 +246,6 @@ mod tests {
         ];
         assert!(licensed_flags.into_iter().all(|available| !available));
         assert!(body.capabilities.siem_health);
+        assert!(!body.capabilities.continuous_baselines);
     }
 }

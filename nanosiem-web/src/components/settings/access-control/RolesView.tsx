@@ -38,6 +38,8 @@ import {
 import { fetchAllUsers } from './pagination';
 import { Button } from '@/components/ui/button';
 import { ConfirmDialog } from '@/components/ui/confirm-dialog';
+import { MetaRow } from '@/components/ui/page-header';
+import { SectionLabel } from '@/components/ui/section-label';
 import { CreateRoleDialog } from './CreateRoleDialog';
 import { CANONICAL_ACTIONS, buildMatrix, type MatrixRow } from './role-matrix';
 import { categoryDisplayName } from '@/lib/permissions';
@@ -95,7 +97,7 @@ function PermCell({ allowed, locked, onToggle, label, ungrantable = false }: {
 function Labeled({ label, mono, children }: { label: string; mono?: boolean; children: React.ReactNode }) {
   return (
     <div>
-      <div className="text-[10px] uppercase tracking-[0.12em] text-muted-foreground font-medium mb-1.5">{label}</div>
+      <SectionLabel as="div" className="mb-1.5">{label}</SectionLabel>
       <div className={cn('text-[12px] text-foreground', mono && 'font-mono')}>{children}</div>
     </div>
   );
@@ -133,21 +135,19 @@ function RoleListItem({ role, memberCount, selected, onSelect }: RoleListItemPro
         <div className="flex items-center gap-2">
           <div className="text-[12.5px] text-foreground font-medium truncate leading-tight">{role.name}</div>
           {role.is_system && (
-            <span className="text-[9.5px] text-primary font-mono uppercase tracking-wider">system</span>
+            <span className="text-[10.5px] font-medium text-primary">System</span>
           )}
         </div>
         {role.description && (
           <div className="text-[11px] text-muted-foreground truncate mt-0.5">{role.description}</div>
         )}
-        <div className="flex items-center gap-3 mt-1 font-mono text-[10.5px] text-muted-foreground tabular-nums">
-          {memberCount !== null && (
-            <>
-              <span>{memberCount} {memberCount === 1 ? 'member' : 'members'}</span>
-              <span>·</span>
-            </>
-          )}
-          <span>{perms} perms</span>
-        </div>
+        <MetaRow
+          className="mt-1 gap-x-3 text-[10.5px] tabular-nums"
+          items={[
+            memberCount !== null && `${memberCount} ${memberCount === 1 ? 'member' : 'members'}`,
+            `${perms} perms`,
+          ]}
+        />
       </div>
     </button>
   );
@@ -211,7 +211,7 @@ function RoleDetailView({
             <div className="flex items-center gap-2">
               <div className="text-[17px] font-semibold text-foreground tracking-tight leading-none">{role.name}</div>
               {locked && (
-                <span className="text-[10px] text-primary font-mono uppercase tracking-wider">system</span>
+                <span className="text-[11px] font-medium text-primary">System</span>
               )}
             </div>
             {role.description && (
@@ -262,8 +262,8 @@ function RoleDetailView({
         {!locked && (
           <div>
             <div className="flex items-center gap-2 mb-2">
-              <div className="text-[10px] uppercase tracking-[0.12em] text-muted-foreground font-medium">Direct members</div>
-              <span className="font-mono text-[10px] text-muted-foreground/70 tabular-nums">{members.length}</span>
+              <SectionLabel as="div">Direct members</SectionLabel>
+              <span className="text-[11px] text-muted-foreground tabular-nums">{members.length}</span>
             </div>
             {members.length === 0 ? (
               <div className="text-[11.5px] text-muted-foreground italic">
@@ -293,7 +293,7 @@ function RoleDetailView({
         {/* Permission matrix */}
         <div>
           <div className="flex items-center gap-2 mb-2">
-            <div className="text-[10px] uppercase tracking-[0.12em] text-muted-foreground font-medium"><Term id="permission">Permissions</Term></div>
+            <SectionLabel as="div"><Term id="permission">Permissions</Term></SectionLabel>
             <span className="text-[11px] text-muted-foreground">
               {locked ? 'read-only' : canEdit ? 'click to toggle' : 'view only'}
             </span>
@@ -315,16 +315,16 @@ function RoleDetailView({
           ) : (
             <div className="rounded-md border border-border overflow-hidden">
               <div className="grid grid-cols-[minmax(200px,1.6fr)_repeat(5,80px)] gap-2 px-3 py-2 bg-card/70 border-b border-border">
-                <div className="text-[10px] uppercase tracking-[0.08em] text-muted-foreground font-medium">Resource</div>
+                <div className="text-[11px] text-muted-foreground font-medium">Resource</div>
                 {[...CANONICAL_ACTIONS, 'special'].map(a => (
-                  <div key={a} className="text-[10px] uppercase tracking-[0.08em] text-muted-foreground font-medium text-center">
+                  <div key={a} className="text-[11px] text-muted-foreground font-medium text-center">
                     {a === 'special' ? 'Special' : a.charAt(0).toUpperCase() + a.slice(1)}
                   </div>
                 ))}
               </div>
               {Object.entries(matrixByCategory).map(([cat, rows]) => (
                 <div key={cat}>
-                  <div className="px-3 py-1.5 bg-card/30 border-b border-border/60 text-[10px] uppercase tracking-[0.12em] text-muted-foreground font-medium">
+                  <div className="px-3 py-1.5 bg-card/30 border-b border-border/60 text-[11px] text-muted-foreground font-medium">
                     {categoryDisplayName(cat)}
                   </div>
                   {rows.map(r => (
@@ -379,12 +379,12 @@ function RoleDetailView({
 
         {/* Danger zone */}
         {canDelete && !locked && (
-          <div className="rounded-md border border-red-500/25 bg-red-500/5 p-3 flex items-center gap-3">
-            <AlertCircle className="w-[13px] h-[13px] text-red-500 shrink-0" />
+          <div className="rounded-md border border-destructive/25 bg-destructive/5 p-3 flex items-center gap-3">
+            <AlertCircle className="w-[13px] h-[13px] text-destructive shrink-0" strokeWidth={1.5} />
             <div className="flex-1 text-[11.5px] text-foreground/80">
               Deleting this role strips its permissions from anyone holding it. Group default-role assignments stay intact.
             </div>
-            <button onClick={onDelete} className="text-[11px] text-red-500 hover:underline shrink-0">
+            <button onClick={onDelete} className="text-[11px] text-destructive hover:underline shrink-0">
               Delete role
             </button>
           </div>
@@ -577,8 +577,14 @@ export function RolesView() {
               ))
             )}
           </div>
-          <div className="shrink-0 h-8 px-3 border-t border-border flex items-center font-mono text-[10.5px] text-muted-foreground">
-            {roles.filter(r => r.is_system).length} system · {roles.filter(r => !r.is_system).length} custom
+          <div className="shrink-0 h-8 px-3 border-t border-border flex items-center">
+            <MetaRow
+              className="gap-x-3 text-[10.5px] tabular-nums"
+              items={[
+                `${roles.filter(r => r.is_system).length} system`,
+                `${roles.filter(r => !r.is_system).length} custom`,
+              ]}
+            />
           </div>
         </div>
 

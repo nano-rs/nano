@@ -1,0 +1,34 @@
+slug: idp_breakglass_admin_login
+name: IdP break-glass admin sign-in
+description: Alerts immediately when break-glass or emergency administrator accounts authenticate from novel public source IPs.
+family: identity
+mode: categorical
+privileged: true
+default_enabled: true
+default_shadow: false
+spec:
+  match:
+    class_uids: [3002]
+    where:
+      - field: status_id
+        op: eq
+        value: "1"
+      - field: user.name
+        op: contains
+        value: breakglass
+  subject:
+    fields:
+      - user.name
+      - user.uid
+    kind: user
+    normalizer: lower
+  object:
+    fields:
+      - src_endpoint.ip
+    normalizer: public_ip
+  thresholds:
+    min_active_days: 0
+    surprise_floor_bits: 5.0
+    fleet_common_damping: false
+  limits:
+    max_edges_per_tenant: 10000

@@ -785,6 +785,7 @@ async fn run() -> Result<()> {
         // open history's applied rows that already sit in _sqlx_migrations.
         // Matches the same call in nanosiem-api/src/state/constructors.rs.
         overlay_migrator.set_ignore_missing(true);
+        nanosiem_core::db::patch_enterprise_overlay_migrator(&mut overlay_migrator);
         overlay_migrator
             .run(pg_pool)
             .await
@@ -1202,4 +1203,70 @@ async fn run() -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(feature = "enterprise")]
+    #[test]
+    fn enterprise_overlay_patch_preserves_checksums_and_widens_execution_backend_checks() {
+        let original = sqlx::migrate!("../migrations/postgres-enterprise");
+        let mut patched = sqlx::migrate!("../migrations/postgres-enterprise");
+        nanosiem_core::db::patch_enterprise_overlay_migrator(&mut patched);
+
+        assert_eq!(original.migrations.len(), patched.migrations.len());
+
+        let expected_superset = "CHECK (execution_backend IN ('deno', 'native', 'identity', 'collector', 'lookup', 'bulk_feed'));";
+        let mut saw_9000049 = false;
+        let mut saw_9000095 = false;
+
+        for (orig, rew) in original.iter().zip(patched.iter()) {
+            assert_eq!(orig.version, rew.version);
+            assert_eq!(
+                orig.checksum, rew.checksum,
+                "migration {} SHA-384 checksum must be preserved byte-for-byte",
+                orig.version
+            );
+
+            match orig.version {
+                9000049 => {
+                    saw_9000049 = true;
+                    assert!(
+                        rew.sql.as_str().contains(expected_superset),
+                        "9000049 must emit the 6-value execution_backend superset CHECK"
+                    );
+                    assert!(
+                        !rew.sql.as_str().contains(
+                            "CHECK (execution_backend IN ('deno', 'native', 'identity', 'collector'));"
+                        ),
+                        "9000049 must no longer narrow marketplace_catalog_execution_backend_check"
+                    );
+                }
+                9000095 => {
+                    saw_9000095 = true;
+                    assert!(
+                        rew.sql.as_str().contains(expected_superset),
+                        "9000095 must emit the 6-value execution_backend superset CHECK"
+                    );
+                    assert!(
+                        !rew.sql.as_str().contains(
+                            "CHECK (execution_backend IN ('deno', 'native', 'identity', 'collector', 'lookup'));"
+                        ),
+                        "9000095 must no longer narrow marketplace_catalog_execution_backend_check"
+                    );
+                }
+                _ => {
+                    assert_eq!(
+                        orig.sql.as_str(),
+                        rew.sql.as_str(),
+                        "untouched enterprise migration {} SQL must remain byte-for-byte identical",
+                        orig.version
+                    );
+                }
+            }
+        }
+
+        assert!(saw_9000049, "expected enterprise overlay migration 9000049");
+        assert!(saw_9000095, "expected enterprise overlay migration 9000095");
+    }
 }

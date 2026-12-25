@@ -194,7 +194,7 @@ const AutomationFlowsRoute = lazyWithRetryNamed(() => import('@/enterprise/pages
 const AutomationFlowRoute = lazyWithRetryNamed(() => import('@/enterprise/pages/Automation'), 'AutomationFlowRoute');
 const AutomationApprovalsRoute = lazyWithRetryNamed(() => import('@/enterprise/pages/Automation'), 'AutomationApprovalsRoute');
 const AutomationCapabilitiesRoute = lazyWithRetryNamed(() => import('@/enterprise/pages/Automation'), 'AutomationCapabilitiesRoute');
-const AutomationSettingsRoute = lazyWithRetryNamed(() => import('@/enterprise/pages/Automation'), 'AutomationSettingsRoute');
+const SoarSettings = lazyWithRetryNamed(() => import('@/enterprise/pages/Settings/SoarSettings'), 'SoarSettings');
 // NAN-5545: Hunts workspace (enterprise); open builds resolve to the placeholder stub.
 const HuntsListRoute = lazyWithRetryNamed(() => import('@/enterprise/pages/Hunts'), 'HuntsListRoute');
 const HuntDetailRoute = lazyWithRetryNamed(() => import('@/enterprise/pages/Hunts'), 'HuntDetailRoute');
@@ -214,7 +214,7 @@ const HuntSettingsCharterRoute = lazyWithRetryNamed(() => import('@/enterprise/p
 const HuntSettingsActorsRoute = lazyWithRetryNamed(() => import('@/enterprise/pages/Hunts'), 'HuntSettingsActorsRoute');
 const HuntEscalationsRoute = lazyWithRetryNamed(() => import('@/enterprise/pages/Hunts'), 'HuntEscalationsRoute');
 const RiskWatchlists = lazyWithRetryNamed(() => import('@/enterprise/pages/RiskWatchlists'), 'RiskWatchlists');
-const Prevalence = lazyWithRetryNamed(() => import('@/pages/Prevalence'), 'Prevalence');
+const Baselines = lazyWithRetryNamed(() => import('@/pages/Baselines'), 'Baselines');
 const Dashboards = lazyWithRetryNamed(() => import('@/pages/Dashboards'), 'Dashboards');
 const DashboardView = lazyWithRetryNamed(() => import('@/pages/DashboardView'), 'DashboardView');
 // NAN-1793: scheduled reports (saved search / dashboard → CSV/HTML artifacts).
@@ -460,7 +460,7 @@ function AutomationIndexRedirect() {
     return <Navigate to="/playbooks" replace />;
   }
   if (!isDemoUser && capabilities.soar && (hasPermission('settings:system') || hasPermission('soar:view'))) {
-    return <Navigate to="/automation/settings" replace />;
+    return <Navigate to="/settings/soar" replace />;
   }
   return <Navigate to="/automation/runs" replace />;
 }
@@ -858,17 +858,18 @@ function ProtectedAppRoutes() {
               } />
             } />
           ))}
-          <Route path="/automation/settings" element={
+          {/* Settings > Workspace > Automation (SOAR + AI Case Triage). */}
+          <Route path="/settings/soar" element={
             <PermissionRoute anyPermission={['settings:system', 'soar:view']} capability="soar" element={
               <Suspense fallback={<SettingsLoadingFallback />}>
-                <AutomationSettingsRoute key={resetKey} />
+                <SoarSettings key={resetKey} />
               </Suspense>
             } />
           } />
-          {/* Legacy path redirected into Automation → Settings while preserving RBAC / edition gating. */}
-          <Route path="/settings/soar" element={
+          {/* Legacy path redirected into Settings > Automation while preserving RBAC / edition gating. */}
+          <Route path="/automation/settings" element={
             <PermissionRoute anyPermission={['settings:system', 'soar:view']} capability="soar" element={
-              <QueryPreservingRedirect to="/automation/settings" />
+              <QueryPreservingRedirect to="/settings/soar" />
             } />
           } />
           {/* NAN-3228: risk watchlists */}
@@ -908,11 +909,20 @@ function ProtectedAppRoutes() {
             } />
           } />
 
-          {/* Prevalence */}
+          {/* Unified Baselines & Rarity workspace (2.7.3-rc.1 WS-E).
+              /prevalence opens the same unified page directly on the Rarity tab
+              so existing links, bookmarks, and e2e tests keep working. */}
+          <Route path="/baselines" element={
+            <PermissionRoute permission="prevalence:view" element={
+              <Suspense fallback={<ChartPageLoadingFallback />}>
+                <Baselines key={resetKey} />
+              </Suspense>
+            } />
+          } />
           <Route path="/prevalence" element={
             <PermissionRoute permission="prevalence:view" element={
               <Suspense fallback={<ChartPageLoadingFallback />}>
-                <Prevalence key={resetKey} />
+                <Baselines key={resetKey} defaultTab="rarity" />
               </Suspense>
             } />
           } />

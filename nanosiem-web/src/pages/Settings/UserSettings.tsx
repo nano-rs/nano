@@ -79,6 +79,9 @@ import { cn } from '@/lib/utils';
 import { THEMES, THEME_LABELS, type Theme } from '@/lib/theme';
 import { ThemeSwatches } from '@/components/ui/theme-swatches';
 import { Checkbox } from '@/components/ui/checkbox';
+import { PageHeader } from '@/components/ui/page-header';
+import { SectionLabel } from '@/components/ui/section-label';
+import { StatusText } from '@/components/ui/status-text';
 import { Term } from '@/components/ui/term';
 
 type MfaStep = 'idle' | 'scan' | 'verify' | 'backup';
@@ -128,17 +131,16 @@ function Eyebrow({
   children: React.ReactNode;
 }) {
   return (
-    <div className="flex items-center gap-1.5 text-[10px] font-mono uppercase tracking-[0.18em] text-muted-foreground">
+    <SectionLabel as="div" className="flex items-center gap-1.5">
       {icon}
       <span>{children}</span>
-    </div>
+    </SectionLabel>
   );
 }
 
 function SectionCard({
   children,
   className = '',
-  glow = false,
 }: {
   children: React.ReactNode;
   className?: string;
@@ -147,8 +149,7 @@ function SectionCard({
   return (
     <div
       className={cn(
-        'rounded-[10px] border border-border bg-card relative',
-        glow && 'shadow-[0_24px_60px_-30px_color-mix(in_srgb,var(--primary)_18%,transparent)]',
+        'rounded-md border border-border bg-card relative',
         className,
       )}
     >
@@ -172,14 +173,15 @@ function CardHeader({
   desc: React.ReactNode;
   id?: string;
 }) {
+  const showEyebrow = eyebrow.trim().toLowerCase() !== title.trim().toLowerCase();
   return (
     <div id={id} className="px-5 pt-4 pb-3 border-b border-[var(--rule)]">
-      <Eyebrow icon={eyebrowIcon}>{eyebrow}</Eyebrow>
-      <div className="flex items-center gap-2 mt-1.5">
-        <span className="text-foreground">{icon}</span>
-        <h2 className="text-[16px] font-semibold tracking-[-0.01em] text-foreground">{title}</h2>
+      {showEyebrow && <Eyebrow icon={eyebrowIcon}>{eyebrow}</Eyebrow>}
+      <div className={cn('flex items-center gap-2', showEyebrow && 'mt-1.5')}>
+        <span className="text-muted-foreground">{icon}</span>
+        <h2 className="text-[14px] font-semibold tracking-[-0.01em] text-foreground">{title}</h2>
       </div>
-      <div className="text-[12px] text-foreground/85 mt-0.5">{desc}</div>
+      <div className="text-[12px] text-muted-foreground mt-0.5">{desc}</div>
     </div>
   );
 }
@@ -196,13 +198,13 @@ function Row({
   last?: boolean;
 }) {
   return (
-    <div className={cn('flex items-start gap-6 py-4 px-5', !last && 'border-b border-[var(--rule)]')}>
+    <div className={cn('flex items-start gap-6 py-3.5 px-5', !last && 'border-b border-[var(--rule)]')}>
       <div className="flex-1 min-w-0">
-        <div className="text-[10px] font-mono uppercase tracking-[0.16em] text-muted-foreground">
+        <div className="text-[12px] font-medium text-foreground">
           {label}
         </div>
         {desc && (
-          <div className="text-[12px] text-foreground/85 mt-1 leading-snug max-w-[420px]">{desc}</div>
+          <div className="text-[11px] text-muted-foreground mt-0.5 leading-snug max-w-[420px]">{desc}</div>
         )}
       </div>
       <div className="shrink-0">{children}</div>
@@ -220,13 +222,10 @@ function Chip({
   return (
     <span
       className={cn(
-        'h-[20px] px-1.5 inline-flex items-center rounded-[3px] text-[10.5px] font-mono tracking-[0.02em]',
-        tone === 'good' &&
-          'bg-[color-mix(in_srgb,var(--success)_15%,transparent)] text-[var(--success)]',
-        tone === 'brand' && 'bg-primary/15 text-primary',
-        tone === 'warn' &&
-          'bg-[color-mix(in_srgb,var(--warning)_15%,transparent)] text-[var(--warning)]',
-        tone === 'fg' && 'bg-foreground/8 text-foreground/85',
+        'text-[11px]',
+        tone === 'warn'
+          ? 'font-medium text-warning'
+          : 'text-muted-foreground',
       )}
     >
       {children}
@@ -449,7 +448,7 @@ export function UserSettings() {
       { t: '$ nano user --ops-mode --enable', cls: 'text-foreground/85' },
       { t: '› unlocking developer preferences', cls: 'text-muted-foreground' },
       { t: '› injecting query.profiler, kbd.vim, ui.density', cls: 'text-muted-foreground' },
-      { t: 'ok · ops mode active. welcome back, operator.', cls: 'text-[var(--success)]' },
+      { t: 'ok — ops mode active. welcome back, operator.', cls: 'text-[var(--success)]' },
     ];
     let i = 0;
     const tick = () => {
@@ -645,20 +644,19 @@ export function UserSettings() {
   return (
     <div className="max-w-[1180px] mx-auto px-2 py-2">
       {/* Page header */}
-      <div className="flex items-end gap-6 mb-7">
-        <div className="flex-1 min-w-0">
-          <Eyebrow>User · settings</Eyebrow>
-          <div className="flex items-baseline gap-3 mt-1.5">
-            <h1 className="text-[26px] font-semibold tracking-[-0.018em] text-foreground">
-              {firstName}
-            </h1>
-            {user?.email && (
-              <span className="font-mono text-[12px] text-muted-foreground truncate">
-                @ {user.email}
-              </span>
-            )}
-          </div>
-          <p className="text-[12.5px] text-foreground/85 mt-1.5 max-w-[640px] leading-relaxed">
+      <PageHeader
+        className="mb-6"
+        breadcrumb="User settings"
+        title={firstName}
+        badge={
+          user?.email ? (
+            <span className="font-mono text-[11px] text-muted-foreground truncate">
+              {user.email}
+            </span>
+          ) : undefined
+        }
+        description={
+          <>
             Personal defaults and account security.
             {canOpenWorkspaceSettings && (
               <>
@@ -669,24 +667,26 @@ export function UserSettings() {
                 .
               </>
             )}
-          </p>
-        </div>
-        <nav className="hidden lg:flex items-center gap-1 font-mono text-[10.5px] uppercase tracking-[0.14em] text-muted-foreground">
-          {[
-            ['general', 'general'],
-            ['query', 'query mode'],
-            ['security', 'account security'],
-          ].map(([id, label]) => (
-            <a
-              key={id}
-              href={`#${id}`}
-              className="px-2 py-1 rounded hover:text-foreground hover:bg-foreground/5 transition-colors"
-            >
-              {label}
-            </a>
-          ))}
-        </nav>
-      </div>
+          </>
+        }
+        actions={
+          <nav className="hidden lg:flex items-center gap-1 text-[11px] font-medium text-muted-foreground">
+            {[
+              ['general', 'General'],
+              ['query', 'Query mode'],
+              ['security', 'Account security'],
+            ].map(([id, label]) => (
+              <a
+                key={id}
+                href={`#${id}`}
+                className="px-2 py-1 rounded hover:text-foreground hover:bg-foreground/5 transition-colors"
+              >
+                {label}
+              </a>
+            ))}
+          </nav>
+        }
+      />
 
       {/* General + Query Mode */}
       <div className="grid grid-cols-1 lg:grid-cols-[1.05fr_1fr] gap-5 items-start">
@@ -880,9 +880,9 @@ export function UserSettings() {
               icon={<Terminal className="w-[14px] h-[14px]" />}
               title="Standard (nPL)"
               badge={
-                <span className="inline-flex items-center gap-1 text-[10px] font-mono text-[var(--success)]">
+                <span className="inline-flex items-center gap-1 text-[11px] font-medium text-success">
                   <Check className="w-[10px] h-[10px]" />
-                  recommended
+                  Recommended
                 </span>
               }
               desc="Readable pipe syntax. Queries can be saved as rules."
@@ -900,9 +900,9 @@ export function UserSettings() {
               title="Advanced (SQL)"
               badge={
                 !canSql ? (
-                  <span className="inline-flex items-center gap-1 text-[10px] font-mono text-muted-foreground">
+                  <span className="inline-flex items-center gap-1 text-[11px] text-muted-foreground">
                     <Lock className="w-[10px] h-[10px]" />
-                    locked
+                    Locked
                   </span>
                 ) : undefined
               }
@@ -922,11 +922,9 @@ export function UserSettings() {
             {/* Sample query preview */}
             <div className="rounded-md border border-border bg-background/60 px-3 py-2.5 mt-2">
               <div className="flex items-center gap-2 mb-1.5">
-                <span className="text-[10px] font-mono uppercase tracking-[0.14em] text-muted-foreground">
-                  Preview
-                </span>
-                <span className="font-mono text-[10px] text-muted-foreground/60">
-                  : same search, your syntax
+                <SectionLabel as="div">Preview</SectionLabel>
+                <span className="text-[11px] text-muted-foreground/70">
+                  Same search, your syntax
                 </span>
               </div>
               {queryMode === 'standard' ? (
@@ -989,13 +987,10 @@ export function UserSettings() {
             {mfaStatus && mfaStep === 'idle' && mfaStatus.mfa_enabled && (
               <div className="px-5 py-4">
                 <div className="flex items-center gap-3">
-                  <span className="inline-flex items-center gap-1.5 text-[11.5px] font-mono text-[var(--success)]">
-                    <span className="w-1.5 h-1.5 rounded-full bg-[var(--success)]" />
-                    Enabled
-                  </span>
+                  <StatusText tone="success">Enabled</StatusText>
                   {mfaStatus.mfa_required_globally && (
-                    <span className="text-[10.5px] font-mono text-[var(--warning)]">
-                      required by admin
+                    <span className="text-[11px] text-warning">
+                      Required by admin
                     </span>
                   )}
                   <span className="flex-1" />
@@ -1194,13 +1189,10 @@ export function UserSettings() {
             {/* Idle: not enabled */}
             {mfaStatus && mfaStep === 'idle' && !mfaStatus.mfa_enabled && (
               <div className="px-5 py-4 flex items-center gap-3">
-                <span className="inline-flex items-center gap-1.5 text-[11.5px] font-mono text-muted-foreground">
-                  <span className="w-1.5 h-1.5 rounded-full bg-foreground/35" />
-                  Not enabled
-                </span>
+                <StatusText tone="neutral">Not enabled</StatusText>
                 {mfaStatus.mfa_required_globally && (
-                  <span className="text-[10.5px] font-mono text-[var(--warning)]">
-                    required by admin
+                  <span className="text-[11px] text-warning">
+                    Required by admin
                   </span>
                 )}
                 <span className="flex-1" />
@@ -1232,7 +1224,7 @@ export function UserSettings() {
                   </div>
 
                   {setupData.qr_code_base64 ? (
-                    <div className="mt-5 p-4 rounded-md bg-white shadow-[0_8px_24px_rgba(0,0,0,0.4)]">
+                    <div className="mt-5 p-4 rounded-md border border-border bg-white">
                       <img
                         src={`data:image/png;base64,${setupData.qr_code_base64}`}
                         alt="TOTP QR Code"
@@ -1263,9 +1255,7 @@ export function UserSettings() {
 
                   {(showManualKey || !setupData.qr_code_base64) && (
                     <div className="mt-3 w-full max-w-[420px] rounded-md border border-border bg-[var(--card-2)] px-3 py-2 flex items-center gap-2">
-                      <span className="text-[10px] font-mono uppercase tracking-[0.14em] text-muted-foreground">
-                        secret
-                      </span>
+                      <SectionLabel as="div">Secret</SectionLabel>
                       <code className="font-mono text-[12px] text-[var(--str)] flex-1 truncate select-all" data-testid="mfa-secret">
                         {setupData.secret}
                       </code>
@@ -1421,13 +1411,13 @@ export function UserSettings() {
           <SectionCard glow>
             <div className="px-5 pt-4 pb-3 border-b border-[var(--rule)] flex items-center gap-3">
               <div>
-                <Eyebrow icon={<Zap className="w-[11px] h-[11px]" />}>Ops mode · unlocked</Eyebrow>
+                <Eyebrow icon={<Zap className="w-[11px] h-[11px]" />}>Ops mode unlocked</Eyebrow>
                 <div className="flex items-center gap-2 mt-1.5">
                   <Terminal className="w-[15px] h-[15px] text-primary" />
-                  <h2 className="text-[16px] font-semibold tracking-[-0.01em] text-foreground">
+                  <h2 className="text-[14px] font-semibold tracking-[-0.01em] text-foreground">
                     Developer preferences
                   </h2>
-                  <span className="font-mono text-[10px] uppercase tracking-[0.14em] text-primary bg-primary/15 px-1.5 py-px rounded-sm">
+                  <span className="font-mono text-[10.5px] text-primary bg-primary/15 px-1.5 py-px rounded-sm">
                     ↑↑↓↓←→←→ba
                   </span>
                 </div>
@@ -1454,7 +1444,7 @@ export function UserSettings() {
                   {l.t}
                 </div>
               ))}
-              <span className="inline-block w-[7px] h-[12px] bg-primary align-[-1px] ml-px animate-pulse" />
+              <span className="inline-block w-[7px] h-[12px] bg-primary align-[-1px] ml-px" />
             </div>
 
             <div className="grid grid-cols-1 md:grid-cols-3 gap-px bg-[var(--rule)] mt-4">
@@ -1516,37 +1506,29 @@ export function UserSettings() {
       )}
 
       {/* Footer save bar */}
-      <div className="mt-6 flex items-center gap-3 text-[11.5px] text-muted-foreground font-mono">
-        <span
-          className={
-            saveState === 'error'
-              ? 'text-destructive'
-              : saveState === 'saving'
-                ? 'text-primary'
-                : 'text-[var(--success)]'
-          }
+      <div className="mt-6 flex items-center gap-3 text-[11px] text-muted-foreground">
+        <StatusText
+          tone={saveState === 'error' ? 'danger' : saveState === 'saving' ? 'info' : 'success'}
+          className="font-normal text-muted-foreground"
         >
-          ●
-        </span>
-        <span>
           {saveState === 'saving'
-            ? 'saving changes…'
+            ? 'Saving changes…'
             : saveState === 'error'
-              ? `save failed${saveErrorText ? ` · ${saveErrorText}` : ''}`
+              ? `Save failed${saveErrorText ? `: ${saveErrorText}` : ''}`
               : saveState === 'saved'
-                ? 'changes saved'
-                : 'autosave on'}
-        </span>
+                ? 'Changes saved'
+                : 'Autosave on'}
+        </StatusText>
         <span className="flex-1" />
         {opsHinted && !opsMode && (
-          <span className="text-muted-foreground/60 italic font-sans">try ↑↑↓↓…</span>
+          <span className="text-muted-foreground/60 italic">try ↑↑↓↓…</span>
         )}
         {canOpenWorkspaceSettings && (
           <RouterLink
             to="/settings"
             className="text-muted-foreground hover:text-foreground inline-flex items-center gap-1"
           >
-            workspace settings →
+            Workspace settings →
           </RouterLink>
         )}
       </div>

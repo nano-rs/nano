@@ -8,9 +8,9 @@
  * out before render.
  */
 
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
-import { ChevronDown, ChevronLeft, Search as SearchIcon, Settings as SettingsIcon, X } from 'lucide-react';
+import { ChevronDown, ChevronLeft, ChevronRight, Search as SearchIcon, Settings as SettingsIcon, X } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { useAuth } from '@/contexts/AuthContext';
 import { useCapabilities } from '@/hooks/use-capabilities';
@@ -26,12 +26,15 @@ import {
   isSectionVisible,
 } from './sections';
 
-const STATUS_DOT: Record<NonNullable<SectionStatus>, string> = {
+const STATUS_DOT_COLOR: Record<NonNullable<SectionStatus>, string> = {
   ok: '',
-  attention: 'bg-primary',
-  warn: 'bg-yellow-500',
-  danger: 'bg-red-500',
+  attention: 'var(--nav-acc)',
+  warn: 'var(--nav-warn)',
+  danger: 'var(--nav-bad)',
 };
+
+const SUBROW_STRIDE_PX = 28;
+const SUBROW_CENTER_OFFSET_PX = 14;
 
 function hasAny(perms: string | string[] | undefined, check: (p: string) => boolean): boolean {
   if (!perms) return true;
@@ -51,10 +54,26 @@ interface RailItemProps {
 
 function RailItem({ section, activeId, parentId, isOpen, onToggle, filteredChildren, onNavigate }: RailItemProps) {
   const navigate = useNavigate();
+  const [hoveredIndex, setHoveredIndex] = useState<number | null>(null);
+  const [focusedIndex, setFocusedIndex] = useState<number | null>(null);
   const Icon = section.icon;
   const hasChildren = filteredChildren.length > 0;
   const isActive = activeId === section.id || parentId === section.id;
-  const dotCls = section.status && section.status !== 'ok' ? STATUS_DOT[section.status] : '';
+  const dotColor = section.status && section.status !== 'ok' ? STATUS_DOT_COLOR[section.status] : '';
+
+  useEffect(() => {
+    if (!isOpen) {
+      setHoveredIndex(null);
+      setFocusedIndex(null);
+    }
+  }, [isOpen]);
+
+  const activeChildIdx = filteredChildren.findIndex((c) => c.id === activeId);
+  const traceIndex = hoveredIndex ?? focusedIndex ?? (activeChildIdx >= 0 ? activeChildIdx : null);
+  const traceY = traceIndex !== null ? traceIndex * SUBROW_STRIDE_PX + SUBROW_CENTER_OFFSET_PX : 0;
+  const parentHighlighted = hasChildren
+    ? (!isOpen && isActive) || (activeId === section.id && activeChildIdx < 0)
+    : isActive;
 
   const handleClick = () => {
     if (hasChildren) onToggle();
@@ -65,52 +84,64 @@ function RailItem({ section, activeId, parentId, isOpen, onToggle, filteredChild
   return (
     <div>
       <button
+        type="button"
         onClick={handleClick}
-        className={cn(
-          'relative w-full h-7 px-2 rounded-md flex items-center gap-2 text-left transition-colors',
-          isActive
-            ? 'bg-primary/10 text-primary'
-            : 'text-muted-foreground hover:bg-foreground/5 hover:text-foreground',
-        )}
+        aria-expanded={hasChildren ? isOpen : undefined}
+        data-active={parentHighlighted ? 'true' : undefined}
+        className={cn('nano-nav-row', parentHighlighted && 'is-active')}
         title={section.desc}
       >
-        {isActive && (
-          <span className="absolute top-1.5 bottom-1.5 -left-[7px] w-[2px] rounded-r bg-primary" />
-        )}
-        <Icon className={cn('w-[13px] h-[13px] shrink-0', isActive ? 'text-primary' : 'text-muted-foreground')} />
-        <span className="flex-1 text-[12px] font-medium tracking-[0.005em] truncate">{section.label}</span>
-        {dotCls && <span className={cn('w-1.5 h-1.5 rounded-full', dotCls)} />}
-        {hasChildren && (
-          <ChevronDown className={cn('w-[12px] h-[12px] text-muted-foreground transition-transform', isOpen && 'rotate-180')} />
+        <Icon className="w-4 h-4" strokeWidth={1.5} aria-hidden="true" />
+        <span className="truncate">{section.label}</span>
+        {(dotColor || hasChildren) && (
+          <span className="nano-nav-end">
+            {dotColor && (
+              <span
+                className="w-1.5 h-1.5 rounded-full shrink-0"
+                style={{ backgroundColor: dotColor }}
+                aria-hidden="true"
+              />
+            )}
+            {hasChildren && (
+              isOpen ? (
+                <ChevronDown className="w-3.5 h-3.5" aria-hidden="true" />
+              ) : (
+                <ChevronRight className="w-3.5 h-3.5" aria-hidden="true" />
+              )
+            )}
+          </span>
         )}
       </button>
 
       {hasChildren && isOpen && (
-        <div className="pl-6 pt-0.5 pb-1 flex flex-col gap-0.5">
-          {filteredChildren.map(c => {
+        <div
+          className="nano-nav-group-items"
+          onMouseLeave={() => setHoveredIndex(null)}
+        >
+          {filteredChildren.map((c, idx) => {
             const cActive = activeId === c.id;
-            const CIcon = c.icon;
             return (
               <Link
                 key={c.id}
                 to={c.href}
                 onClick={() => onNavigate?.()}
-                className={cn(
-                  'h-6 px-2 rounded-md flex items-center gap-2 text-[11.5px] transition-colors',
-                  cActive
-                    ? 'bg-primary/10 text-primary'
-                    : 'text-muted-foreground hover:bg-foreground/5 hover:text-foreground',
-                )}
+                onMouseEnter={() => setHoveredIndex(idx)}
+                onFocus={() => setFocusedIndex(idx)}
+                onBlur={() => setFocusedIndex((prev) => (prev === idx ? null : prev))}
+                aria-current={cActive ? 'page' : undefined}
+                data-active={cActive ? 'true' : undefined}
+                className={cn('nano-nav-subrow', cActive && 'is-active')}
               >
-                {CIcon ? (
-                  <CIcon className={cn('w-[11px] h-[11px]', cActive ? 'text-primary' : 'text-muted-foreground/70')} />
-                ) : (
-                  <span className="w-1 h-1 rounded-full bg-muted-foreground/60" />
-                )}
-                <span className="flex-1 truncate">{c.label}</span>
+                <span className="truncate flex-1">{c.label}</span>
               </Link>
             );
           })}
+          <span
+            className={cn('nano-nav-trace', traceIndex !== null && 'is-visible')}
+            style={{ '--trace-y': `${traceY}px` } as CSSProperties}
+            data-trace-index={traceIndex !== null ? String(traceIndex) : ''}
+            aria-hidden="true"
+          />
         </div>
       )}
     </div>
@@ -223,110 +254,112 @@ export function SettingsRail({ onBackToApp, onNavigate, inDrawer = false, classN
     <aside
       data-testid={inDrawer ? 'settings-rail-mobile' : 'settings-rail'}
       className={cn(
-        inDrawer
-          ? 'flex flex-col w-full h-full'
-          : 'row-span-3 col-start-1 flex flex-col border-r border-border w-[232px] shrink-0',
+        'nano-left-nav',
+        inDrawer ? '!w-full !border-r-0 flex-1' : 'row-span-3 col-start-1',
         className,
       )}
-      style={{ background: 'var(--background)' }}
     >
-      {/* Header — back-to-app + title */}
-      <div className="shrink-0 h-[42px] flex items-center px-3 gap-2 border-b border-border">
-        <button
-          onClick={onBackToApp}
-          className="w-[22px] h-[22px] rounded-md flex items-center justify-center text-muted-foreground hover:text-foreground hover:bg-foreground/5"
-          title="Back to app"
-        >
-          <ChevronLeft className="w-[14px] h-[14px]" />
-        </button>
-        <div className="flex items-center gap-2 text-foreground">
-          <SettingsIcon className="w-[14px] h-[14px] text-muted-foreground" />
-          <span className="text-[13px] font-medium tracking-[-0.005em]">Settings</span>
+      {/* Header — back-to-app + title + search */}
+      <div className="nano-nav-top">
+        <div className="nano-nav-header !justify-start gap-2 !pl-0">
+          <button
+            type="button"
+            onClick={onBackToApp}
+            className="nano-nav-sq"
+            title="Back to app"
+            aria-label="Back to app"
+          >
+            <ChevronLeft className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
+          </button>
+          <div className="flex items-center gap-2 text-[var(--nav-t1)]">
+            <SettingsIcon className="w-4 h-4 text-[var(--nav-t2)]" strokeWidth={1.5} aria-hidden="true" />
+            <span className="text-[13px] font-medium tracking-[-0.005em]">Settings</span>
+          </div>
         </div>
-      </div>
 
-      {/* Search (hidden on /settings landing where LandingSearch owns search + ⌘K — UI-022) */}
-      {!isLanding && (
-        <div className="shrink-0 px-2.5 pt-2 pb-1">
-          <div className="h-7 rounded-md border border-border bg-card flex items-center gap-1.5 px-2 focus-within:border-foreground/30">
-            <SearchIcon className="w-[12px] h-[12px] text-muted-foreground" />
+        {/* Search (hidden on /settings landing where LandingSearch owns search + ⌘K — UI-022) */}
+        {!isLanding && (
+          <div className="nano-nav-go !cursor-text focus-within:border-[var(--nav-acc)]">
+            <SearchIcon className="w-4 h-4 shrink-0" strokeWidth={1.7} aria-hidden="true" />
             <input
               ref={inputRef}
               type="text"
               value={query}
               onChange={e => setQuery(e.target.value)}
               placeholder="Search settings…"
-              className="flex-1 bg-transparent outline-none text-[12px] text-foreground placeholder:text-muted-foreground/70"
+              className="flex-1 min-w-0 bg-transparent outline-none focus-visible:!outline-none text-[13px] font-normal text-[var(--nav-t1)] placeholder:text-[var(--nav-t3)]"
             />
             {query ? (
-              <button onClick={() => setQuery('')} className="text-muted-foreground/60 hover:text-muted-foreground">
-                <X className="w-[11px] h-[11px]" />
+              <button
+                type="button"
+                onClick={() => setQuery('')}
+                aria-label="Clear settings search"
+                className="inline-flex items-center justify-center text-[var(--nav-t3)] hover:text-[var(--nav-t1)]"
+              >
+                <X className="w-3.5 h-3.5" aria-hidden="true" />
               </button>
             ) : (
-              <span className="font-mono text-[10px] text-muted-foreground/60">⌘K</span>
+              <span className="nano-nav-end" aria-hidden="true">⌘K</span>
             )}
           </div>
-        </div>
-      )}
+        )}
+      </div>
 
       {/* Body — grouped sections */}
-      <div className="flex-1 overflow-y-auto overflow-x-hidden scrollbar-thin px-2 py-1.5">
+      <nav aria-label="Settings" className="nano-nav-scroll scrollbar-thin">
         {SETTINGS_GROUPS.map(g => {
           const items = byGroup[g.id] || [];
           if (!items.length) return null;
           return (
-            <div key={g.id} className="mb-2">
-              <div className="px-2 pt-1 pb-1 text-[10px] uppercase tracking-[0.12em] text-muted-foreground/70 font-medium">
+            <div key={g.id} className="flex flex-col gap-[1px]">
+              <span className="nano-nav-section-label">
                 {g.label}
-              </div>
-              <div className="flex flex-col gap-0.5">
-                {items.map(s => (
-                  <RailItem
-                    key={s.id}
-                    section={s}
-                    activeId={activeId}
-                    parentId={parentId}
-                    isOpen={!!openGroups[s.id]}
-                    onToggle={() => setOpenGroups(o => ({ ...o, [s.id]: !o[s.id] }))}
-                    filteredChildren={s.children || []}
-                    onNavigate={onNavigate}
-                  />
-                ))}
-              </div>
+              </span>
+              {items.map(s => (
+                <RailItem
+                  key={s.id}
+                  section={s}
+                  activeId={activeId}
+                  parentId={parentId}
+                  isOpen={!!openGroups[s.id]}
+                  onToggle={() => setOpenGroups(o => ({ ...o, [s.id]: !o[s.id] }))}
+                  filteredChildren={s.children || []}
+                  onNavigate={onNavigate}
+                />
+              ))}
             </div>
           );
         })}
 
         {query && filtered.length === 0 && (
-          <div className="px-3 py-6 text-center text-[11.5px] text-muted-foreground">
-            No settings match "<span className="text-foreground">{query}</span>".
+          <div className="px-3 py-6 text-center text-[12px] text-[var(--nav-t3)]">
+            No settings match "<span className="text-[var(--nav-t1)]">{query}</span>".
           </div>
         )}
-      </div>
+      </nav>
 
       {/* User footer */}
-      <div className="shrink-0 border-t border-border px-2.5 py-2">
+      <div className="nano-nav-footer">
         {/* NAN-5858: the Settings shell's light/dark toggle and theme strip
             live here, matching the app rail (the topbar copy is gone). */}
-        <RailThemeStrip className="mb-1.5 px-0.5" testId="settings-rail-theme" />
+        <RailThemeStrip className="px-0.5" testId="settings-rail-theme" />
         <Link
           to="/settings/user"
           onClick={() => onNavigate?.()}
           title="User settings"
+          aria-current={location.pathname === '/settings/user' ? 'page' : undefined}
           className={cn(
-            'w-full h-10 px-1.5 rounded-md flex items-center gap-2.5 transition-colors',
-            location.pathname === '/settings/user'
-              ? 'bg-primary/10 text-primary'
-              : 'hover:bg-foreground/5',
+            'nano-nav-user no-underline',
+            location.pathname === '/settings/user' && 'bg-[var(--nav-on)]',
           )}
         >
-          <div className="w-7 h-7 rounded-full bg-primary/15 text-primary flex items-center justify-center font-mono font-semibold text-[10.5px] shrink-0">
+          <i className="nano-nav-user-avatar" aria-hidden="true">
             {initials}
-          </div>
-          <div className="flex-1 min-w-0">
-            <div className="text-[12px] font-medium text-foreground truncate">{user?.name || user?.email || 'User'}</div>
-            <div className="text-[10.5px] text-muted-foreground truncate">{user?.roles?.[0] || 'User'}</div>
-          </div>
+          </i>
+          <span className="nano-nav-user-meta">
+            <span className="nano-nav-user-name">{user?.name || user?.email || 'User'}</span>
+            <span className="nano-nav-user-role">{user?.roles?.[0] || 'User'}</span>
+          </span>
         </Link>
       </div>
     </aside>

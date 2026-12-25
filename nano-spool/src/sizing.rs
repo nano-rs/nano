@@ -87,6 +87,9 @@ pub struct AutoSizedOcsfConfig {
     /// Process-wide Gear-1 pure-Rust aggregation heap-byte pool cap across all concurrent queries
     /// (`NANO_GEAR1_AGG_GLOBAL_MAX_HEAP_BYTES`, default `clamp(ram / 4, 256 MiB, 8 GiB)`, R3-11).
     pub gear1_agg_global_max_heap_bytes: usize,
+    /// Cgroup-scaled memory, route-HLL, reducer, and disk budget for the Continuous Behavior Ledger
+    /// (`NANO_BEHAVIOR_LEDGER_MAX_RAM_BYTES`, `NANO_BEHAVIOR_LEDGER_MAX_DISK_BYTES`).
+    pub behavior_ledger_budget: nano_budget::BehaviorLedgerBudget,
 }
 
 impl AutoSizedOcsfConfig {
@@ -142,15 +145,18 @@ impl AutoSizedOcsfConfig {
     }
 
     /// Worst-case total explicitly budgeted memory MiB: DuckDB arenas + Gear-2 result buffers +
-    /// bounded `SegmentReader` cache + sharded `StripeFilters` cache + global `RawTokenFilterCache`.
+    /// bounded `SegmentReader` cache + sharded `StripeFilters` cache + global `RawTokenFilterCache`
+    /// + Continuous Behavior Ledger RAM budget.
     pub fn worst_case_total_budgeted_mib(&self) -> u64 {
         let reader_mib = (self.reader_cache_max_bytes as u64).div_ceil(MIB);
         let filter_mib = (self.stripe_filter_cache_bytes as u64).div_ceil(MIB);
         let raw_token_filter_mib = (self.raw_token_filter_cache_bytes as u64).div_ceil(MIB);
+        let behavior_ledger_mib = (self.behavior_ledger_budget.total_ram_bytes as u64).div_ceil(MIB);
         self.worst_case_combined_duckdb_and_result_mib()
             .saturating_add(reader_mib)
             .saturating_add(filter_mib)
             .saturating_add(raw_token_filter_mib)
+            .saturating_add(behavior_ledger_mib)
     }
 }
 
@@ -335,8 +341,9 @@ fn auto_max_heavy_duckdb(mem_mib: u64, cpus: usize) -> usize {
 
 fn auto_bg_duckdb_memory_limit_mib(mem_mib: u64, max_heavy: usize) -> u64 {
     if mem_mib < 1_024 {
-        // P2-10: Scale heavy slot proportionally on sub-1 GiB budgets (18% of RAM, 8 MiB steps).
-        return ((mem_mib.saturating_mul(18) / 100) / 8 * 8).clamp(24, 256);
+        // P2-10 + L1-P1-5: Scale heavy slot proportionally on sub-1 GiB budgets (15% of RAM,
+        // 8 MiB steps) so DuckDB + result + caches + behavior ledger stay strictly <= 60% RAM.
+        return ((mem_mib.saturating_mul(15) / 100) / 8 * 8).clamp(16, 256);
     }
     // Allocate 20% of container RAM TOTAL across all heavy slots (not per connection!),
     // snapped to clean 64 MiB steps and bounded 256 MB ..= 6 GB per connection.
@@ -750,6 +757,68 @@ pub fn resolved_gear1_agg_global_max_heap_bytes() -> usize {
     })
 }
 
+/// Optional explicit total RAM cap override for the Continuous Behavior Ledger
+/// (e.g. `"48MB"`, `"96MiB"`, `"256MB"`, clamped `8 MiB..=1 GiB`, ignoring empty/`"auto"`).
+pub const BEHAVIOR_LEDGER_MAX_RAM_BYTES_ENV: &str = "NANO_BEHAVIOR_LEDGER_MAX_RAM_BYTES";
+/// Optional explicit disk cap override for the Continuous Behavior Ledger
+/// (e.g. `"256MB"`, `"4GB"`, clamped `32 MiB..=64 GiB`, ignoring empty/`"auto"`).
+pub const BEHAVIOR_LEDGER_MAX_DISK_BYTES_ENV: &str = "NANO_BEHAVIOR_LEDGER_MAX_DISK_BYTES";
+/// Optional explicit route-HLL capacity override (`128..=65_536`, ignoring empty/`"auto"`).
+pub const BEHAVIOR_LEDGER_ROUTE_HLL_CAP_ENV: &str = "NANO_BEHAVIOR_LEDGER_ROUTE_HLL_CAP";
+
+const MIN_BEHAVIOR_LEDGER_RAM_BYTES: usize = 8 * 1024 * 1024;
+const MAX_BEHAVIOR_LEDGER_RAM_BYTES: usize = 1024 * 1024 * 1024;
+const MIN_BEHAVIOR_LEDGER_DISK_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_BEHAVIOR_LEDGER_DISK_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+
+/// Resolve the [`nano_budget::BehaviorLedgerBudget`] from `budget` and environment overrides,
+/// clamping overrides safely inside container RAM bounds so explicit env vars can never OOM.
+pub fn resolve_behavior_ledger_budget<F>(
+    budget: &nano_budget::RuntimeResourceBudget,
+    lookup: F,
+) -> nano_budget::BehaviorLedgerBudget
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let base = budget.behavior_ledger_budget();
+    // Never let an explicit RAM override exceed 25% of effective container RAM (floored at 8 MiB).
+    let ram_ceiling = usize::try_from(budget.effective_memory_bytes / 4)
+        .unwrap_or(MAX_BEHAVIOR_LEDGER_RAM_BYTES)
+        .clamp(MIN_BEHAVIOR_LEDGER_RAM_BYTES, MAX_BEHAVIOR_LEDGER_RAM_BYTES);
+    let total_ram_bytes = lookup_non_auto(&lookup, BEHAVIOR_LEDGER_MAX_RAM_BYTES_ENV)
+        .and_then(|s| parse_human_memory_bytes(&s))
+        .map(|b| b.clamp(MIN_BEHAVIOR_LEDGER_RAM_BYTES, ram_ceiling))
+        .unwrap_or(base.total_ram_bytes);
+    let (hot_profiles_bytes, reducer_bytes) = if total_ram_bytes == base.total_ram_bytes {
+        (base.hot_profiles_bytes, base.reducer_bytes)
+    } else {
+        // Preserve the 25% hot-profiles / 25% reducer split from the base tier budgets.
+        let quarter = (total_ram_bytes / 4).max(2 * 1024 * 1024);
+        (quarter, quarter)
+    };
+    let route_hll_capacity = lookup_positive_usize(&lookup, BEHAVIOR_LEDGER_ROUTE_HLL_CAP_ENV)
+        .map(|n| n.clamp(128, 65_536))
+        .unwrap_or(base.route_hll_capacity);
+    let disk_cap_bytes = lookup_non_auto(&lookup, BEHAVIOR_LEDGER_MAX_DISK_BYTES_ENV)
+        .and_then(|s| nano_budget::parse_human_memory_bytes_u64(&s))
+        .map(|b| b.clamp(MIN_BEHAVIOR_LEDGER_DISK_BYTES, MAX_BEHAVIOR_LEDGER_DISK_BYTES))
+        .unwrap_or(base.disk_cap_bytes);
+    nano_budget::BehaviorLedgerBudget::from_tiers(
+        total_ram_bytes,
+        hot_profiles_bytes,
+        route_hll_capacity,
+        reducer_bytes,
+        disk_cap_bytes,
+    )
+}
+
+/// Resolve the current process's cgroup-scaled [`nano_budget::BehaviorLedgerBudget`].
+pub fn resolved_behavior_ledger_budget() -> nano_budget::BehaviorLedgerBudget {
+    resolve_behavior_ledger_budget(nano_budget::RuntimeResourceBudget::detect(), |k| {
+        std::env::var(k).ok()
+    })
+}
+
 fn lookup_non_auto<F>(lookup: &F, key: &str) -> Option<String>
 where
     F: Fn(&str) -> Option<String>,
@@ -878,6 +947,7 @@ where
     let budget = nano_budget::RuntimeResourceBudget::for_testing(profile.memory_bytes, cpus);
     let gear1_agg_max_heap_bytes = resolve_gear1_agg_max_heap_bytes(&budget, &lookup);
     let gear1_agg_global_max_heap_bytes = resolve_gear1_agg_global_max_heap_bytes(&budget, &lookup);
+    let behavior_ledger_budget = resolve_behavior_ledger_budget(&budget, &lookup);
 
     AutoSizedOcsfConfig {
         profile,
@@ -899,6 +969,7 @@ where
         gear2_max_result_bytes,
         gear1_agg_max_heap_bytes,
         gear1_agg_global_max_heap_bytes,
+        behavior_ledger_budget,
     }
 }
 
@@ -1175,6 +1246,7 @@ pub fn log_resolved_auto_sizing_once() {
             gear2_max_result_bytes = cfg.gear2_max_result_bytes,
             gear1_agg_max_heap_bytes = cfg.gear1_agg_max_heap_bytes,
             gear1_agg_global_max_heap_bytes = cfg.gear1_agg_global_max_heap_bytes,
+            behavior_ledger_ram_bytes = cfg.behavior_ledger_budget.total_ram_bytes,
             "nano/spool runtime hardware auto-sizing resolved"
         );
     });
@@ -1568,7 +1640,7 @@ mod tests {
 
         // Every sub-1 GiB budget (256 MiB .. 1023 MiB) AND every tier transition boundary
         // across 1..=60 vCPUs must NEVER overcommit the container or its 60% DuckDB budget!
-        let sub_gib_mibs = [256u64, 384, 512, 640, 768, 896, 1023];
+        let sub_gib_mibs = [256u64, 384, 512, 513, 640, 768, 800, 896, 1023];
         for mem_mib in sub_gib_mibs {
             for cpus in [1usize, 2, 4, 8, 16, 60] {
                 let prof = ContainerResourceProfile {
@@ -1794,11 +1866,46 @@ mod tests {
         let p64 = resolve_auto_sized_config(profile(64, 32), empty);
         assert_eq!(p64.raw_token_filter_cache_bytes, 128 * MIB_U);
 
-        // Verify worst_case_total_budgeted_mib includes raw_token_filter_cache_bytes.
+        // Verify worst_case_total_budgeted_mib includes raw_token_filter_cache_bytes and behavior_ledger_budget.
         let expected_p4 = p4.worst_case_combined_duckdb_and_result_mib()
             + (p4.reader_cache_max_bytes as u64).div_ceil(MIB)
             + (p4.stripe_filter_cache_bytes as u64).div_ceil(MIB)
-            + (p4.raw_token_filter_cache_bytes as u64).div_ceil(MIB);
+            + (p4.raw_token_filter_cache_bytes as u64).div_ceil(MIB)
+            + (p4.behavior_ledger_budget.total_ram_bytes as u64).div_ceil(MIB);
         assert_eq!(p4.worst_case_total_budgeted_mib(), expected_p4);
+    }
+
+    #[test]
+    fn behavior_ledger_budget_auto_sizing_and_clamped_overrides() {
+        let empty = |_: &str| None;
+        const MIB_U: usize = MIB as usize;
+
+        let p4 = resolve_auto_sized_config(profile(4, 2), empty);
+        assert_eq!(p4.behavior_ledger_budget.total_ram_bytes, 48 * MIB_U);
+        assert_eq!(p4.behavior_ledger_budget.hot_profiles_bytes, 12 * MIB_U);
+        assert_eq!(p4.behavior_ledger_budget.route_hll_capacity, 1_024);
+        assert_eq!(p4.behavior_ledger_budget.reducer_bytes, 12 * MIB_U);
+        assert_eq!(p4.behavior_ledger_budget.disk_cap_bytes, 256 * MIB);
+
+        let p6 = resolve_auto_sized_config(profile(6, 4), empty);
+        assert_eq!(p6.behavior_ledger_budget.total_ram_bytes, 96 * MIB_U);
+        assert_eq!(p6.behavior_ledger_budget.hot_profiles_bytes, 24 * MIB_U);
+        assert_eq!(p6.behavior_ledger_budget.route_hll_capacity, 4_096);
+        assert_eq!(p6.behavior_ledger_budget.reducer_bytes, 24 * MIB_U);
+        assert_eq!(p6.behavior_ledger_budget.disk_cap_bytes, 256 * MIB);
+
+        let p32 = resolve_auto_sized_config(profile(32, 16), empty);
+        assert_eq!(p32.behavior_ledger_budget.total_ram_bytes, 256 * MIB_U);
+        assert_eq!(p32.behavior_ledger_budget.route_hll_capacity, 32_768);
+
+        // Explicit env overrides clamp safely inside 25% of container RAM.
+        let mut env = HashMap::new();
+        env.insert(BEHAVIOR_LEDGER_MAX_RAM_BYTES_ENV, "2GB".to_string());
+        env.insert(BEHAVIOR_LEDGER_MAX_DISK_BYTES_ENV, "512MB".to_string());
+        env.insert(BEHAVIOR_LEDGER_ROUTE_HLL_CAP_ENV, "2048".to_string());
+        let clamped_4g = resolve_auto_sized_config(profile(4, 2), |k| env.get(k).cloned());
+        assert_eq!(clamped_4g.behavior_ledger_budget.total_ram_bytes, 1024 * MIB_U);
+        assert_eq!(clamped_4g.behavior_ledger_budget.disk_cap_bytes, 512 * MIB);
+        assert_eq!(clamped_4g.behavior_ledger_budget.route_hll_capacity, 2_048);
     }
 }

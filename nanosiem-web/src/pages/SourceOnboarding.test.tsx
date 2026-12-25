@@ -4,7 +4,7 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { MemoryRouter, Route, Routes } from 'react-router-dom';
+import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import type { SourceOnboardingOverview } from '@/lib/api';
@@ -185,11 +185,17 @@ const FIXTURE: SourceOnboardingOverview = {
   },
 };
 
-function renderTracker(embedded = true) {
+function LocationProbe() {
+  const { search } = useLocation();
+  return <div data-testid="location-search">{search}</div>;
+}
+
+function renderTracker(embedded = true, initialEntry = '/ingestion/migration?tab=onboarding') {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(
     <QueryClientProvider client={client}>
-      <MemoryRouter initialEntries={['/ingestion/migration?tab=onboarding']}>
+      <MemoryRouter initialEntries={[initialEntry]}>
+        <LocationProbe />
         <Routes>
           <Route path="/ingestion/migration" element={<SourceOnboarding embedded={embedded} />} />
           <Route path="/ingestion/log-sources/new" element={<div data-testid="new-source-route">New Source</div>} />
@@ -253,7 +259,7 @@ describe('SourceOnboarding tracker', () => {
     expect(ctRow.textContent).toContain('waiting on source');
 
     const csRow = screen.getByTestId('onboarding-row-crowdstrike_fdr');
-    expect(csRow.textContent).toContain('Receiving — Not Parsed');
+    expect(csRow.textContent).toContain('Unparsed');
     expect(csRow.textContent).toContain('Receiving unparsed');
     expect(csRow.textContent).toContain('1007 Process');
     expect(csRow.textContent).toContain('4001 Network');
@@ -261,10 +267,37 @@ describe('SourceOnboarding tracker', () => {
     const onboardLink = screen.getByTestId('onboard-source-link-aws_cloudtrail');
     expect(onboardLink.getAttribute('href')).toBe('/ingestion/log-sources/new?source=aws_cloudtrail');
 
-    // Filter to Missing only
+    // Filter to Missing only — synced into URL searchParams while preserving tab=onboarding
     fireEvent.click(screen.getByRole('button', { name: /^Missing\s*1$/i }));
     expect(screen.getByTestId('onboarding-row-aws_cloudtrail')).toBeTruthy();
     expect(screen.queryByTestId('onboarding-row-okta_system_log')).toBeNull();
+    await waitFor(() => {
+      const search = screen.getByTestId('location-search').textContent ?? '';
+      expect(search).toContain('tab=onboarding');
+      expect(search).toContain('status=missing');
+    });
+
+    // No raw C1–C5 or nano/spool engine jargon
+    expect(screen.queryByText(/C1–C5/i)).toBeNull();
+    expect(screen.queryByText(/nano\/spool/i)).toBeNull();
+  });
+
+  it('restores status and search filters from URL searchParams', async () => {
+    renderTracker(true, '/ingestion/migration?tab=onboarding&status=receiving_unparsed&q=crowdstrike');
+
+    await waitFor(() => {
+      expect(screen.getByTestId('onboarding-row-crowdstrike_fdr')).toBeTruthy();
+    });
+    expect(screen.queryByTestId('onboarding-row-aws_cloudtrail')).toBeNull();
+    expect(screen.queryByTestId('onboarding-row-okta_system_log')).toBeNull();
+
+    // Clearing search removes q from URL
+    fireEvent.change(screen.getByLabelText('Filter sources'), { target: { value: '' } });
+    await waitFor(() => {
+      const search = screen.getByTestId('location-search').textContent ?? '';
+      expect(search).not.toContain('q=');
+      expect(search).toContain('status=receiving_unparsed');
+    });
   });
 
   it('updates source planning metadata via camelCase PATCH and exports formula-safe CSV', async () => {
@@ -290,8 +323,10 @@ describe('SourceOnboarding tracker', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Edit AWS CloudTrail' }));
     const ownerInput = await screen.findByLabelText('Owner');
-    expect(screen.getByText(/Live telemetry · read-only \(nano\/spool\)/i)).toBeTruthy();
+    expect(screen.getByText(/Live telemetry \(read-only\)/i)).toBeTruthy();
+    expect(screen.getAllByText(/Local event storage/i).length).toBeGreaterThanOrEqual(1);
     expect(screen.queryByText(/nano_spool/)).toBeNull();
+    expect(screen.queryByText(/nano\/spool/)).toBeNull();
     fireEvent.change(ownerInput, { target: { value: 'cloud-sec' } });
     fireEvent.change(screen.getByLabelText('Notes'), { target: { value: 'Waiting on S3 bucket policy' } });
     fireEvent.click(screen.getByRole('button', { name: 'Save plan' }));
@@ -307,6 +342,38 @@ describe('SourceOnboarding tracker', () => {
     });
 
     vi.unstubAllGlobals();
+  });
+
+  it('renders a calm icon-led empty state with zero em-dashes when no sources are tracked yet', async () => {
+    mockApi.list.mockResolvedValueOnce({
+      backend: 'nano_spool',
+      generatedAt: '2026-12-24T08:00:00Z',
+      items: [],
+      summary: {
+        total: 0,
+        flowing: 0,
+        receivingUnparsed: 0,
+        stale: 0,
+        missing: 0,
+        completed: 0,
+        ready: 0,
+        withDetections: 0,
+        totalMigratedRules: 0,
+      },
+    });
+
+    renderTracker();
+
+    const empty = await screen.findByTestId('source-onboarding-empty-state');
+    expect(empty.textContent).toContain('No tracked sources yet');
+    expect(empty.textContent).not.toContain('—');
+    expect(screen.queryByRole('table')).toBeNull();
+    expect(screen.getByRole('link', { name: /Add log source/i }).getAttribute('href')).toBe(
+      '/ingestion/log-sources/new',
+    );
+    expect(screen.getByRole('link', { name: /Migrate SIEM rules/i }).getAttribute('href')).toBe(
+      '/ingestion/migration?tab=workbench',
+    );
   });
 
   it('routes /ingestion/log-sources/onboarding to /ingestion/migration?tab=onboarding in App.tsx', () => {

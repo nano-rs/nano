@@ -170,7 +170,7 @@ it('the reported bug: a pivt fix lands in the wizard parser, is re-checked in pl
   // The fix is the wizard's parser now: the editor, validate and the sample tests all use it.
   expect(editor().value).toBe(FIXED);
   expect(mocks.validateLogSourceVrl).toHaveBeenCalledWith(FIXED);
-  expect(mocks.testLogSourceVrl).toHaveBeenCalledWith(FIXED, SAMPLE);
+  expect(mocks.testLogSourceVrl).toHaveBeenCalledWith(FIXED, SAMPLE, undefined, undefined, undefined);
   // Two tries, stopped early. Each is asked about the parser the try before it left,
   // with the errors the checker measured, on this draft, with the samples.
   const requests = editRequests();
@@ -230,7 +230,7 @@ it('expert mode round trip: edit the latest try yourself on the same step, and t
   expect(editor().readOnly).toBe(false);
   // The hand edit is checked like any other.
   fireEvent.change(editor(), { target: { value: FIXED } });
-  await waitFor(() => expect(mocks.testLogSourceVrl).toHaveBeenCalledWith(FIXED, SAMPLE), { timeout: 3000 });
+  await waitFor(() => expect(mocks.testLogSourceVrl).toHaveBeenCalledWith(FIXED, SAMPLE, undefined, undefined, undefined), { timeout: 3000 });
   await waitFor(() => expect(screen.queryByTestId('parser-fix-with-pivt')).toBeNull());
   // Save draft carries the hand-edited parser.
   fireEvent.click(screen.getByTestId('parse-continue'));
@@ -335,7 +335,7 @@ it('while a repair runs, samples, mode, Save draft and Publish are locked; they 
   expect(mocks.updateLogSource).not.toHaveBeenCalled();
   // The repair ends (the Parse step is collapsed now, Review is open): Save unlocks.
   answer(reply(FIXED));
-  await waitFor(() => expect(mocks.testLogSourceVrl).toHaveBeenCalledWith(FIXED, SAMPLE), { timeout: 3000 });
+  await waitFor(() => expect(mocks.testLogSourceVrl).toHaveBeenCalledWith(FIXED, SAMPLE, undefined, undefined, undefined), { timeout: 3000 });
   await waitFor(() => expect(save.disabled).toBe(false));
   fireEvent.click(save);
   await waitFor(() => expect(mocks.updateLogSource).toHaveBeenCalledWith('lsrc_new', expect.objectContaining({ parser_vrl: FIXED })));

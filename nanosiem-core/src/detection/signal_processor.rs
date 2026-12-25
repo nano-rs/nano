@@ -1862,7 +1862,7 @@ impl SignalProcessor {
             | crate::schema::SchemaId::Spans
             | crate::schema::SchemaId::Metrics
             | crate::schema::SchemaId::Risk | crate::schema::SchemaId::Signals => "toValidUTF8(metadata) AS metadata".to_string(),
-            crate::schema::SchemaId::Ocsf => {
+            crate::schema::SchemaId::Ocsf | crate::schema::SchemaId::Deviations => {
                 format!("toValidUTF8(toString({})) AS metadata", profile.json_tail_column())
             }
         };
@@ -2031,7 +2031,7 @@ impl SignalProcessor {
         // Same table-key derivation the search service uses: OCSF reads
         // `ocsf_logs`, UDM reads `logs`, both through the tenant-aware registry.
         let logs_table_key = match profile.id() {
-            crate::schema::SchemaId::Ocsf => "ocsf_logs",
+            crate::schema::SchemaId::Ocsf | crate::schema::SchemaId::Deviations => "ocsf_logs",
             crate::schema::SchemaId::Udm
             | crate::schema::SchemaId::Spans
             | crate::schema::SchemaId::Metrics
@@ -2397,6 +2397,7 @@ pub(crate) mod tests {
             source_repo_url: None,
             kind: "standard".to_string(),
             alert_cooldown_minutes: None,
+            baseline_version: None,
             consecutive_failures: 0,
             failing_since: None,
             last_error: None,

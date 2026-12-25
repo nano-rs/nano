@@ -256,6 +256,7 @@ describe('AppLayout Settings RBAC derivation & ⌘B editor protection', () => {
     ['source_scopes:view', '/settings/source-scopes'],
     ['agentlane:manage', '/settings/agentlane'],
     ['compliance:export', '/settings/compliance/evidence-pack'],
+    ['soar:view', '/settings/soar'],
   ])('role with only %s sees Settings rail link pointing at %s', (perm, expectedHref) => {
     mocks.perms = new Set([perm]);
     withProviders(<AppLayout><div>page</div></AppLayout>, ['/search']);
@@ -263,14 +264,9 @@ describe('AppLayout Settings RBAC derivation & ⌘B editor protection', () => {
     expect(link.getAttribute('href')).toBe(expectedHref);
   });
 
-  test('playbooks:view or soar:view alone does not render a Settings rail link (both live under Automation)', () => {
+  test('playbooks:view alone does not render a Settings rail link', () => {
     mocks.perms = new Set(['playbooks:view']);
     withProviders(<AppLayout><div>page</div></AppLayout>, ['/playbooks']);
-    expect(screen.queryByRole('link', { name: 'Settings' })).toBeNull();
-
-    cleanup();
-    mocks.perms = new Set(['soar:view']);
-    withProviders(<AppLayout><div>page</div></AppLayout>, ['/automation/runs']);
     expect(screen.queryByRole('link', { name: 'Settings' })).toBeNull();
   });
 
@@ -353,10 +349,12 @@ describe('NotificationBell error state, 4 new backend types, safe links & UTC to
     expect(NOTIFICATION_ICONS.disk_pressure_partition_dropped).toBeTruthy();
     expect(NOTIFICATION_ICONS.case_escalated).toBeTruthy();
     expect(NOTIFICATION_ICONS.stuck_query_detected).toBeTruthy();
+    expect(NOTIFICATION_ICONS.baseline_episode_escalated).toBeTruthy();
     expect(NOTIFICATION_TONE.disk_pressure_warning).toBe('warn');
     expect(NOTIFICATION_TONE.disk_pressure_partition_dropped).toBe('danger');
     expect(NOTIFICATION_TONE.case_escalated).toBe('danger');
     expect(NOTIFICATION_TONE.stuck_query_detected).toBe('warn');
+    expect(NOTIFICATION_TONE.baseline_episode_escalated).toBe('danger');
 
     expect(
       resolveNotificationVisual({
@@ -467,12 +465,12 @@ describe('AppBreadcrumbs 404 title & route alignment', () => {
     withProviders(<BreadcrumbProvider><TitleProbe /></BreadcrumbProvider>, ['/settings/compliance/evidence-pack']);
     expect(screen.getByTestId('page-title').textContent).toBe('Evidence Pack');
 
-    // Automation ancestor segment is non-clickable so partial-permission users never hit Access Denied.
+    // Settings ancestor segment is non-clickable so partial-permission users never hit Access Denied.
     cleanup();
-    withProviders(<BreadcrumbProvider><TitleProbe /></BreadcrumbProvider>, ['/automation/settings']);
-    expect(screen.getByTestId('page-title').textContent).toBe('Settings');
-    expect(screen.getByText('Automation')).toBeTruthy();
-    expect(screen.queryByRole('link', { name: 'Automation' })).toBeNull();
+    withProviders(<BreadcrumbProvider><TitleProbe /></BreadcrumbProvider>, ['/settings/soar']);
+    expect(screen.getByTestId('page-title').textContent).toBe('Automation');
+    expect(screen.getByText('Settings')).toBeTruthy();
+    expect(screen.queryByRole('link', { name: 'Settings' })).toBeNull();
   });
 });
 

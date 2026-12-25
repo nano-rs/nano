@@ -15,6 +15,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Search as SearchIcon, ChevronRight } from 'lucide-react';
+import { MetaRow, PageHeader } from '@/components/ui/page-header';
+import { Term } from '@/components/ui/term';
 import { cn } from '@/lib/utils';
 import { useDocumentTitle } from '@/hooks/useDocumentTitle';
 import { useAuth } from '@/contexts/AuthContext';
@@ -265,7 +267,7 @@ function RecentChangesPreview() {
                     {ev.message || ev.resource_name}
                   </span>
                   <span className="text-[10px] text-muted-foreground/70 ml-auto shrink-0 uppercase tracking-wider">
-                    Audit log
+                    <Term id="audit-log">Audit log</Term>
                   </span>
                 </>
               ) : (
@@ -340,12 +342,15 @@ export function SettingsLanding() {
   return (
     <div className="h-full">
       <div className="max-w-[1040px] mx-auto px-8 py-10 flex flex-col gap-8">
-        <div className="flex flex-col items-center gap-2 text-center pt-4">
-          <div className="text-[22px] font-semibold tracking-tight text-foreground leading-none">Settings</div>
-          <div className="font-mono text-[10.5px] text-muted-foreground">
-            {visibleSections.length} sections
-          </div>
-        </div>
+        <PageHeader
+          title="Settings"
+          description="Configure access control, workspace workflows, storage retention, and detection behavior."
+          meta={
+            <MetaRow>
+              <span className="font-mono text-[10.5px] tabular-nums">{visibleSections.length} sections</span>
+            </MetaRow>
+          }
+        />
 
         <LandingSearch visibleSections={visibleSections} />
 

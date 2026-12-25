@@ -44,6 +44,9 @@ describe('LogSourceHero deploy/redeploy clarity', () => {
     );
 
     expect(screen.getByTestId('deploy-status-hint').textContent).toBe('Live · All changes saved');
+    expect(screen.queryByText(/Feed workspace/i)).toBeNull();
+    expect(screen.queryByText('DEPLOYED')).toBeNull();
+    expect(screen.queryByText('Validated')).toBeNull();
     const redeployBtn = screen.getByRole('button', { name: 'Redeploy' });
     // Demoted to outline (border + muted text, not solid primary bg-primary)
     expect(redeployBtn.className).toContain('border');

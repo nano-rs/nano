@@ -12,13 +12,18 @@
 import { EnterpriseTerm } from '@/enterprise/components/glossary/EnterpriseTerm';
 import { Term } from '@/components/ui/term';
 import type { GlossaryId } from '@/lib/glossary';
-import { useCallback, useMemo } from 'react';
-import { List as ListIcon, Shield, Clock, Globe, Terminal, Signature } from 'lucide-react';
+import { useCallback, useId, useMemo } from 'react';
+import { AlertTriangle, List as ListIcon, Shield, Clock, Globe, Terminal, Signature } from 'lucide-react';
 import { Input } from '@/components/ui/input';
+import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group';
 import { Textarea } from '@/components/ui/textarea';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { cn } from '@/lib/utils';
+import { useCapabilitiesOptional } from '@/hooks/use-capabilities';
 import {
+  DEVIATIONS_ALERTING_DISABLED_REASON,
+  hasDisallowedDeviationRankReference,
+  isDeviationsRule,
   parseDetectionMetadata,
   serializeDetectionMetadata,
   type DetectionMetadata,
@@ -100,9 +105,18 @@ const SEV_CHIP_FG: Record<SevKey, string> = {
 };
 
 export function FormLens({ value, onChange, readOnly }: FormLensProps) {
+  const modeGroupId = useId();
   const parsed = useMemo(() => parseDetectionMetadata(value), [value]);
   const meta = parsed.metadata;
   const query = parsed.query;
+  const caps = useCapabilitiesOptional();
+  const showDeviationsDataset =
+    Boolean(caps?.capabilities?.continuousBaselines) || (meta.dataset || 'logs') === 'deviations';
+  const datasetChoices: DatasetKey[] = showDeviationsDataset
+    ? ['logs', 'spans', 'metrics', 'risk', 'deviations']
+    : ['logs', 'spans', 'metrics', 'risk'];
+  const hasRankWarning =
+    (meta.dataset || 'logs') === 'deviations' && hasDisallowedDeviationRankReference(query);
 
   const setField = useCallback(
     <K extends keyof DetectionMetadata>(key: K, next: DetectionMetadata[K]) => {
@@ -222,33 +236,53 @@ export function FormLens({ value, onChange, readOnly }: FormLensProps) {
                 </div>
               </FormField>
               <FormField label="Mode" term="rule-mode" required yamlKey="mode" hint="Alerting raises alerts. Live counts matches but raises none. Staging does not run.">
-                <div className="space-y-1.5">
+                <RadioGroup
+                  name="mode"
+                  aria-label="Mode"
+                  value={meta.mode || 'staging'}
+                  onValueChange={(next) => {
+                    const o = next as ModeKey;
+                    if (o === 'alerting' && isDeviationsRule(meta.dataset, query)) return;
+                    setField('mode', o);
+                  }}
+                  disabled={readOnly}
+                  className="gap-1.5"
+                >
                   {([
                     { k: 'staging', d: 'Still being written; does not run' },
                     { k: 'live', d: 'Runs and counts matches; no alerts yet' },
                     { k: 'alerting', d: 'Runs and raises an alert for its matches' },
                     { k: 'paused', d: 'Stopped; does not run' },
-                  ] as Array<{ k: ModeKey; d: string }>).map((o) => (
-                    <label
-                      key={o.k}
-                      className={cn(
-                        'flex items-center gap-2 p-1.5 rounded cursor-pointer',
-                        readOnly ? 'cursor-not-allowed' : 'hover:bg-[color-mix(in_srgb,var(--foreground)_3%,transparent)]',
-                      )}
-                    >
-                      <input
-                        type="radio"
-                        name="mode"
-                        checked={(meta.mode || 'staging') === o.k}
-                        onChange={() => setField('mode', o.k)}
-                        disabled={readOnly}
-                        className="accent-[var(--primary)]"
-                      />
-                      <div className="text-[12px] font-semibold capitalize">{o.k}</div>
-                      <div className="text-[11px] text-muted-foreground">{o.d}</div>
-                    </label>
-                  ))}
-                </div>
+                  ] as Array<{ k: ModeKey; d: string }>).map((o) => {
+                    const alertingBlocked = o.k === 'alerting' && isDeviationsRule(meta.dataset, query);
+                    const disabled = readOnly || alertingBlocked;
+                    const radioId = `${modeGroupId}-${o.k}`;
+                    return (
+                      <label
+                        key={o.k}
+                        htmlFor={radioId}
+                        title={alertingBlocked ? DEVIATIONS_ALERTING_DISABLED_REASON : undefined}
+                        className={cn(
+                          'flex items-center gap-2 p-1.5 rounded',
+                          disabled
+                            ? 'cursor-not-allowed opacity-50'
+                            : 'cursor-pointer hover:bg-[color-mix(in_srgb,var(--foreground)_3%,transparent)]',
+                        )}
+                      >
+                        <RadioGroupItem
+                          id={radioId}
+                          value={o.k}
+                          disabled={disabled}
+                          aria-description={alertingBlocked ? DEVIATIONS_ALERTING_DISABLED_REASON : undefined}
+                        />
+                        <span className="text-[12px] font-semibold capitalize">{o.k}</span>{' '}
+                        <span className="text-[11px] text-muted-foreground">
+                          {alertingBlocked ? DEVIATIONS_ALERTING_DISABLED_REASON : o.d}
+                        </span>
+                      </label>
+                    );
+                  })}
+                </RadioGroup>
               </FormField>
             </div>
           </section>
@@ -264,10 +298,14 @@ export function FormLens({ value, onChange, readOnly }: FormLensProps) {
                 label="Dataset"
                 term="rule-dataset"
                 yamlKey="dataset"
-                hint="What the rule searches: logs, trace spans, metrics, or risk scores. Only logs can run in real time."
+                hint={
+                  showDeviationsDataset
+                    ? 'What the rule searches: logs, trace spans, metrics, risk scores, or behavioral deviations. Only logs can run in real time.'
+                    : 'What the rule searches: logs, trace spans, metrics, or risk scores. Only logs can run in real time.'
+                }
               >
-                <div className="inline-flex rounded-md border border-border p-0.5">
-                  {(['logs', 'spans', 'metrics', 'risk'] as DatasetKey[]).map((d) => {
+                <div className="inline-flex flex-wrap rounded-md border border-border p-0.5">
+                  {datasetChoices.map((d) => {
                     const active = (meta.dataset || 'logs') === d;
                     return (
                       <button
@@ -276,16 +314,23 @@ export function FormLens({ value, onChange, readOnly }: FormLensProps) {
                         onClick={() => {
                           if (readOnly) return;
                           if (d !== 'logs') {
-                            // spans/metrics are scheduled-only — set both fields
+                            // non-logs datasets are scheduled-only — set both fields
                             // in a single serialize so they stay consistent.
-                            const updated = {
+                            const updated: DetectionMetadata = {
                               ...meta,
                               dataset: d,
                               detection_mode: 'scheduled' as DetectionModeKey,
+                              ...(d === 'deviations' && meta.mode === 'alerting' ? { mode: 'live' as ModeKey } : {}),
+                              ...(d !== 'deviations' ? { baseline_version: undefined } : {}),
                             };
                             onChange(serializeDetectionMetadata(updated, query));
                           } else {
-                            setField('dataset', d);
+                            const updated: DetectionMetadata = {
+                              ...meta,
+                              dataset: d,
+                              baseline_version: undefined,
+                            };
+                            onChange(serializeDetectionMetadata(updated, query));
                           }
                         }}
                         disabled={readOnly}
@@ -309,6 +354,42 @@ export function FormLens({ value, onChange, readOnly }: FormLensProps) {
                   <div className="mt-1.5 text-[11px] text-muted-foreground leading-relaxed">
                     <EnterpriseTerm id="risk-rule">Risk rules</EnterpriseTerm> read risk scores but never add to them, so the score is set to 0 and{' '}
                     <span className="font-mono">| risk</span> is not allowed.
+                  </div>
+                )}
+                {(meta.dataset || 'logs') === 'deviations' && (
+                  <div className="mt-1.5 space-y-1.5">
+                    <div className="flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground leading-relaxed">
+                      <span>
+                        Behavioral rules query reproducible measurements from nano/spool (
+                        <span className="font-mono">deviation.observed</span>,{' '}
+                        <span className="font-mono">deviation.expected</span>,{' '}
+                        <span className="font-mono">deviation.surprise_bits</span>,{' '}
+                        <span className="font-mono">deviation.coverage</span>) — never{' '}
+                        <span className="font-mono">deviation.rank</span> or{' '}
+                        <span className="font-mono">deviation.priority_score</span>.
+                      </span>
+                      {meta.baseline_version && (
+                        <span
+                          data-testid="form-baseline-version-pill"
+                          className="inline-flex h-5 items-center rounded-sm border border-border bg-card px-1.5 font-mono text-[10px] text-foreground"
+                        >
+                          deviations v{meta.baseline_version}
+                        </span>
+                      )}
+                    </div>
+                    {hasRankWarning && (
+                      <div
+                        role="alert"
+                        data-testid="form-deviations-rank-warning"
+                        className="flex items-start gap-2 rounded-sm border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-800 dark:text-amber-300"
+                      >
+                        <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" strokeWidth={1.5} />
+                        <span>
+                          Deviations rules cannot reference <span className="font-mono">deviation.rank</span> or{' '}
+                          <span className="font-mono">deviation.priority_score</span> because rankings shift across unrelated traffic. Filter on stable measurements instead.
+                        </span>
+                      </div>
+                    )}
                   </div>
                 )}
               </FormField>
@@ -436,7 +517,9 @@ export function FormLens({ value, onChange, readOnly }: FormLensProps) {
                   <span className="text-muted-foreground">
                     {(meta.dataset || 'logs') === 'risk'
                       ? '// empty query — e.g. * | where score_24h > 100 | where distinct_tactics_24h >= 3 — switch to CODE to author it'
-                      : '// empty query — switch to CODE to author it'}
+                      : (meta.dataset || 'logs') === 'deviations'
+                        ? '// empty query — e.g. deviation.relation="principal_api_operation" deviation.surprise_bits>=8 deviation.active_days>=7 — switch to CODE to author it'
+                        : '// empty query — switch to CODE to author it'}
                   </span>
                 )}
               </pre>

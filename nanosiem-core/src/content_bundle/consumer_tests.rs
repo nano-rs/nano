@@ -55,6 +55,7 @@ fn subscriptions_follow_the_profile_and_edition() {
             "rules.main",
             "enrichments.main",
             "mitre-attack.v19-1",
+            "baselines.main",
         ]
     );
     let udm_ent: Vec<_> = channels::subscribed(SchemaId::Udm, true).iter().map(|c| c.id).collect();
@@ -65,6 +66,7 @@ fn subscriptions_follow_the_profile_and_edition() {
             "integrations.main", "models.main", "mitre-attack.v19-1",
         ]
     );
+    assert!(!udm_ent.contains(&"baselines.main"));
 }
 
 #[test]
@@ -74,6 +76,8 @@ fn first_party_repo_lookup() {
     assert_eq!(channels::for_repo("nano-rs", "playbooks", "").unwrap().id, "playbooks.main");
     assert_eq!(channels::for_repo("NANO-RS", "Playbooks.git", "  ").unwrap().id, "playbooks.main");
     assert_eq!(channels::for_repo("NANO-RS", "Rules.git", "legacy/clickhouse").unwrap().id, "rules.legacy-clickhouse");
+    assert_eq!(channels::for_repo("nano-rs", "baselines", "main").unwrap().id, "baselines.main");
+    assert_eq!(channels::for_repo("NANO-RS", "Baselines.git", "").unwrap().id, "baselines.main");
     // NAN-5954: the unregistered pre-rename org is third-party.
     assert!(channels::for_repo("nanos-sh", "rules", "main").is_none());
     assert!(channels::for_repo("NANOS-SH", "Parsers.git", "main").is_none());

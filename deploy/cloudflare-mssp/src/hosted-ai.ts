@@ -11,6 +11,11 @@ export const HOSTED_AI_HTTP_TIMEOUT_MS = 120_000;
 
 export const QUERY_AGENT_MAX_TOKENS = 4096;
 export const PARSER_AGENT_MAX_TOKENS = 8192;
+export const BEHAVIOR_TRIAGE_AGENT_MAX_TOKENS = 4096;
+/** Reserved fraction of daily enclave quota allocated to background `behavior_triage`. */
+export const DEFAULT_BEHAVIOR_TRIAGE_DAILY_CAP_FRACTION = 0.25;
+/** Hard daily ceiling on background `behavior_triage` requests per enclave. */
+export const DEFAULT_BEHAVIOR_TRIAGE_DAILY_MAX_CAP = 50;
 
 const DEEPSEEK_WORKERS_AI_PREFIX = "workers-ai/@cf/deepseek-ai/";
 
@@ -19,6 +24,7 @@ export const HOSTED_INCLUDED_AI_AGENTS = [
   "query_correction",
   "parser",
   "parser_edit",
+  "behavior_triage",
 ] as const;
 
 export type HostedIncludedAiAgent = (typeof HOSTED_INCLUDED_AI_AGENTS)[number];
@@ -56,7 +62,27 @@ export function maxTokensCapForAgent(agent: HostedIncludedAiAgent): number {
     case "parser":
     case "parser_edit":
       return PARSER_AGENT_MAX_TOKENS;
+    case "behavior_triage":
+      return BEHAVIOR_TRIAGE_AGENT_MAX_TOKENS;
   }
+}
+
+/**
+ * Computes the reserved rolling-24h quota cap for background `behavior_triage`
+ * so automated anomaly triage can NEVER starve interactive Search (`query`) or
+ * `nano/etch` (`parser`) usage.
+ *
+ * Defaults to `min(50, floor(dailyLimit * 0.25))` with a floor of 1 (so 200/day -> 50/day).
+ */
+export function resolveBehaviorTriageDailyCap(dailyLimit: number): number {
+  const normalized = Number.isFinite(dailyLimit) && dailyLimit >= 1 ? Math.floor(dailyLimit) : 1;
+  return Math.max(
+    1,
+    Math.min(
+      DEFAULT_BEHAVIOR_TRIAGE_DAILY_MAX_CAP,
+      Math.floor(normalized * DEFAULT_BEHAVIOR_TRIAGE_DAILY_CAP_FRACTION),
+    ),
+  );
 }
 
 /** Parses `HOSTED_INCLUDED_AI_DAILY_LIMIT` safely, defaulting to 200. */

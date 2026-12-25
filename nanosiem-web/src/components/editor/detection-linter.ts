@@ -9,6 +9,7 @@ import { Extension, Text } from '@codemirror/state';
 import { EditorView } from '@codemirror/view';
 import { api } from '@/lib/api';
 import type { ValidateDetectionResult } from '@/lib/api/types';
+import { hasDisallowedDeviationRankReference } from '@/lib/detection-metadata';
 
 // Required YAML fields
 const REQUIRED_YAML_FIELDS = ['title', 'description', 'author', 'severity', 'mitre_tactics', 'mitre_techniques'];
@@ -241,6 +242,18 @@ function clientSideValidation(doc: Text): Diagnostic[] {
         to: queryStart + Math.min(50, querySection.length),
         severity: 'error',
         message: `Unbalanced parentheses in query (${parenCount > 0 ? 'missing closing' : 'extra closing'})`,
+      });
+    }
+
+    const datasetField = yamlFields.get('dataset');
+    const datasetValue = datasetField?.value.replace(/^['"]|['"]$/g, '');
+    if (datasetValue === 'deviations' && hasDisallowedDeviationRankReference(querySection)) {
+      const queryStart = yamlEndIndex + 3;
+      diagnostics.push({
+        from: queryStart,
+        to: queryStart + Math.min(80, querySection.length),
+        severity: 'warning',
+        message: 'Deviations rules must use stable measurements (deviation.observed, deviation.expected, deviation.surprise_bits, deviation.active_days) and cannot reference deviation.rank or deviation.priority_score',
       });
     }
   }

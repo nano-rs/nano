@@ -1065,4 +1065,343 @@ mod tests {
         assert!(cols.contains(&"evidences.file.hashes.value".to_string()));
         assert!(!cols.iter().any(|c| c.contains("[]")));
     }
+
+    #[test]
+    fn deviation_namespace_is_preserved_without_unmapped_prefix() {
+        use nanosiem_core::schema::{DEVIATIONS_COLUMNS, DEVIATION_CLASS_UID};
+
+        for &col in DEVIATIONS_COLUMNS {
+            if !col.starts_with("deviation.") {
+                continue;
+            }
+            assert_eq!(
+                map_udm_to_ocsf_field(col),
+                col,
+                "map_udm_to_ocsf_field({col}) must NOT add unmapped. prefix"
+            );
+            assert_eq!(
+                map_udm_to_ocsf_field_for_class(col, Some(DEVIATION_CLASS_UID)),
+                col,
+                "map_udm_to_ocsf_field_for_class({col}, 2099) must NOT add unmapped. prefix"
+            );
+            let cands = udm_filter_candidate_fields(col, Some(DEVIATION_CLASS_UID));
+            assert_eq!(
+                cands.iter().map(|c| c.as_ref()).collect::<Vec<_>>(),
+                vec![col],
+                "udm_filter_candidate_fields({col}) must stay exact"
+            );
+        }
+        // Mixed-case known deviation columns canonicalize to lowercase `deviation.*` (never `unmapped.`).
+        assert_eq!(
+            map_udm_to_ocsf_field("DEVIATION.ORIGIN_SOURCE_TYPE"),
+            "deviation.origin_source_type"
+        );
+        assert_eq!(
+            map_udm_to_ocsf_field("Deviation.Relation"),
+            "deviation.relation"
+        );
+        assert_eq!(
+            map_udm_to_ocsf_field("Deviation.Subject"),
+            "deviation.subject"
+        );
+    }
+
+    #[tokio::test]
+    async fn deviation_fields_e2e_stats_table_where_sort_eval_and_restricted_provenance() {
+        use crate::nano_ocsf::backend::NanoOcsfBackend;
+        use chrono::{TimeZone, Utc};
+        use nano_spool::storage::{
+            BehaviorRelation, DeviationRecord, ManifestCoordinator, ManifestSegmentEntry,
+            SegmentWriter, WriterConfig,
+        };
+        use nanosiem_core::auth::ScopeSet;
+        use nanosiem_core::{SearchRequest, TimeRangeInput};
+        use serde_json::json;
+
+        let dir = std::env::temp_dir().join(format!(
+            "nano_ocsf_p02_deviation_fields_{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let coord = ManifestCoordinator::open(&dir).unwrap();
+        let now_ms = 1_767_560_000_000i64;
+
+        let mk_dev = |seq: u64,
+                      offset_ms: i64,
+                      rel: BehaviorRelation,
+                      subj: &str,
+                      obj: &str,
+                      surprise: f64,
+                      origin: &str| {
+            DeviationRecord {
+                tenant_id: "default".to_string(),
+                event_time_ms: now_ms - offset_ms,
+                ingest_time_ms: now_ms - offset_ms + 500,
+                relation: rel,
+                subject: subj.to_string(),
+                object: obj.to_string(),
+                observed: 3.0,
+                expected: 0.05,
+                peer_expected: 0.04,
+                surprise_bits: surprise,
+                active_days: 10,
+                coverage: "established".to_string(),
+                baseline_version: 1,
+                shadow: false,
+                origin_source_type: origin.to_string(),
+                parser_quarantined: false,
+                fast_lane_ewma: 0.2,
+                lexical_perplexity_bits: 1.5,
+                privileged_budget_30d: 1,
+                exemplar_event_uids: vec![format!("uid-{seq}")],
+                src_ip: None,
+                device_hostname: None,
+                source_segment_id: None,
+                custom_relation_name: None,
+                custom_family: None,
+                custom_privileged: None,
+                definition_id: Some("def-cloud-priv".to_string()),
+                definition_version: Some(2),
+            }
+            .to_ocsf_record(1, seq)
+        };
+
+        let recs = vec![
+            mk_dev(
+                1,
+                5_000,
+                BehaviorRelation::CloudPrivilegedOp,
+                "alice",
+                "iam:attachrolepolicy",
+                6.5,
+                "public_src",
+            ),
+            mk_dev(
+                2,
+                4_000,
+                BehaviorRelation::CloudPrivilegedOp,
+                "alice",
+                "iam:putrolepolicy",
+                8.2,
+                "public_src",
+            ),
+            mk_dev(
+                3,
+                3_000,
+                BehaviorRelation::HostParentChild,
+                "ws-01",
+                "winword.exe->powershell.exe",
+                9.4,
+                "secret_src",
+            ),
+        ];
+
+        let meta = SegmentWriter::write_to_file(
+            &dir.join("seg_devs.seg"),
+            recs,
+            WriterConfig {
+                segment_id: "seg-p02-devs".to_string(),
+                tenant_id: "default".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        coord
+            .commit_segment(
+                ManifestSegmentEntry::from_meta(&meta, "seg_devs.seg".into(), "l0"),
+                None,
+            )
+            .unwrap();
+
+        let backend = std::sync::Arc::new(NanoOcsfBackend::open(&dir).unwrap());
+        let tr = TimeRangeInput::new(
+            Utc.timestamp_millis_opt(now_ms - 60_000).unwrap(),
+            Utc.timestamp_millis_opt(now_ms + 60_000).unwrap(),
+        );
+        let mk_req = |query: &str, ds: Option<&str>| SearchRequest {
+            query: query.to_string(),
+            time_range: tr.clone(),
+            limit: Some(100),
+            offset: None,
+            table_view: false,
+            include_sql: Some(false),
+            skip_histogram: true,
+            skip_field_stats: true,
+            use_cache: false,
+            request_id: None,
+            async_mode: false,
+            dataset: ds.map(str::to_string),
+            priority: None,
+        };
+        let assert_no_unmapped_deviation_keys = |label: &str, rows: &[Value], cols: &[String]| {
+            assert!(
+                !cols.iter().any(|c| c.starts_with("unmapped.deviation.")),
+                "{label}: column_order leaked unmapped.deviation.*: {cols:?}"
+            );
+            for row in rows {
+                if let Some(obj) = row.as_object() {
+                    for key in obj.keys() {
+                        assert!(
+                            !key.starts_with("unmapped.deviation."),
+                            "{label}: row key leaked unmapped.deviation.*: {obj:?}"
+                        );
+                    }
+                }
+            }
+        };
+
+        let unrestricted = ScopeSet::unrestricted();
+        let restricted = ScopeSet::from_denied(["secret_src".to_string()].into_iter().collect());
+
+        // 1. `stats count by deviation.relation, deviation.subject`
+        let stats_resp = backend
+            .execute_search(
+                &mk_req(
+                    "* | stats count by deviation.relation, deviation.subject | sort -count",
+                    Some("deviations"),
+                ),
+                &unrestricted,
+            )
+            .await
+            .unwrap();
+        assert_no_unmapped_deviation_keys(
+            "stats by relation/subject",
+            &stats_resp.results,
+            stats_resp.column_order.as_deref().unwrap_or(&[]),
+        );
+        assert_eq!(stats_resp.results.len(), 2);
+        assert_eq!(stats_resp.results[0]["deviation.subject"], json!("alice"));
+        assert_eq!(
+            stats_resp.results[0]["deviation.relation"],
+            json!("cloud.privileged_op")
+        );
+        assert_eq!(stats_resp.results[0]["count"], json!(2));
+        assert_eq!(stats_resp.results[1]["deviation.subject"], json!("ws-01"));
+        assert_eq!(stats_resp.results[1]["count"], json!(1));
+
+        // 2. Aggregated detection rule provenance companion query:
+        //    `... | stats count by deviation.origin_source_type` MUST emit clean
+        //    `deviation.origin_source_type` (NEVER `unmapped.deviation.origin_source_type`)!
+        let companion_unrestricted = backend
+            .execute_search(
+                &mk_req(
+                    "deviation.surprise_bits >= 6 | stats count by deviation.origin_source_type",
+                    Some("deviations"),
+                ),
+                &unrestricted,
+            )
+            .await
+            .unwrap();
+        assert_no_unmapped_deviation_keys(
+            "companion unrestricted",
+            &companion_unrestricted.results,
+            companion_unrestricted.column_order.as_deref().unwrap_or(&[]),
+        );
+        let origins_all: Vec<&str> = companion_unrestricted
+            .results
+            .iter()
+            .filter_map(|r| r.get("deviation.origin_source_type").and_then(Value::as_str))
+            .collect();
+        assert!(
+            origins_all.contains(&"public_src") && origins_all.contains(&"secret_src"),
+            "companion query must return clean deviation.origin_source_type values, got: {:?}",
+            companion_unrestricted.results
+        );
+
+        // Under source-restricted scope (`denied = [secret_src]`), the exact same companion
+        // query attributes ONLY `public_src` and hides `secret_src`!
+        let companion_restricted = backend
+            .execute_search(
+                &mk_req(
+                    "deviation.surprise_bits >= 6 | stats count by deviation.origin_source_type",
+                    Some("deviations"),
+                ),
+                &restricted,
+            )
+            .await
+            .unwrap();
+        assert_no_unmapped_deviation_keys(
+            "companion restricted",
+            &companion_restricted.results,
+            companion_restricted.column_order.as_deref().unwrap_or(&[]),
+        );
+        assert_eq!(companion_restricted.results.len(), 1);
+        assert_eq!(
+            companion_restricted.results[0]["deviation.origin_source_type"],
+            json!("public_src")
+        );
+        assert_eq!(companion_restricted.results[0]["count"], json!(2));
+
+        // 3. `table` + `where` + `sort` + `eval` on `deviation.*`
+        let table_resp = backend
+            .execute_search(
+                &mk_req(
+                    "* | where deviation.surprise_bits > 7 AND deviation.origin_source_type=\"public_src\" \
+                     | eval high=if(deviation.surprise_bits > 8, \"yes\", \"no\") \
+                     | sort -deviation.surprise_bits \
+                     | table deviation.relation, deviation.subject, deviation.origin_source_type, deviation.surprise_bits, high",
+                    Some("deviations"),
+                ),
+                &unrestricted,
+            )
+            .await
+            .unwrap();
+        assert_no_unmapped_deviation_keys(
+            "where+eval+sort+table",
+            &table_resp.results,
+            table_resp.column_order.as_deref().unwrap_or(&[]),
+        );
+        assert_eq!(table_resp.results.len(), 1);
+        assert_eq!(table_resp.results[0]["deviation.subject"], json!("alice"));
+        assert_eq!(
+            table_resp.results[0]["deviation.origin_source_type"],
+            json!("public_src")
+        );
+        assert_eq!(table_resp.results[0]["high"], json!("yes"));
+
+        // 4. `sort -deviation.surprise_bits` ordering check across all rows
+        let sort_resp = backend
+            .execute_search(
+                &mk_req(
+                    "dataset=deviations * | sort -deviation.surprise_bits | table deviation.subject, deviation.surprise_bits, deviation.origin_source_type",
+                    None,
+                ),
+                &unrestricted,
+            )
+            .await
+            .unwrap();
+        assert_no_unmapped_deviation_keys(
+            "sort desc",
+            &sort_resp.results,
+            sort_resp.column_order.as_deref().unwrap_or(&[]),
+        );
+        assert_eq!(sort_resp.results.len(), 3);
+        assert_eq!(sort_resp.results[0]["deviation.subject"], json!("ws-01"));
+        assert_eq!(sort_resp.results[0]["deviation.origin_source_type"], json!("secret_src"));
+        assert_eq!(sort_resp.results[2]["deviation.surprise_bits"], json!(6.5));
+
+        // 5. Base search filter on `deviation.origin_source_type` without `unmapped.`
+        let base_filter_resp = backend
+            .execute_search(
+                &mk_req(
+                    "dataset=deviations deviation.origin_source_type=\"public_src\"",
+                    None,
+                ),
+                &unrestricted,
+            )
+            .await
+            .unwrap();
+        assert_no_unmapped_deviation_keys(
+            "base filter",
+            &base_filter_resp.results,
+            base_filter_resp.column_order.as_deref().unwrap_or(&[]),
+        );
+        assert_eq!(base_filter_resp.results.len(), 2);
+        assert!(base_filter_resp
+            .results
+            .iter()
+            .all(|r| r["deviation.origin_source_type"] == json!("public_src")));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

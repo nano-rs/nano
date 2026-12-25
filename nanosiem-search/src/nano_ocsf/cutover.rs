@@ -521,6 +521,15 @@ pub struct SourceTelemetrySummary {
     pub events_last_24h: u64,
     pub events_prior_24h: u64,
     pub events_last_hour: u64,
+    /// Events in the last 24h stored in typed OCSF 1.10 segments (`class_uid > 0`).
+    #[serde(default)]
+    pub typed_ocsf_events_last_24h: u64,
+    /// Events in the last 24h stored in unclassified / fallback / quarantined segments (`class_uid == 0`).
+    #[serde(default)]
+    pub unclassified_events_last_24h: u64,
+    /// Distinct non-zero OCSF 1.10 `class_uid`s observed across active segments for this source.
+    #[serde(default)]
+    pub observed_class_uids: Vec<u32>,
     /// Proportional share of `SegmentMeta::raw_wire_bytes` across segments containing this source.
     pub estimated_raw_bytes: u64,
     pub segment_count: usize,
@@ -1695,6 +1704,9 @@ impl NanoOcsfBackend {
             }
             for live in &snap.segments {
                 let meta = live.meta();
+                if meta.class_uid == super::adapter::DEVIATION_CLASS_UID {
+                    continue;
+                }
                 if !seg_rbac.allows_segment(&meta.tenant_id, &meta.source_type_ids)
                     || !rbac.allows_segment(&meta.tenant_id, &meta.source_type_ids)
                 {
@@ -1787,6 +1799,9 @@ impl NanoOcsfBackend {
             let active_segs = self.resolve_segments_for_query(snap, &rbac, None, None, None);
             for seg in &active_segs {
                 let meta = seg.meta();
+                if meta.class_uid == super::adapter::DEVIATION_CLASS_UID {
+                    continue;
+                }
                 if !rbac.allows_segment(&meta.tenant_id, &meta.source_type_ids) {
                     continue;
                 }
@@ -1881,6 +1896,9 @@ impl NanoOcsfBackend {
                         events_last_24h: 0,
                         events_prior_24h: 0,
                         events_last_hour: 0,
+                        typed_ocsf_events_last_24h: 0,
+                        unclassified_events_last_24h: 0,
+                        observed_class_uids: Vec::new(),
                         estimated_raw_bytes: 0,
                         segment_count: 0,
                         min_event_time_ms: None,
@@ -1890,6 +1908,16 @@ impl NanoOcsfBackend {
                 entry.events_last_24h = entry.events_last_24h.saturating_add(c_24h);
                 entry.events_prior_24h = entry.events_prior_24h.saturating_add(c_prior_24h);
                 entry.events_last_hour = entry.events_last_hour.saturating_add(c_1h);
+                if meta.class_uid > 0 {
+                    entry.typed_ocsf_events_last_24h =
+                        entry.typed_ocsf_events_last_24h.saturating_add(c_24h);
+                    if !entry.observed_class_uids.contains(&meta.class_uid) {
+                        entry.observed_class_uids.push(meta.class_uid);
+                    }
+                } else {
+                    entry.unclassified_events_last_24h =
+                        entry.unclassified_events_last_24h.saturating_add(c_24h);
+                }
                 entry.estimated_raw_bytes = entry.estimated_raw_bytes.saturating_add(raw_share);
                 entry.segment_count += 1;
                 entry.min_event_time_ms = min_opt(entry.min_event_time_ms, meta.min_event_time_ms);
@@ -1897,7 +1925,13 @@ impl NanoOcsfBackend {
             }
         }
 
-        let mut sources: Vec<SourceTelemetrySummary> = per_source.into_values().collect();
+        let mut sources: Vec<SourceTelemetrySummary> = per_source
+            .into_values()
+            .map(|mut s| {
+                s.observed_class_uids.sort_unstable();
+                s
+            })
+            .collect();
         sources.sort_by(|a, b| {
             b.total_events
                 .cmp(&a.total_events)
@@ -2087,12 +2121,25 @@ impl NanoOcsfBackend {
         now: DateTime<Utc>,
     ) -> LogSourceHealth {
         let overview = self.telemetry_overview(scope, now);
+        Self::log_source_health_from_overview(&overview, log_source, now)
+    }
+
+    /// Compute `LogSourceHealth` for one `LogSource` against an already-computed
+    /// RBAC-filtered [`TelemetryOverview`] (avoids O(N) overview scans in list endpoints
+    /// like `GET /api/source-onboarding`).
+    pub fn log_source_health_from_overview(
+        overview: &TelemetryOverview,
+        log_source: &LogSource,
+        now: DateTime<Utc>,
+    ) -> LogSourceHealth {
         let keys: BTreeSet<String> = source_route_keys(log_source).into_iter().collect();
 
         let mut total_events: u64 = 0;
         let mut events_last_24h: u64 = 0;
         let mut events_prior_24h: u64 = 0;
         let mut events_last_hour: u64 = 0;
+        let mut typed_ocsf_24h: u64 = 0;
+        let mut unclassified_24h: u64 = 0;
         let mut total_size_bytes: u64 = 0;
         let mut min_ms: Option<i64> = None;
         let mut max_ms: Option<i64> = None;
@@ -2103,6 +2150,8 @@ impl NanoOcsfBackend {
                 events_last_24h = events_last_24h.saturating_add(src.events_last_24h);
                 events_prior_24h = events_prior_24h.saturating_add(src.events_prior_24h);
                 events_last_hour = events_last_hour.saturating_add(src.events_last_hour);
+                typed_ocsf_24h = typed_ocsf_24h.saturating_add(src.typed_ocsf_events_last_24h);
+                unclassified_24h = unclassified_24h.saturating_add(src.unclassified_events_last_24h);
                 total_size_bytes = total_size_bytes.saturating_add(src.estimated_raw_bytes);
                 if let Some(m) = src.min_event_time_ms {
                     min_ms = min_opt(min_ms, m);
@@ -2159,6 +2208,24 @@ impl NanoOcsfBackend {
             HealthStatus::Healthy
         };
 
+        // Derive real header-only OCSF 1.10 parse readiness on `nano/spool`:
+        // Cleanly parsed events land in typed OCSF class segments (`class_uid > 0`), whereas
+        // VRL runtime errors, unknown-source quarantine, and unparsed fallbacks land in
+        // `class_uid == 0`. Report `None` only when zero events arrived in the last 24h.
+        let parse_attempts_u64 = typed_ocsf_24h.saturating_add(unclassified_24h);
+        let (parse_attempts_24h, parse_fallbacks_24h, parse_success_rate_24h, parse_fallback_rate_24h) =
+            if parse_attempts_u64 > 0 {
+                let attempts_f = parse_attempts_u64 as f64;
+                (
+                    i64::try_from(parse_attempts_u64).unwrap_or(i64::MAX),
+                    i64::try_from(unclassified_24h).unwrap_or(i64::MAX),
+                    Some((typed_ocsf_24h as f64 / attempts_f).clamp(0.0, 1.0)),
+                    Some((unclassified_24h as f64 / attempts_f).clamp(0.0, 1.0)),
+                )
+            } else {
+                (0, 0, None, None)
+            };
+
         LogSourceHealth {
             log_source_id: log_source.id,
             log_source_name: log_source.name.clone(),
@@ -2173,22 +2240,37 @@ impl NanoOcsfBackend {
             health_status,
             total_size_bytes: i64::try_from(total_size_bytes).unwrap_or(i64::MAX),
             avg_event_size_bytes,
-            // nano/spool has no pre-sampling parser counter (ClickHouse's `parser_health_5m`
-            // rollup): runtime failures are re-routed to `source_type = "parse_failure"` before
-            // storage and segment headers carry no `unmapped.parse_fallback` tally. Report the
-            // parser counters as UNKNOWN (no attempts, no rates) instead of a fabricated 100%
-            // success / 0 fallbacks; the UI renders `—` for a `None` rate.
-            error_rate_24h: 0.0,
+            error_rate_24h: parse_fallback_rate_24h.unwrap_or(0.0),
             parse_errors_24h: 0,
-            parse_attempts_24h: 0,
-            parse_success_rate_24h: None,
-            parse_fallbacks_24h: 0,
-            parse_fallback_rate_24h: None,
+            parse_attempts_24h,
+            parse_success_rate_24h,
+            parse_fallbacks_24h,
+            parse_fallback_rate_24h,
             source_claims_ignored_24h: 0,
             collector_errors: Vec::new(),
             collector_errors_24h: 0,
             collector_error_hint: None,
         }
+    }
+
+    /// Collect sorted distinct non-zero OCSF `class_uid`s observed for `log_source` from an
+    /// already-computed [`TelemetryOverview`].
+    pub fn observed_ocsf_classes_from_overview(
+        overview: &TelemetryOverview,
+        log_source: &LogSource,
+    ) -> Vec<u32> {
+        let keys: BTreeSet<String> = source_route_keys(log_source).into_iter().collect();
+        let mut classes = BTreeSet::new();
+        for src in &overview.sources {
+            if keys.contains(&src.source_type.to_lowercase()) {
+                for &c in &src.observed_class_uids {
+                    if c > 0 {
+                        classes.insert(c);
+                    }
+                }
+            }
+        }
+        classes.into_iter().collect()
     }
 
     /// Header-only `O(segments)` `SourceActivity` list (`GET /api/log-sources/connect-status`,
@@ -2328,6 +2410,9 @@ impl NanoOcsfBackend {
                 self.resolve_segments_for_query(&snap, &rbac, None, Some(cutoff_ms), Some(now_ms));
             for seg in &active_segs {
                 let meta = seg.meta();
+                if meta.class_uid == super::adapter::DEVIATION_CLASS_UID {
+                    continue;
+                }
                 if !rbac.allows_segment(&meta.tenant_id, &meta.source_type_ids) {
                     continue;
                 }
@@ -5841,6 +5926,10 @@ impl NanoOcsfBackend {
                     "observables",
                     "resources",
                     "evidences",
+                    "evidences.uid",
+                    "evidences.data.id",
+                    "evidences.data._id",
+                    "evidences.data.metadata.uid",
                     "finding_info.types",
                     "finding_info.data_sources",
                     "metadata.labels",
@@ -12842,6 +12931,10 @@ fn signals_simple_stats_projection_columns(
         "severity_id",
         "matched_log_id",
         "evidences.uid",
+        "evidences.data.id",
+        "evidences.data._id",
+        "evidences.data.metadata.uid",
+        "evidences.data.source_type",
         "unmapped.matched_log_id",
         "detection_path",
         "unmapped.detection_path",
@@ -12930,6 +13023,228 @@ fn base_non_empty_str<'a>(base: &'a Value, keys: &[&str]) -> Option<&'a str> {
             .filter(|s| !s.is_empty())
         {
             return Some(s);
+        }
+    }
+    None
+}
+
+/// Extract the first non-empty scalar string from a JSON value that may be a scalar string, a
+/// JSON array, or a JSON-encoded string array (as stored in DuckDB/nano-spool Dremel array leaves).
+fn first_scalar_str_from_leaf_depth(val: &Value, depth: usize) -> Option<String> {
+    if depth >= 4 {
+        return None;
+    }
+    match val {
+        Value::String(s) => {
+            let t = s.trim();
+            if t.is_empty() {
+                return None;
+            }
+            if t.starts_with('[') && t.ends_with(']') {
+                if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(t) {
+                    return arr
+                        .iter()
+                        .find_map(|v| first_scalar_str_from_leaf_depth(v, depth + 1));
+                }
+            }
+            Some(t.to_string())
+        }
+        Value::Array(arr) => arr
+            .iter()
+            .find_map(|v| first_scalar_str_from_leaf_depth(v, depth + 1)),
+        _ => None,
+    }
+}
+
+fn first_scalar_str_from_leaf(val: &Value) -> Option<String> {
+    first_scalar_str_from_leaf_depth(val, 0)
+}
+
+fn find_in_evidences<F>(val: &Value, mut f: F) -> Option<String>
+where
+    F: FnMut(&Value) -> Option<String>,
+{
+    match val {
+        Value::Array(arr) => arr.iter().find_map(&mut f),
+        Value::Object(_) => f(val),
+        Value::String(s) => {
+            let t = s.trim();
+            if t.starts_with('[') || t.starts_with('{') {
+                if let Ok(parsed) = serde_json::from_str::<Value>(t) {
+                    return match &parsed {
+                        Value::Array(arr) => arr.iter().find_map(&mut f),
+                        Value::Object(_) => f(&parsed),
+                        _ => None,
+                    };
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn extract_evidence_data_id(data: &Value) -> Option<String> {
+    let parsed_owned;
+    let obj = match data {
+        Value::Object(m) => m,
+        Value::String(s) if s.trim().starts_with('{') => {
+            parsed_owned = serde_json::from_str::<Value>(s.trim()).ok()?;
+            parsed_owned.as_object()?
+        }
+        _ => return None,
+    };
+    for key in ["id", "_id", "metadata.uid"] {
+        if let Some(id) = obj.get(key).and_then(first_scalar_str_from_leaf) {
+            return Some(id);
+        }
+    }
+    obj.get("metadata")
+        .and_then(Value::as_object)
+        .and_then(|m| m.get("uid"))
+        .and_then(first_scalar_str_from_leaf)
+}
+
+/// Resolve `matched_log_id` for a `dataset=signals` row across both canonical OCSF `2004`
+/// findings (`evidences[].uid`) and already-persisted legacy `2004` Parquet/segments that only
+/// stored the matched event ID inside `evidences[].data.{id, _id, metadata.uid}`.
+fn extract_matched_log_id_from_2004(base: &Value) -> Option<String> {
+    if let Some(s) = base_non_empty_str(base, &["matched_log_id"]) {
+        return Some(s.to_string());
+    }
+    for leaf_key in ["evidences.uid", "evidences[].uid"] {
+        if let Some(v) = super::pipes::get_row_field(base, leaf_key)
+            .and_then(first_scalar_str_from_leaf)
+        {
+            return Some(v);
+        }
+    }
+    if let Some(ev_val) = base.get("evidences") {
+        if let Some(uid) = find_in_evidences(ev_val, |ev| {
+            ev.get("uid").and_then(first_scalar_str_from_leaf)
+        }) {
+            return Some(uid);
+        }
+    }
+    for leaf_key in [
+        "evidences.data.id",
+        "evidences[].data.id",
+        "evidences.data._id",
+        "evidences[].data._id",
+        "evidences.data.metadata.uid",
+        "evidences[].data.metadata.uid",
+    ] {
+        if let Some(v) = super::pipes::get_row_field(base, leaf_key)
+            .and_then(first_scalar_str_from_leaf)
+        {
+            return Some(v);
+        }
+    }
+    if let Some(ev_val) = base.get("evidences") {
+        if let Some(id) = find_in_evidences(ev_val, |ev| {
+            ev.get("data").and_then(extract_evidence_data_id)
+        }) {
+            return Some(id);
+        }
+    }
+    base_non_empty_str(base, &["unmapped.matched_log_id"]).map(str::to_string)
+}
+
+fn first_non_internal_origin_source_from_val_depth(val: &Value, depth: usize) -> Option<String> {
+    if depth >= 4 {
+        return None;
+    }
+    let accept = |raw: &str| -> Option<String> {
+        let t = raw.trim();
+        if t.is_empty()
+            || super::adapter::is_detection_finding_source_name(&t.to_ascii_lowercase())
+        {
+            None
+        } else {
+            Some(t.to_string())
+        }
+    };
+    match val {
+        Value::Array(arr) => arr
+            .iter()
+            .find_map(|v| first_non_internal_origin_source_from_val_depth(v, depth + 1)),
+        Value::String(s) => {
+            let t = s.trim();
+            if t.is_empty() {
+                return None;
+            }
+            if t.starts_with('[') && t.ends_with(']') {
+                if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(t) {
+                    return arr
+                        .iter()
+                        .find_map(|v| first_non_internal_origin_source_from_val_depth(v, depth + 1));
+                }
+            }
+            for part in t.split(',') {
+                if let Some(ok) = accept(part) {
+                    return Some(ok);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn first_non_internal_origin_source_from_val(val: &Value) -> Option<String> {
+    first_non_internal_origin_source_from_val_depth(val, 0)
+}
+
+/// Extract the first non-internal origin `source_type` from a canonical or legacy OCSF `2004`
+/// finding (`finding_info.data_sources`, legacy `unmapped.origin_source_types*`, or
+/// `evidences[].data.source_type`) so `dataset=signals` rows expose real origin source diversity
+/// matching ClickHouse `signals.source_type` instead of constant `"signals"`.
+fn extract_origin_source_type_from_2004(base: &Value) -> Option<String> {
+    for key in [
+        "finding_info.data_sources",
+        "unmapped.origin_source_types",
+        "unmapped.origin_source_types_csv",
+        "evidences.data.source_type",
+        "evidences[].data.source_type",
+    ] {
+        if let Some(v) = super::pipes::get_row_field(base, key)
+            .and_then(first_non_internal_origin_source_from_val)
+        {
+            return Some(v);
+        }
+    }
+    if let Some(Value::String(s)) = base.get("finding_info") {
+        let t = s.trim();
+        if t.starts_with('{') {
+            if let Ok(Value::Object(fi)) = serde_json::from_str::<Value>(t) {
+                if let Some(st) = fi
+                    .get("data_sources")
+                    .and_then(first_non_internal_origin_source_from_val)
+                {
+                    return Some(st);
+                }
+            }
+        }
+    }
+    if let Some(ev_val) = base.get("evidences") {
+        if let Some(st) = find_in_evidences(ev_val, |ev| {
+            let data = ev.get("data")?;
+            match data {
+                Value::Object(m) => m
+                    .get("source_type")
+                    .and_then(first_non_internal_origin_source_from_val),
+                Value::String(s) if s.trim().starts_with('{') => {
+                    serde_json::from_str::<Value>(s.trim())
+                        .ok()
+                        .and_then(|v| {
+                            v.get("source_type")
+                                .and_then(first_non_internal_origin_source_from_val)
+                        })
+                }
+                _ => None,
+            }
+        }) {
+            return Some(st);
         }
     }
     None
@@ -13029,12 +13344,8 @@ fn normalize_signal_row_from_ocsf_2004(row: &BTreeMap<String, Value>) -> Value {
             .map(str::to_string)
         })
         .unwrap_or_else(|| "unknown".to_string());
-    let matched_log_id = base_non_empty_str(
-        &base,
-        &["matched_log_id", "evidences.uid", "unmapped.matched_log_id"],
-    )
-    .unwrap_or("")
-    .to_string();
+    let matched_log_id = extract_matched_log_id_from_2004(&base).unwrap_or_default();
+    let origin_source_type = extract_origin_source_type_from_2004(&base);
     let detection_path = canonical_analytic_algo
         .or_else(|| {
             base_non_empty_str(
@@ -13064,8 +13375,13 @@ fn normalize_signal_row_from_ocsf_2004(row: &BTreeMap<String, Value>) -> Value {
             obj.entry("entity_type".to_string())
                 .or_insert_with(|| Value::String(et));
         }
-        obj.entry("matched_log_id".to_string())
-            .or_insert_with(|| Value::String(matched_log_id));
+        let existing_matched_empty = obj
+            .get("matched_log_id")
+            .and_then(Value::as_str)
+            .is_none_or(|s| s.trim().is_empty());
+        if existing_matched_empty {
+            obj.insert("matched_log_id".to_string(), Value::String(matched_log_id));
+        }
         obj.entry("detection_path".to_string())
             .or_insert_with(|| Value::String(detection_path));
         if let Some(st) = canonical_signal_type {
@@ -13079,6 +13395,20 @@ fn normalize_signal_row_from_ocsf_2004(row: &BTreeMap<String, Value>) -> Value {
         if let Some(details) = canonical_risk_details {
             obj.entry("risk_details".to_string())
                 .or_insert_with(|| Value::String(details));
+        }
+        let cur_source_type = obj
+            .get("source_type")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if cur_source_type.is_empty()
+            || super::adapter::is_detection_finding_source_name(
+                &cur_source_type.to_ascii_lowercase(),
+            )
+        {
+            if let Some(origin_st) = origin_source_type {
+                obj.insert("source_type".to_string(), Value::String(origin_st));
+            }
         }
     }
     base
@@ -24518,6 +24848,425 @@ mod nan6140_cutover_tests {
         assert!(
             !resp.results.iter().any(|r| r["value"] == "8.8.8.8"),
             "lookback-known destination 8.8.8.8 must not appear as new"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn log_source_health_derives_real_ocsf_parse_rate_and_classes_from_spool_overview() {
+        let now = Utc::now();
+        let overview = TelemetryOverview {
+            total_segments: 3,
+            total_events: 200,
+            events_last_24h: 200,
+            events_prior_24h: 0,
+            events_last_hour: 200,
+            total_raw_wire_bytes: 100_000,
+            total_segment_file_bytes: 20_000,
+            min_event_time_ms: Some((now - Duration::minutes(10)).timestamp_millis()),
+            max_event_time_ms: Some(now.timestamp_millis()),
+            sources: vec![
+                SourceTelemetrySummary {
+                    source_type: "windows_sysmon".to_string(),
+                    total_events: 100,
+                    events_last_24h: 100,
+                    events_prior_24h: 0,
+                    events_last_hour: 100,
+                    typed_ocsf_events_last_24h: 100,
+                    unclassified_events_last_24h: 0,
+                    observed_class_uids: vec![1007, 4003],
+                    estimated_raw_bytes: 50_000,
+                    segment_count: 2,
+                    min_event_time_ms: Some((now - Duration::minutes(10)).timestamp_millis()),
+                    max_event_time_ms: Some(now.timestamp_millis()),
+                },
+                SourceTelemetrySummary {
+                    source_type: "custom_firewall".to_string(),
+                    total_events: 100,
+                    events_last_24h: 100,
+                    events_prior_24h: 0,
+                    events_last_hour: 100,
+                    typed_ocsf_events_last_24h: 90,
+                    unclassified_events_last_24h: 10,
+                    observed_class_uids: vec![4001],
+                    estimated_raw_bytes: 50_000,
+                    segment_count: 1,
+                    min_event_time_ms: Some((now - Duration::minutes(10)).timestamp_millis()),
+                    max_event_time_ms: Some(now.timestamp_millis()),
+                },
+            ],
+        };
+
+        let make_ls = |name: &str| LogSource {
+            id: Uuid::now_v7(),
+            name: name.to_string(),
+            description: None,
+            namespace: "default".to_string(),
+            timezone: "UTC".to_string(),
+            source_type: name.to_string(),
+            dispatch_source_config_id: None,
+            dispatch_source_config_type: None,
+            parser_vrl: String::new(),
+            output_fields: None,
+            extension_vrl: None,
+            extension_enabled: false,
+            category: Some("endpoint".to_string()),
+            vendor: Some("test".to_string()),
+            product: None,
+            icon: None,
+            color: None,
+            match_field: None,
+            match_pattern: None,
+            match_values: None,
+            validated: true,
+            validation_error: None,
+            deployed: true,
+            deployed_at: Some(now),
+            enabled: true,
+            lifecycle_status: "active".to_string(),
+            stale_alert_enabled: true,
+            stale_threshold_minutes: 60,
+            sampling_ratio: None,
+            sampling_exclude_condition: None,
+            kind: "log".to_string(),
+            enrich_kind: None,
+            enrich_source: None,
+            target_table: None,
+            normalize_vrl: None,
+            source_parser_repository_id: None,
+            source_parser_path: None,
+            source_parser_linked: false,
+            created_at: now,
+            updated_at: now,
+        };
+
+        let clean_ls = make_ls("windows_sysmon");
+        let clean_h = NanoOcsfBackend::log_source_health_from_overview(&overview, &clean_ls, now);
+        assert_eq!(clean_h.parse_attempts_24h, 100);
+        assert_eq!(clean_h.parse_fallbacks_24h, 0);
+        assert_eq!(clean_h.parse_success_rate_24h, Some(1.0));
+        assert_eq!(
+            NanoOcsfBackend::observed_ocsf_classes_from_overview(&overview, &clean_ls),
+            vec![1007, 4003]
+        );
+
+        let partial_ls = make_ls("custom_firewall");
+        let partial_h =
+            NanoOcsfBackend::log_source_health_from_overview(&overview, &partial_ls, now);
+        assert_eq!(partial_h.parse_attempts_24h, 100);
+        assert_eq!(partial_h.parse_fallbacks_24h, 10);
+        assert!((partial_h.parse_success_rate_24h.unwrap() - 0.9).abs() < 1e-6);
+
+        let idle_ls = make_ls("never_seen");
+        let idle_h = NanoOcsfBackend::log_source_health_from_overview(&overview, &idle_ls, now);
+        assert_eq!(idle_h.parse_attempts_24h, 0);
+        assert_eq!(idle_h.parse_success_rate_24h, None);
+    }
+
+    #[test]
+    fn normalize_signal_2004_recovers_matched_log_id_and_origin_source_type() {
+        // 1. Canonical OCSF 2004 row with `evidences[].uid` and `finding_info.data_sources`:
+        let mut canon = BTreeMap::new();
+        canon.insert("class_uid".to_string(), json!(2004));
+        canon.insert("event_time_ms".to_string(), json!(1_770_000_000_000i64));
+        canon.insert("source_type".to_string(), json!("signals"));
+        canon.insert(
+            "finding_info.data_sources".to_string(),
+            json!(["aws_cloudtrail", "okta"]),
+        );
+        canon.insert(
+            "evidences".to_string(),
+            json!([
+                {
+                    "uid": "019a0000-0000-8000-8000-000000000101",
+                    "data": { "id": "fallback-ignored", "source_type": "aws_cloudtrail" }
+                }
+            ]),
+        );
+        let norm_canon = normalize_signal_row_from_ocsf_2004(&canon);
+        assert_eq!(
+            norm_canon["matched_log_id"],
+            "019a0000-0000-8000-8000-000000000101"
+        );
+        assert_eq!(norm_canon["source_type"], "aws_cloudtrail");
+
+        // 2. Legacy already-persisted 2004 row WITHOUT `evidences[].uid` (only `evidences[].data.id`):
+        let mut legacy_data_id = BTreeMap::new();
+        legacy_data_id.insert("class_uid".to_string(), json!(2004));
+        legacy_data_id.insert("event_time_ms".to_string(), json!(1_770_000_000_000i64));
+        legacy_data_id.insert("source_type".to_string(), json!("signals"));
+        legacy_data_id.insert(
+            "finding_info.data_sources".to_string(),
+            json!(r#"["windows_sysmon"]"#),
+        );
+        legacy_data_id.insert(
+            "evidences".to_string(),
+            json!(r#"[{"data":{"id":"legacy-ev-id-202","source_type":"windows_sysmon"}}]"#),
+        );
+        let norm_legacy_id = normalize_signal_row_from_ocsf_2004(&legacy_data_id);
+        assert_eq!(norm_legacy_id["matched_log_id"], "legacy-ev-id-202");
+        assert_eq!(norm_legacy_id["source_type"], "windows_sysmon");
+
+        // 3. Flattened Dremel leaf encodings (Parquet narrow projection):
+        let mut flat_uid = BTreeMap::new();
+        flat_uid.insert("class_uid".to_string(), json!(2004));
+        flat_uid.insert("source_type".to_string(), json!("signals"));
+        flat_uid.insert("evidences.uid".to_string(), json!(r#"["dremel-uid-303","dremel-uid-304"]"#));
+        flat_uid.insert("finding_info.data_sources".to_string(), json!("okta, crowdstrike"));
+        let norm_flat_uid = normalize_signal_row_from_ocsf_2004(&flat_uid);
+        assert_eq!(norm_flat_uid["matched_log_id"], "dremel-uid-303");
+        assert_eq!(norm_flat_uid["source_type"], "okta");
+
+        let mut flat_legacy_meta = BTreeMap::new();
+        flat_legacy_meta.insert("class_uid".to_string(), json!(2004));
+        flat_legacy_meta.insert("evidences.data.metadata.uid".to_string(), json!(["meta-uid-404"]));
+        flat_legacy_meta.insert("evidences.data.source_type".to_string(), json!("zeek_conn"));
+        let norm_flat_meta = normalize_signal_row_from_ocsf_2004(&flat_legacy_meta);
+        assert_eq!(norm_flat_meta["matched_log_id"], "meta-uid-404");
+        assert_eq!(norm_flat_meta["source_type"], "zeek_conn");
+
+        // 4. Missing `data_sources` keeps fallback `"signals"`, and external vendor `source_type`
+        //    is never overwritten.
+        let mut empty_ds = BTreeMap::new();
+        empty_ds.insert("class_uid".to_string(), json!(2004));
+        empty_ds.insert("source_type".to_string(), json!("signals"));
+        let norm_empty = normalize_signal_row_from_ocsf_2004(&empty_ds);
+        assert_eq!(norm_empty["source_type"], "signals");
+        assert_eq!(norm_empty["matched_log_id"], "");
+
+        let mut vendor = BTreeMap::new();
+        vendor.insert("class_uid".to_string(), json!(2004));
+        vendor.insert("source_type".to_string(), json!("aws_guardduty"));
+        vendor.insert("finding_info.data_sources".to_string(), json!(["aws_cloudtrail"]));
+        let norm_vendor = normalize_signal_row_from_ocsf_2004(&vendor);
+        assert_eq!(norm_vendor["source_type"], "aws_guardduty");
+
+        // 5. Simple stats projection includes narrow evidence ID/source leaves while still
+        //    excluding wide `evidences` and `raw_data`.
+        let stats_q =
+            nanosiem_core::parse_query("* | stats dc(source_type) AS origin_sources by risk_entity")
+                .unwrap();
+        let (_, stats_cmds) = unwind_parsed_query(&stats_q);
+        let proj = signals_simple_stats_projection_columns(&stats_cmds, false)
+            .expect("simple stats must produce narrow projection");
+        assert!(proj.iter().any(|c| c == "finding_info.data_sources"));
+        assert!(proj.iter().any(|c| c == "evidences.uid"));
+        assert!(proj.iter().any(|c| c == "evidences.data.id"));
+        assert!(proj.iter().any(|c| c == "evidences.data.metadata.uid"));
+        assert!(!proj.iter().any(|c| c == "evidences" || c == "raw_data"));
+    }
+
+    #[test]
+    fn signals_dataset_e2e_origin_sources_diversity_and_matched_log_id_recovery() {
+        use crate::nano_ocsf::risk_audit::{build_ocsf_detection_finding_2004, DetectionFinding2004Input};
+        use nano_spool::ingest::deterministic_source_type_id;
+        use nano_spool::storage::{
+            write_segment_atomic_with_sidecar, ManifestCoordinator, ManifestSegmentEntry,
+            WriterConfig,
+        };
+        use nano_spool::types::{OcsfRecord, OcsfVersion};
+
+        let dir = std::env::temp_dir().join(format!("nano_signals_p0_e2e_{}", Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let sig_stid = deterministic_source_type_id("signals");
+
+        // Finding 1: canonical `build_ocsf_detection_finding_2004` from `windows_sysmon`.
+        let matched_1 = vec![json!({
+            "id": "019a0000-0000-8000-8000-000000001001",
+            "source_type": "windows_sysmon",
+            "actor.user.name": "alice",
+        })];
+        let f1_payload = build_ocsf_detection_finding_2004(&DetectionFinding2004Input {
+            finding_uid: "f-p0-1",
+            rule_id: "rule-sysmon-1",
+            rule_name: "Suspicious Process",
+            severity: "high",
+            risk_score: 70,
+            risk_entity: "alice",
+            risk_entity_type: "user",
+            risk_entity_field: Some("actor.user.name"),
+            detection_path: "nanostore_scheduled",
+            signal_type: "alert",
+            rule_mode: "alerting",
+            is_late_arrival_backcheck: false,
+            dedup_hash: "d-1",
+            match_count: 1,
+            event_time_ms: now_ms - 120_000,
+            matched_rows: &matched_1,
+            origin_source_types: &["windows_sysmon".to_string()],
+            mitre_tactics: &["TA0002".to_string()],
+            mitre_techniques: &["T1059".to_string()],
+            tenant_id: None,
+        });
+
+        // Finding 2: legacy 2004 persisted without `evidences[].uid`, from `okta`.
+        let f2_payload = json!({
+            "class_uid": 2004,
+            "class_name": "Detection Finding",
+            "category_uid": 2,
+            "activity_id": 1,
+            "type_uid": 200401,
+            "time": now_ms - 60_000,
+            "severity_id": 4,
+            "severity": "High",
+            "risk_score": 65,
+            "source_type": "signals",
+            "metadata": { "version": "1.10.0", "uid": "f-p0-2", "log_source": "signals" },
+            "finding_info": {
+                "uid": "f-p0-2",
+                "title": "Okta MFA Fatigue",
+                "types": ["alert"],
+                "data_sources": ["okta"],
+                "analytic": { "uid": "rule-okta-2", "name": "Okta MFA Fatigue" }
+            },
+            "observables": [{ "name": "user.name", "value": "alice", "type": "User Name", "type_id": 4 }],
+            "evidences": [{ "data": { "id": "019a0000-0000-8000-8000-000000002002", "source_type": "okta" } }]
+        });
+
+        let recs = vec![
+            OcsfRecord {
+                id: 101u128.to_be_bytes(),
+                event_time_ms: now_ms - 120_000,
+                ingest_time_ms: now_ms - 120_000,
+                class_uid: 2004,
+                ocsf_version: OcsfVersion::V1_10,
+                source_type_id: sig_stid,
+                source_type: "signals".to_string(),
+                wire_bytes: serde_json::to_vec(&f1_payload).unwrap().len(),
+                payload: f1_payload,
+                matched_rule_ids: Vec::new(),
+            },
+            OcsfRecord {
+                id: 102u128.to_be_bytes(),
+                event_time_ms: now_ms - 60_000,
+                ingest_time_ms: now_ms - 60_000,
+                class_uid: 2004,
+                ocsf_version: OcsfVersion::V1_10,
+                source_type_id: sig_stid,
+                source_type: "signals".to_string(),
+                wire_bytes: serde_json::to_vec(&f2_payload).unwrap().len(),
+                payload: f2_payload,
+                matched_rule_ids: Vec::new(),
+            },
+        ];
+
+        let coord = ManifestCoordinator::open(&dir).unwrap();
+        let (meta, _) = write_segment_atomic_with_sidecar(
+            &dir.join("seg_signals_p0.seg"),
+            recs,
+            WriterConfig {
+                segment_id: "seg_signals_p0".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        coord
+            .commit_segment(
+                ManifestSegmentEntry::from_meta(&meta, "seg_signals_p0.seg".to_string(), "l0"),
+                None,
+            )
+            .unwrap();
+
+        let backend = NanoOcsfBackend::open(&dir).unwrap();
+        let scope = ScopeSet::unrestricted();
+        let mk_req = |q: &str| SearchRequest {
+            query: q.to_string(),
+            time_range: TimeRangeInput::new(
+                DateTime::<Utc>::from_timestamp_millis(now_ms - 86_400_000).unwrap(),
+                DateTime::<Utc>::from_timestamp_millis(now_ms + 60_000).unwrap(),
+            ),
+            limit: Some(50),
+            offset: Some(0),
+            include_sql: Some(false),
+            skip_histogram: true,
+            skip_field_stats: true,
+            use_cache: false,
+            table_view: false,
+            request_id: None,
+            async_mode: false,
+            priority: None,
+            dataset: Some("signals".to_string()),
+        };
+
+        // A. `dc(source_type) AS origin_sources` reports 2 distinct origins (not constant 1)!
+        let q_div = "* | stats dc(source_type) AS origin_sources, values(matched_log_id) AS log_ids by risk_entity";
+        let parsed_div = nanosiem_core::parse_query(q_div).unwrap();
+        let res_div = backend
+            .execute_signals_or_risk_dataset_sync_for_tenant_with_cancel(
+                &mk_req(q_div),
+                &parsed_div,
+                "signals",
+                &scope,
+                0,
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(res_div.results.len(), 1, "{:?}", res_div.results);
+        assert_eq!(res_div.results[0]["risk_entity"], "alice");
+        assert_eq!(
+            res_div.results[0]["origin_sources"].as_u64(),
+            Some(2),
+            "dc(source_type) must count real origin sources (windows_sysmon + okta): {:?}",
+            res_div.results[0]
+        );
+        let log_ids_str = res_div.results[0]["log_ids"]
+            .as_str()
+            .unwrap_or_else(|| {
+                panic!(
+                    "expected values(matched_log_id) string, got row: {:?}",
+                    res_div.results[0]
+                )
+            });
+        assert!(
+            log_ids_str.contains("019a0000-0000-8000-8000-000000001001"),
+            "canonical evidences[].uid missing from matched_log_id: {log_ids_str:?}"
+        );
+        assert!(
+            log_ids_str.contains("019a0000-0000-8000-8000-000000002002"),
+            "legacy evidences[].data.id missing from matched_log_id: {log_ids_str:?}"
+        );
+
+        // B. Raw `dataset=signals` listing exposes both real `source_type` and `matched_log_id`.
+        let parsed_star = nanosiem_core::parse_query("*").unwrap();
+        let res_raw = backend
+            .execute_signals_or_risk_dataset_sync_for_tenant_with_cancel(
+                &mk_req("*"),
+                &parsed_star,
+                "signals",
+                &scope,
+                0,
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(res_raw.results.len(), 2);
+        let got_sources: BTreeSet<&str> = res_raw
+            .results
+            .iter()
+            .filter_map(|r| r["source_type"].as_str())
+            .collect();
+        assert_eq!(
+            got_sources,
+            BTreeSet::from(["okta", "windows_sysmon"]),
+            "dataset=signals rows must carry origin source_type: {:?}",
+            res_raw.results
+        );
+        let got_ids: BTreeSet<&str> = res_raw
+            .results
+            .iter()
+            .filter_map(|r| r["matched_log_id"].as_str())
+            .collect();
+        assert_eq!(
+            got_ids,
+            BTreeSet::from([
+                "019a0000-0000-8000-8000-000000001001",
+                "019a0000-0000-8000-8000-000000002002"
+            ]),
+            "dataset=signals rows must carry matched_log_id: {:?}",
+            res_raw.results
         );
 
         let _ = std::fs::remove_dir_all(&dir);

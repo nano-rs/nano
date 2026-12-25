@@ -232,6 +232,13 @@ pub(crate) fn analyze_required_fields(
                         fields.insert(f.to_string());
                     }
                 }
+                // 2.7.3-rc.1: behavioral deviations (`nano/spool`, `class_uid = 2099`).
+                crate::schema::SchemaId::Deviations => {
+                    use crate::schema::SchemaProfile as _;
+                    for f in crate::schema::DeviationsSchemaProfile::new().default_table_fields() {
+                        fields.insert(f.to_string());
+                    }
+                }
             }
         }
         return Some(fields);

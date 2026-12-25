@@ -14,6 +14,7 @@
 //! `OCSF_SCHEMA_SUPPORT_SCOPING.md` §2.2.
 
 mod boot_validation;
+mod deviations;
 pub mod entities;
 mod metrics;
 mod ocsf;
@@ -27,6 +28,10 @@ mod types;
 mod udm;
 
 pub use boot_validation::{validate_active_schema_table, SchemaValidationError};
+pub use deviations::{
+    DeviationsSchemaProfile, DEVIATIONS_BANNED_RULE_FIELDS, DEVIATIONS_COLUMNS,
+    DEVIATIONS_NUMERIC_COLUMNS, DEVIATION_CLASS_UID,
+};
 pub use metrics::MetricsProfile;
 pub(crate) use metrics::canonicalize_metric_field;
 pub use ocsf::{
@@ -67,6 +72,8 @@ pub fn profile_for_id(id: SchemaId) -> Arc<dyn SchemaProfile> {
         SchemaId::Risk => Arc::new(RiskProfile::new()),
         // NAN-5612: the derived detection-matches dataset, likewise per-query.
         SchemaId::Signals => Arc::new(SignalsProfile::new()),
+        // 2.7.3-rc.1: materialized single-source behavioral deviations (`nano/spool`).
+        SchemaId::Deviations => Arc::new(DeviationsSchemaProfile::new()),
     }
 }
 
@@ -79,6 +86,7 @@ pub fn profile_for_dataset(
     use crate::query::Dataset;
     match dataset {
         Dataset::Logs => Arc::clone(tenant),
+        Dataset::Deviations => profile_for_id(SchemaId::Deviations),
         Dataset::Spans => profile_for_id(SchemaId::Spans),
         Dataset::Metrics => profile_for_id(SchemaId::Metrics),
         Dataset::Risk => profile_for_id(SchemaId::Risk),
@@ -152,7 +160,7 @@ pub fn active_logs_table() -> &'static str {
 /// twice.
 pub fn log_telemetry_profile_for(id: SchemaId) -> &'static str {
     match id {
-        SchemaId::Ocsf => "ocsf",
+        SchemaId::Ocsf | SchemaId::Deviations => "ocsf",
         // Spans, metrics, and risk are per-query datasets rather than tenant log
         // schemas. Keep this mapping total and aligned with `logs_table_for`.
         SchemaId::Udm | SchemaId::Spans | SchemaId::Metrics | SchemaId::Risk | SchemaId::Signals => "udm",
@@ -171,7 +179,7 @@ pub fn active_log_telemetry_profile() -> &'static str {
 /// This is the READ table — search/detection/maintenance all target it.
 pub fn logs_table_for(id: SchemaId) -> &'static str {
     match id {
-        SchemaId::Ocsf => "ocsf_logs",
+        SchemaId::Ocsf | SchemaId::Deviations => "ocsf_logs",
         SchemaId::Udm => "logs",
         // NAN-1555: spans/metrics are per-query datasets, never the tenant log
         // table; these arms are unreachable in practice (no
@@ -194,7 +202,7 @@ pub fn logs_table_for(id: SchemaId) -> &'static str {
 /// split — writes and reads are both `logs` (byte-identical).
 pub fn ingest_table_for(id: SchemaId) -> &'static str {
     match id {
-        SchemaId::Ocsf => "ocsf_logs_raw",
+        SchemaId::Ocsf | SchemaId::Deviations => "ocsf_logs_raw",
         SchemaId::Udm => "logs",
         // NAN-1555: unreachable as a tenant schema; spans/metrics ingest via their
         // own `otel_*_raw` Null+MV lanes (migrations 138/140), kept for totality.
@@ -230,7 +238,7 @@ pub const LEGACY_UDM_CONTENT_BRANCH: &str = "legacy/clickhouse";
 /// web `contentBranchFor`.
 pub fn content_branch_for(id: SchemaId) -> &'static str {
     match id {
-        SchemaId::Ocsf => "main",
+        SchemaId::Ocsf | SchemaId::Deviations => "main",
         // Spans / metrics / risk are per-query datasets, never a tenant log
         // schema; a deployment's profile is UDM or OCSF.
         SchemaId::Udm | SchemaId::Spans | SchemaId::Metrics | SchemaId::Risk | SchemaId::Signals => LEGACY_UDM_CONTENT_BRANCH,
@@ -344,7 +352,7 @@ pub fn repo_path_for(id: SchemaId, stored: &str) -> String {
     match id {
         // NAN-1555: spans/metrics have no parser/rule repo tree; passthrough like
         // UDM (and NAN-1798 P2: likewise the derived risk dataset).
-        SchemaId::Udm | SchemaId::Spans | SchemaId::Metrics | SchemaId::Risk | SchemaId::Signals => stored.to_string(),
+        SchemaId::Udm | SchemaId::Spans | SchemaId::Metrics | SchemaId::Risk | SchemaId::Signals | SchemaId::Deviations => stored.to_string(),
         SchemaId::Ocsf => {
             let base = stored.trim_end_matches('/');
             // NAN-2361: an EMPTY base has no directory to append `-ocsf` to.
@@ -444,7 +452,7 @@ pub fn selected_repo_path_for(id: SchemaId, stored_base: &str, selected: &str) -
     match id {
         // NAN-1555: spans/metrics have no repo tree; passthrough like UDM
         // (and NAN-1798 P2: likewise the derived risk dataset).
-        SchemaId::Udm | SchemaId::Spans | SchemaId::Metrics | SchemaId::Risk | SchemaId::Signals => selected.to_string(),
+        SchemaId::Udm | SchemaId::Spans | SchemaId::Metrics | SchemaId::Risk | SchemaId::Signals | SchemaId::Deviations => selected.to_string(),
         SchemaId::Ocsf => {
             let base = stored_base.trim_start_matches('/').trim_end_matches('/');
             let sel = selected.trim_start_matches('/').trim_end_matches('/');

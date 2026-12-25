@@ -94,7 +94,6 @@ vi.mock('@/components/search', () => ({
   FieldsPanel: () => null,
   SavedQueriesPalette: () => null,
   SearchJobsModal: () => null,
-  PrevalenceSlider: () => null,
   DatasetSelector: () => null,
   // The editor: each click types one more character (no run).
   SearchQueryInput: ({ query, onQueryChange }: { query: string; onQueryChange: (q: string) => void }) => (

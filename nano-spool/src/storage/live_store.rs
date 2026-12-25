@@ -4122,6 +4122,10 @@ pub struct ManifestCoordinator {
     /// Shared entity-directory publish IO lock registered by a live pipeline so on-disk
     /// `scrub_gdpr_entity_directory_snapshot` serializes strictly against entity-directory publishing.
     gdpr_entity_dir_io_lock: Mutex<Option<Arc<Mutex<()>>>>,
+    /// Live `BehaviorLedgerHandle` registered by a running pipeline so GDPR Art. 17 erasure scrubs
+    /// BOTH in-memory reducer state and on-disk `.bhl` / checkpoint / spill / `.bhd` artifacts!
+    gdpr_behavior_ledger:
+        Mutex<Option<Arc<crate::storage::behavior_ledger::BehaviorLedgerHandle>>>,
 }
 
 /// Callback a live pipeline registers on its [`ManifestCoordinator`] for GDPR erasure.
@@ -4190,6 +4194,24 @@ impl ManifestCoordinator {
             .and_then(|g| g.clone())
     }
 
+    pub(crate) fn set_gdpr_behavior_ledger(
+        &self,
+        handle: Option<Arc<crate::storage::behavior_ledger::BehaviorLedgerHandle>>,
+    ) {
+        if let Ok(mut g) = self.gdpr_behavior_ledger.lock() {
+            *g = handle;
+        }
+    }
+
+    pub(crate) fn gdpr_behavior_ledger(
+        &self,
+    ) -> Option<Arc<crate::storage::behavior_ledger::BehaviorLedgerHandle>> {
+        self.gdpr_behavior_ledger
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+    }
+
     /// Open or reconcile the manifest for `data_dir` (replaying `manifest.json` +
     /// `manifest.deltas.jsonl`). Persists `manifest.json` cleanly whenever `reconcile_dir`
     /// modifies the manifest (whether bootstrapping a new manifest OR reconciling an existing one)
@@ -4240,6 +4262,7 @@ impl ManifestCoordinator {
             gdpr_prevalence_io_lock: Mutex::new(None),
             gdpr_prevalence_spill_dir: Mutex::new(None),
             gdpr_entity_dir_io_lock: Mutex::new(None),
+            gdpr_behavior_ledger: Mutex::new(None),
         })
     }
 
@@ -11574,6 +11597,24 @@ fn purge_gdpr_erased_segments_impl(
             .push(format!("scrub entity directory snapshot: {err:#}"));
     }
 
+    // 3c. Continuous Behavior Ledger: scrub the live `BehaviorLedgerHandle` (RAM + disk `.bhl`
+    //     + checkpoint + spill runs + pending `.bhd` deltas) when a pipeline is running, falling
+    //     back to offline directory scrub when no pipeline is attached.
+    let bhl_scrub_res = if let Some(bhl_handle) = coordinator.gdpr_behavior_ledger() {
+        bhl_handle.scrub_gdpr(&compiled, now_ms_val)
+    } else {
+        crate::storage::behavior_ledger::scrub_gdpr_behavior_ledger_dir(
+            coordinator.data_dir(),
+            &compiled,
+            now_ms_val,
+        )
+    };
+    if let Err(err) = bhl_scrub_res {
+        report
+            .errors
+            .push(format!("scrub behavior ledger: {err:#}"));
+    }
+
     // 4. Cold tier objects.
     purge_gdpr_cold_segments(coordinator, &compiled, now_ms_val, &mut report);
 
@@ -18136,6 +18177,10 @@ pub fn reparse_segments_coordinated(
             if handled.contains(&entry.segment_id) {
                 continue;
             }
+            // Never reparse materialized single-source behavioral deviation segments (`class_uid = 2099`).
+            if entry.class_uid == crate::storage::behavior_ledger::DEVIATION_CLASS_UID {
+                continue;
+            }
             if let Some(cls) = effective_class {
                 if entry.class_uid != cls {
                     continue;
@@ -18266,6 +18311,7 @@ pub fn reparse_segments_coordinated(
 
         struct ReparseStreamOut {
             writer: StreamingSegmentWriter,
+            behavior_acc: Option<crate::storage::behavior_ledger::BehaviorDeltaAccumulator>,
             tmp_path: PathBuf,
             final_path: PathBuf,
             file_name: String,
@@ -18273,11 +18319,21 @@ pub fn reparse_segments_coordinated(
             last_touch: u64,
         }
 
+        let live_bhl_opt = coordinator.gdpr_behavior_ledger();
+        let bhl_budget_opt = live_bhl_opt.as_ref().map(|h| {
+            (
+                h.budget(),
+                h.erasure_generation(),
+                h.baseline_definitions_snapshot(),
+            )
+        });
         let mut open_writers: BTreeMap<(u32, OcsfVersion, i64), ReparseStreamOut> = BTreeMap::new();
         let mut writer_tick: u64 = 0;
         let mut new_entries: Vec<ManifestSegmentEntry> = Vec::new();
         let mut new_paths: Vec<PathBuf> = Vec::new();
         let mut new_ids: Vec<String> = Vec::new();
+        let mut new_bhl_deltas: Vec<crate::storage::behavior_ledger::SegmentBehaviorDelta> =
+            Vec::new();
         let mut compiled_gdpr_opt: Option<Option<CompiledGdprRules>> = None;
         let mut seg_changed = false;
         let mut read_failed_skip = false;
@@ -18287,7 +18343,10 @@ pub fn reparse_segments_coordinated(
                                  tier: &str,
                                  new_entries: &mut Vec<ManifestSegmentEntry>,
                                  new_paths: &mut Vec<PathBuf>,
-                                 new_ids: &mut Vec<String>|
+                                 new_ids: &mut Vec<String>,
+                                 new_bhl_deltas: &mut Vec<
+                                     crate::storage::behavior_ledger::SegmentBehaviorDelta,
+                                 >|
          -> Result<()> {
             if out.writer.rows() == 0 {
                 return Ok(());
@@ -18307,6 +18366,12 @@ pub fn reparse_segments_coordinated(
                 });
             }
             sync_dir(dir);
+            if let Some(acc) = out.behavior_acc {
+                let d = acc.finish(&out.seg_id);
+                if !d.is_empty() {
+                    new_bhl_deltas.push(d);
+                }
+            }
             new_entries.push(
                 ManifestSegmentEntry::from_meta(&meta, out.file_name, tier)
                     .with_parser_revisions(&revs),
@@ -18325,7 +18390,10 @@ pub fn reparse_segments_coordinated(
                                        writer_tick: &mut u64,
                                        new_entries: &mut Vec<ManifestSegmentEntry>,
                                        new_paths: &mut Vec<PathBuf>,
-                                       new_ids: &mut Vec<String>|
+                                       new_ids: &mut Vec<String>,
+                                       new_bhl_deltas: &mut Vec<
+                                           crate::storage::behavior_ledger::SegmentBehaviorDelta,
+                                       >|
          -> Result<()> {
             if let Some(gdpr) = compiled_gdpr {
                 let _ = gdpr.apply_to_records(seg_tenant, &mut stripe_recs);
@@ -18371,7 +18439,14 @@ pub fn reparse_segments_coordinated(
                 });
                 if needs_roll {
                     if let Some(old) = open_writers.remove(&part_key) {
-                        finish_one_writer(old, &entry.tier, new_entries, new_paths, new_ids)?;
+                        finish_one_writer(
+                            old,
+                            &entry.tier,
+                            new_entries,
+                            new_paths,
+                            new_ids,
+                            new_bhl_deltas,
+                        )?;
                     }
                 }
                 if !open_writers.contains_key(&part_key) {
@@ -18388,6 +18463,7 @@ pub fn reparse_segments_coordinated(
                                     new_entries,
                                     new_paths,
                                     new_ids,
+                                    new_bhl_deltas,
                                 )?;
                             }
                         }
@@ -18423,11 +18499,30 @@ pub fn reparse_segments_coordinated(
                             .with_context(|| {
                                 format!("create reparsed streaming segment {}", tmp_path.display())
                             })?;
+                    // Carbon §3 #4: Historical segment reparse ALWAYS builds behavior deltas with
+                    // `learn_only = true` so re-parsing old logs warms baselines safely without
+                    // EVER emitting duplicate live deviations!
+                    let behavior_acc = bhl_budget_opt
+                        .as_ref()
+                        .filter(|_| {
+                            class_uid != 0
+                                && !crate::storage::writer::is_prevalence_excluded_class(class_uid)
+                        })
+                        .map(|(bhl_budget, bhl_gen, bhl_defs)| {
+                            crate::storage::behavior_ledger::BehaviorDeltaAccumulator::new(
+                                seg_tenant.to_string(),
+                                *bhl_budget,
+                                *bhl_gen,
+                            )
+                            .with_learn_only(true)
+                            .with_baseline_definitions(Arc::clone(bhl_defs))
+                        });
                     *writer_tick = writer_tick.saturating_add(1);
                     open_writers.insert(
                         part_key,
                         ReparseStreamOut {
                             writer,
+                            behavior_acc,
                             tmp_path,
                             final_path,
                             file_name,
@@ -18442,6 +18537,11 @@ pub fn reparse_segments_coordinated(
                 out.last_touch = *writer_tick;
                 out.writer.merge_parser_revisions(batch_revs);
                 for rec in batch {
+                    if let Some(ref mut acc) = out.behavior_acc {
+                        if let Some(root) = rec.payload.as_object() {
+                            acc.observe_record_root(&rec, root);
+                        }
+                    }
                     out.writer.push(rec)?;
                 }
                 while open_writers
@@ -18484,7 +18584,14 @@ pub fn reparse_segments_coordinated(
                         break;
                     };
                     if let Some(old) = open_writers.remove(&largest_filter_key) {
-                        finish_one_writer(old, &entry.tier, new_entries, new_paths, new_ids)?;
+                        finish_one_writer(
+                            old,
+                            &entry.tier,
+                            new_entries,
+                            new_paths,
+                            new_ids,
+                            new_bhl_deltas,
+                        )?;
                     }
                 }
             }
@@ -18842,6 +18949,7 @@ pub fn reparse_segments_coordinated(
                         &mut new_entries,
                         &mut new_paths,
                         &mut new_ids,
+                        &mut new_bhl_deltas,
                     ) {
                         fatal_write_err = Some(err);
                         break;
@@ -18860,6 +18968,7 @@ pub fn reparse_segments_coordinated(
                 &mut new_entries,
                 &mut new_paths,
                 &mut new_ids,
+                &mut new_bhl_deltas,
             ) {
                 fatal_write_err = Some(err);
                 break;
@@ -18916,7 +19025,14 @@ pub fn reparse_segments_coordinated(
 
         let write_res: Result<()> = (|| {
             for (_part_key, out) in open_writers {
-                finish_one_writer(out, &entry.tier, &mut new_entries, &mut new_paths, &mut new_ids)?;
+                finish_one_writer(
+                    out,
+                    &entry.tier,
+                    &mut new_entries,
+                    &mut new_paths,
+                    &mut new_ids,
+                    &mut new_bhl_deltas,
+                )?;
             }
             Ok(())
         })();
@@ -18967,6 +19083,21 @@ pub fn reparse_segments_coordinated(
                     let mut names = HashSet::with_capacity(1);
                     names.insert(entry.file_name.clone());
                     let _ = coordinator.remove_pending_deletes(&names, commit_ts);
+                }
+            }
+            if let Some(ref bhl) = live_bhl_opt {
+                for delta in &new_bhl_deltas {
+                    debug_assert!(
+                        delta.learn_only,
+                        "reparse behavior deltas MUST ALWAYS be learn_only = true"
+                    );
+                    if let Err(err) = bhl.fold_delta(delta) {
+                        tracing::warn!(
+                            segment_id = %delta.segment_id,
+                            error = %err,
+                            "reparse learn-only behavior delta fold failed (non-fatal)"
+                        );
+                    }
                 }
             }
             commit_counts(&mut report, &mut dry_run_matching_rows_scanned);
@@ -19584,6 +19715,7 @@ pub struct LiveIngestHandle {
     entity_dir_publish_state: Arc<Mutex<EntityDirPublishState>>,
     entity_dir_rev_seq: Arc<AtomicU64>,
     entity_dir_erasure_gen: Arc<AtomicU64>,
+    behavior_ledger: Arc<crate::storage::behavior_ledger::BehaviorLedgerHandle>,
     enricher: Option<Arc<IngestEnricher>>,
     recovery: WalRecoveryReport,
     _manifest_lock: ManifestExclusiveLock,
@@ -19901,6 +20033,14 @@ impl LiveIngestHandle {
     /// Reference to the active `ManifestCoordinator`.
     pub fn manifest_coordinator(&self) -> &Arc<ManifestCoordinator> {
         &self.manifest
+    }
+
+    /// Reference to this pipeline's live [`crate::storage::behavior_ledger::BehaviorLedgerHandle`]
+    /// (shared with live segment flushes, GDPR Art. 17 erasure, and `/internal/baseline/*`).
+    pub fn behavior_ledger_handle(
+        &self,
+    ) -> Arc<crate::storage::behavior_ledger::BehaviorLedgerHandle> {
+        Arc::clone(&self.behavior_ledger)
     }
 
     /// Reference to the active `WalWriter`, if WAL durability is enabled.
@@ -20922,6 +21062,135 @@ fn configured_flusher_max_buffered_bytes() -> usize {
     nano_budget::RuntimeResourceBudget::detect().ingest_flusher_buffer_bytes()
 }
 
+/// Materialize single-VM behavioral deviations (`class_uid = 2099`) into atomic `.seg` files and
+/// commit them into `manifest`.
+///
+/// When `source_segment_id` is non-empty, each `(tenant, utc_day, source_segment_id)` bucket uses a
+/// deterministic `dev_<short_src>_<xxh3>` segment ID and skips segments already committed in
+/// `manifest` so crash-recovery `.bhd` replay never duplicates detections across restarts.
+/// Returns `Ok(persisted_count)` iff every bucket was persisted and committed cleanly, or `Err`
+/// summarizing any failed buckets (so callers MUST handle errors and NEVER silently delete folded
+/// `.bhd` deltas before deviations are durably committed!).
+fn persist_single_vm_deviations(
+    dir: &Path,
+    manifest: &ManifestCoordinator,
+    devs: &[crate::storage::behavior_ledger::DeviationRecord],
+) -> Result<usize> {
+    if devs.is_empty() {
+        return Ok(0);
+    }
+    let publish_ms = now_ms();
+    let mut dev_buckets: BTreeMap<(String, i64, Option<String>), Vec<OcsfRecord>> =
+        BTreeMap::new();
+    for dev in devs {
+        let tenant = if dev.tenant_id.trim().is_empty() {
+            DEFAULT_TENANT_ID.to_string()
+        } else {
+            dev.tenant_id.trim().to_string()
+        };
+        let dev_day = dev.event_time_ms.div_euclid(MS_PER_DAY);
+        let src_seg = dev
+            .source_segment_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let bucket = dev_buckets.entry((tenant, dev_day, src_seg)).or_default();
+        let mut ocsf_rec = dev.to_published_ocsf_record(publish_ms);
+        ocsf_rec.strip_internal_tenant_id();
+        bucket.push(ocsf_rec);
+    }
+    let existing_ids: HashSet<String> = manifest
+        .snapshot()
+        .segments
+        .iter()
+        .map(|s| s.segment_id.clone())
+        .collect();
+    let mut persisted_rows = 0usize;
+    let mut errors: Vec<String> = Vec::new();
+    for ((dev_tenant, dev_day, src_seg), dev_recs) in dev_buckets {
+        if dev_recs.is_empty() {
+            continue;
+        }
+        let bucket_rows = dev_recs.len();
+        let dev_seg_id = if let Some(ref src) = src_seg {
+            let mut short_src: String = src
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                .take(24)
+                .collect();
+            if short_src.is_empty() {
+                short_src.push_str("src");
+            }
+            let det_hash = xxh3_64_with_seed(
+                format!("{dev_tenant}\0{dev_day}\0{src}").as_bytes(),
+                0x4445_5653_4547_3230,
+            );
+            let id = format!("dev_{short_src}_{det_hash:016x}");
+            if existing_ids.contains(&id) {
+                continue;
+            }
+            id
+        } else {
+            let dev_seq = SEG_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
+            format!(
+                "live_c{}_d{dev_day}_{}_{dev_seq:04}",
+                crate::storage::behavior_ledger::DEVIATION_CLASS_UID,
+                now_ms()
+            )
+        };
+        let dev_file_name = format!("{dev_seg_id}.seg");
+        let dev_path = dir.join(&dev_file_name);
+        let dev_wcfg = WriterConfig {
+            segment_id: dev_seg_id.clone(),
+            tenant_id: dev_tenant,
+            logical_path: Some(dev_path.to_string_lossy().into_owned()),
+            ..WriterConfig::default()
+        };
+        match SegmentWriter::write_to_vec(dev_recs, dev_wcfg) {
+            Ok((dev_bytes, dev_meta)) => {
+                if let Err(err) = atomic_write_bytes(&dev_path, &dev_bytes) {
+                    tracing::error!(
+                        segment_id = %dev_seg_id,
+                        error = %err,
+                        "failed writing single-VM deviation .seg"
+                    );
+                    errors.push(format!("write {dev_seg_id}: {err}"));
+                } else if let Err(err) = manifest.commit_segment(
+                    ManifestSegmentEntry::from_meta(&dev_meta, dev_file_name, TIER_L0),
+                    None,
+                ) {
+                    let _ = fs::remove_file(&dev_path);
+                    tracing::error!(
+                        segment_id = %dev_seg_id,
+                        error = %err,
+                        "failed committing single-VM deviation .seg"
+                    );
+                    errors.push(format!("commit {dev_seg_id}: {err}"));
+                } else {
+                    persisted_rows = persisted_rows.saturating_add(bucket_rows);
+                }
+            }
+            Err(err) => {
+                tracing::error!(
+                    segment_id = %dev_seg_id,
+                    error = %err,
+                    "failed encoding single-VM deviation .seg"
+                );
+                errors.push(format!("encode {dev_seg_id}: {err}"));
+            }
+        }
+    }
+    if !errors.is_empty() {
+        anyhow::bail!(
+            "failed persisting {} single-VM deviation bucket(s): {}",
+            errors.len(),
+            errors.join("; ")
+        );
+    }
+    Ok(persisted_rows)
+}
+
 /// Complete live NVMe ingest persistence pipeline (WAL + periodic/size rolling L0 flush + atomic
 /// manifest + out-of-band `PrevalenceBuilder` + background L0→L1 compactor).
 pub struct LiveIngestPipeline;
@@ -21093,6 +21362,48 @@ impl LiveIngestPipeline {
         // 2. Open / reconcile atomic manifest (+ manifest.deltas.jsonl) and initialize optional
         //    cold-tier store (complete no-op when `config.cold_tier.provider == ColdTierProvider::None`!).
         let manifest = Arc::new(ManifestCoordinator::open(&config.data_dir)?);
+        let behavior_ledger = Arc::new(
+            crate::storage::behavior_ledger::BehaviorLedgerHandle::open_or_create(
+                &config.data_dir,
+                crate::storage::behavior_ledger::BehaviorLedgerConfig {
+                    budget: crate::sizing::resolved_behavior_ledger_budget(),
+                    ..Default::default()
+                },
+            )?,
+        );
+        manifest.set_gdpr_behavior_ledger(Some(Arc::clone(&behavior_ledger)));
+        let flusher_bhl = Arc::clone(&behavior_ledger);
+        let bhl_last_publish_ms = Arc::new(std::sync::atomic::AtomicI64::new(i64::MIN));
+        let bhl_dirty = Arc::new(AtomicBool::new(false));
+        let flusher_bhl_last_pub = Arc::clone(&bhl_last_publish_ms);
+        let flusher_bhl_dirty = Arc::clone(&bhl_dirty);
+        // Persist any deviations emitted during startup `.bhd` crash-recovery replay BEFORE
+        // committing/deleting the folded `.bhd` deltas (crash-deduplicated by deterministic `dev_*`
+        // segment ID)! Retain & protect `.bhd` files if persistence fails.
+        let replayed_devs = behavior_ledger.take_replayed_deviations();
+        if !replayed_devs.is_empty() {
+            match persist_single_vm_deviations(&config.data_dir, &manifest, &replayed_devs) {
+                Ok(_) => {
+                    behavior_ledger.mark_pending_deviations_persisted();
+                    if let Err(err) = behavior_ledger.publish_local_checkpoint(now_ms()) {
+                        tracing::warn!(
+                            error = %err,
+                            "single-VM behavior ledger post-replay checkpoint publish failed"
+                        );
+                        bhl_dirty.store(true, Ordering::Release);
+                    }
+                }
+                Err(err) => {
+                    tracing::error!(
+                        deviation_count = replayed_devs.len(),
+                        error = %err,
+                        "single-VM failed persisting startup replayed behavioral deviations; retaining pending deviations and preserving .bhd deltas"
+                    );
+                    behavior_ledger.retain_unpersisted_deviations(replayed_devs);
+                    bhl_dirty.store(true, Ordering::Release);
+                }
+            }
+        }
         // Ensure a baseline `manifest.json` exists on disk BEFORE any live L0 `.seg` is written
         // so crash recovery always sees `had_manifest == true` and never adopts uncommitted `.seg`
         // crash artifacts!
@@ -22297,6 +22608,9 @@ impl LiveIngestPipeline {
                     let ed_journal_seq_c = Arc::clone(&flusher_ed_journal_seq);
                     let ed_rev_c = Arc::clone(&flusher_ed_rev_seq);
                     let ed_gen_c = Arc::clone(&flusher_ed_erasure_gen);
+                    let bhl_c = Arc::clone(&flusher_bhl);
+                    let bhl_last_pub_c = Arc::clone(&flusher_bhl_last_pub);
+                    let bhl_dirty_c = Arc::clone(&flusher_bhl_dirty);
                     let spill_dir_c = flusher_spill_dir.clone();
                     let enr_c = flusher_enricher.clone();
                     let parser_registry_c = Arc::clone(&flusher_parser_registry);
@@ -22391,10 +22705,22 @@ impl LiveIngestPipeline {
                         let id_sidecar =
                             build_identity_sidecar_for_records(&seg_id, &tenant_id, &recs);
 
-                        // Encode segment bytes in memory ONCE so transient disk I/O errors can
+                        // Encode segment bytes in memory ONCE alongside BOTH prevalence sidecar
+                        // AND compact `OCSFBHD1` behavior delta so transient disk I/O errors can
                         // retry with bounded exponential backoff WITHOUT losing or cloning `recs`!
-                        let (seg_bytes, meta, sidecar) =
-                            match SegmentWriter::write_to_vec_with_prevalence_sidecar(recs, cfg) {
+                        let all_explicit_replay =
+                            !recs.is_empty() && recs.iter().all(is_explicit_replay);
+                        let bhl_budget = bhl_c.budget();
+                        let bhl_erasure_gen = bhl_c.erasure_generation();
+                        let bhl_defs = bhl_c.baseline_definitions_snapshot();
+                        let (seg_bytes, meta, sidecar, mut bhd_delta) =
+                            match SegmentWriter::write_to_vec_with_sidecars_and_defs(
+                                recs,
+                                cfg,
+                                bhl_budget,
+                                bhl_erasure_gen,
+                                Some(bhl_defs),
+                            ) {
                                 Ok(v) => v,
                                 Err(err) => {
                                     totals_c.flush_error_count.fetch_add(1, Ordering::Relaxed);
@@ -22577,6 +22903,87 @@ impl LiveIngestPipeline {
                                 &dir,
                                 &enr_c,
                             );
+                        }
+
+                        // Fold compact `OCSFBHD1` behavior delta into Single-VM live
+                        // `BehaviorLedgerHandle`, emit & commit `class_uid = 2099` deviation
+                        // `.seg` segments, and rate-limit local `.bhl` + checkpoint publish!
+                        if all_explicit_replay {
+                            bhd_delta.learn_only = true;
+                        }
+                        if class_uid
+                            != crate::storage::writer::PREVALENCE_EXCLUDED_FINDING_CLASS_UID
+                            && class_uid
+                                != crate::storage::behavior_ledger::DEVIATION_CLASS_UID
+                            && !bhd_delta.is_empty()
+                        {
+                            match bhl_c.fold_delta(&bhd_delta) {
+                                Ok(devs) => {
+                                    bhl_dirty_c.store(true, Ordering::Release);
+                                    // Combine any previously failed pending deviations with newly
+                                    // emitted deviations and persist BEFORE committing checkpoint
+                                    // or deleting folded `.bhd` deltas (P1-15)!
+                                    let mut all_devs = bhl_c.take_replayed_deviations();
+                                    all_devs.extend(devs);
+                                    let persist_ok = if !all_devs.is_empty() {
+                                        match persist_single_vm_deviations(
+                                            &dir,
+                                            &manifest_c,
+                                            &all_devs,
+                                        ) {
+                                            Ok(_) => {
+                                                bhl_c.mark_pending_deviations_persisted();
+                                                true
+                                            }
+                                            Err(err) => {
+                                                tracing::error!(
+                                                    segment_id = %seg_id,
+                                                    deviation_count = all_devs.len(),
+                                                    error = %err,
+                                                    "single-VM failed persisting emitted behavioral deviations; deferring checkpoint and preserving .bhd deltas"
+                                                );
+                                                bhl_c.retain_unpersisted_deviations(all_devs);
+                                                false
+                                            }
+                                        }
+                                    } else {
+                                        !bhl_c.has_unpersisted_deviations()
+                                    };
+                                    if persist_ok {
+                                        let ts_now = now_ms();
+                                        let prev_pub = bhl_last_pub_c.load(Ordering::Acquire);
+                                        let interval_ms = prev_publish_interval.as_millis() as i64;
+                                        if (prev_pub == i64::MIN
+                                            || ts_now.saturating_sub(prev_pub) >= interval_ms)
+                                            && bhl_last_pub_c
+                                                .compare_exchange(
+                                                    prev_pub,
+                                                    ts_now,
+                                                    Ordering::AcqRel,
+                                                    Ordering::Acquire,
+                                                )
+                                                .is_ok()
+                                        {
+                                            if let Err(err) = bhl_c.publish_local_checkpoint(ts_now)
+                                            {
+                                                tracing::warn!(
+                                                    error = %err,
+                                                    "single-VM behavior ledger local checkpoint publish failed"
+                                                );
+                                            } else {
+                                                bhl_dirty_c.store(false, Ordering::Release);
+                                            }
+                                        }
+                                    }
+                                }
+                                Err(err) => {
+                                    tracing::error!(
+                                        segment_id = %seg_id,
+                                        error = %err,
+                                        "single-VM behavior ledger fold_delta failed"
+                                    );
+                                }
+                            }
                         }
 
                         // Atomically commit segment (+ prevalence file + WAL batch watermarks) to
@@ -23366,6 +23773,24 @@ impl LiveIngestPipeline {
                     &flusher_enricher,
                 );
 
+                // Persist any dirty behavior ledger observations to `<data_dir>/behavior_ledger.bhl`
+                // and `behavior_ledger.ckpt.zst` before shutdown completes — ONLY when no emitted
+                // deviations failed to persist, so crash-recovery replay can re-emit them on restart!
+                if flusher_bhl_dirty.swap(false, Ordering::AcqRel)
+                    && !flusher_bhl.has_unpersisted_deviations()
+                {
+                    if let Err(err) = flusher_bhl.publish_local_checkpoint(now_ms()) {
+                        tracing::warn!(
+                            error = %err,
+                            "single-VM behavior ledger final shutdown checkpoint failed"
+                        );
+                    }
+                } else if flusher_bhl.has_unpersisted_deviations() {
+                    tracing::warn!(
+                        "skipping single-VM behavior ledger shutdown checkpoint because unpersisted deviations remain; preserving .bhd deltas for restart replay"
+                    );
+                }
+
                 // Acknowledge any `flush_now()` callers that raced with final shutdown drain, then
                 // drop `flush_rx` so any subsequent waiters immediately see `Disconnected`.
                 while let Ok(ack) = flush_rx.try_recv() {
@@ -23470,6 +23895,7 @@ impl LiveIngestPipeline {
             entity_dir_publish_state,
             entity_dir_rev_seq,
             entity_dir_erasure_gen,
+            behavior_ledger,
             enricher: handle_enricher,
             _manifest_lock: manifest_lock,
             recovery,
@@ -36860,5 +37286,295 @@ mod rc17_ws1_compaction_tests {
             !String::from_utf8_lossy(&raw_bytes).contains("victim@acme.test"),
             "rewritten segment must contain zero residual erased PII"
         );
+    }
+
+    #[test]
+    fn review_lane1_single_vm_crash_replay_persists_deviations_and_reparse_is_learn_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path();
+        let now = now_ms();
+
+        // 1. Seed a pending local `.bhd` file on disk (simulating crash BEFORE checkpoint publish!)
+        //    containing a privileged Cloud IAM op that fires a class_uid=2099 deviation on replay.
+        let rec = OcsfRecord {
+            id: crate::types::mint_uuidv8(now, 6003, 1, 1),
+            event_time_ms: now,
+            ingest_time_ms: now,
+            class_uid: 6003,
+            ocsf_version: OcsfVersion::V1_10,
+            source_type_id: 1,
+            source_type: "aws_cloudtrail".into(),
+            payload: serde_json::json!({
+                "class_uid": 6003,
+                "actor": {"user": {"name": "replay-crash-admin"}},
+                "api": {"service": {"name": "iam"}, "operation": "CreateAccessKey"},
+                "src_endpoint": {"ip": "198.51.100.33"}
+            }),
+            wire_bytes: 128,
+            matched_rule_ids: Vec::new(),
+        };
+        let bhd = crate::storage::behavior_ledger::build_behavior_delta_from_records(
+            "crash-seg-1",
+            DEFAULT_TENANT_ID,
+            &[rec],
+            crate::sizing::resolved_behavior_ledger_budget(),
+            0,
+            false,
+        );
+        let bhd_dir = data_dir.join(crate::storage::behavior_ledger::BEHAVIOR_DELTAS_SUBDIR);
+        fs::create_dir_all(&bhd_dir).unwrap();
+        fs::write(
+            bhd_dir.join("0001_crash-seg-1.bhd"),
+            crate::storage::behavior_ledger::encode_behavior_delta_zstd(&bhd).unwrap(),
+        )
+        .unwrap();
+
+        // Boot LiveIngestPipeline: startup replays `.bhd`, persists class_uid=2099 `.seg`, and
+        // publishes checkpoint so replayed deviations are NEVER discarded!
+        let cfg = LiveIngestConfig::new(data_dir);
+        let (_sink, handle) =
+            LiveIngestPipeline::start(cfg.clone(), None, EnrichmentGrant::default()).unwrap();
+        let manifest_after_boot = ManifestCoordinator::open(data_dir).unwrap().snapshot();
+        let dev_segs_1: Vec<_> = manifest_after_boot
+            .segments
+            .iter()
+            .filter(|s| s.class_uid == crate::storage::behavior_ledger::DEVIATION_CLASS_UID)
+            .collect();
+        assert_eq!(
+            dev_segs_1.len(),
+            1,
+            "single-VM crash replay MUST persist emitted deviation .seg instead of discarding it"
+        );
+        let dev_seg_id = dev_segs_1[0].segment_id.clone();
+        handle.shutdown().unwrap();
+
+        // Even if the same `.bhd` were left behind on a second boot, deterministic `dev_*` dedupe
+        // prevents emitting duplicate `class_uid = 2099` segments!
+        let (_sink2, handle2) =
+            LiveIngestPipeline::start(cfg, None, EnrichmentGrant::default()).unwrap();
+        let manifest_after_boot2 = ManifestCoordinator::open(data_dir).unwrap().snapshot();
+        let dev_segs_2: Vec<_> = manifest_after_boot2
+            .segments
+            .iter()
+            .filter(|s| s.class_uid == crate::storage::behavior_ledger::DEVIATION_CLASS_UID)
+            .collect();
+        assert_eq!(dev_segs_2.len(), 1);
+        assert_eq!(dev_segs_2[0].segment_id, dev_seg_id);
+        handle2.shutdown().unwrap();
+
+        // 2. Historical `reparse_segments_coordinated` folds with `learn_only = true`:
+        //    commits a raw unparsed record, reparses into a privileged Cloud IAM event, and
+        //    asserts ZERO duplicate `class_uid = 2099` deviation segments are emitted while
+        //    the reparsed edge IS learned into the ledger!
+        let reparse_dir = tempfile::tempdir().unwrap();
+        let coord = ManifestCoordinator::open(reparse_dir.path()).unwrap();
+        let bhl = Arc::new(
+            crate::storage::behavior_ledger::BehaviorLedgerHandle::open_or_create(
+                reparse_dir.path(),
+                crate::storage::behavior_ledger::BehaviorLedgerConfig::default(),
+            )
+            .unwrap(),
+        );
+        coord.set_gdpr_behavior_ledger(Some(Arc::clone(&bhl)));
+
+        let raw_rec = OcsfRecord {
+            id: crate::types::mint_uuidv8(now, 0, 1, 10),
+            event_time_ms: now,
+            ingest_time_ms: now,
+            class_uid: 0,
+            ocsf_version: OcsfVersion::V1_10,
+            source_type_id: 1,
+            source_type: "aws_cloudtrail".into(),
+            payload: serde_json::json!({
+                "class_uid": 0,
+                "raw_data": serde_json::json!({
+                    "eventVersion": "1.08",
+                    "eventSource": "iam.amazonaws.com",
+                    "eventName": "CreateAccessKey",
+                    "eventTime": "2026-04-01T12:00:00Z",
+                    "sourceIPAddress": "198.51.100.88",
+                    "userIdentity": {"type": "IAMUser", "userName": "reparse-learn-only-admin"}
+                }).to_string()
+            }),
+            wire_bytes: 256,
+            matched_rule_ids: Vec::new(),
+        };
+        let seg_file = "unparsed_reparse_test.seg".to_string();
+        let wcfg = WriterConfig {
+            segment_id: "unparsed_reparse_test".into(),
+            tenant_id: DEFAULT_TENANT_ID.into(),
+            ..WriterConfig::default()
+        };
+        let meta =
+            SegmentWriter::write_to_file(&reparse_dir.path().join(&seg_file), vec![raw_rec], wcfg)
+                .unwrap();
+        coord
+            .commit_segment(ManifestSegmentEntry::from_meta(&meta, seg_file, TIER_L0), None)
+            .unwrap();
+
+        let reg = ParserRegistry::new();
+        let vrl = r#"
+            raw_str = string!(.message)
+            parsed, err = parse_json(raw_str)
+            if err == null && parsed.eventName == "CreateAccessKey" {
+                .class_uid = 6003
+                .category_uid = 6
+                .activity_id = 1
+                .type_uid = 600301
+                .actor.user.name = parsed.userIdentity.userName
+                .api.service.name = "iam"
+                .api.operation = "CreateAccessKey"
+                .src_endpoint.ip = parsed.sourceIPAddress
+                .raw_data = raw_str
+            } else {
+                .class_uid = 0
+                .raw_data = raw_str
+            }
+        "#;
+        reg.hot_swap_parser("aws_cloudtrail", vrl, "1.10.0").unwrap();
+        let rep = reparse_segments_coordinated(
+            &coord,
+            &reg,
+            &ReparseOptions {
+                source_type: Some("aws_cloudtrail".into()),
+                class_uid: Some(0),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(rep.segments_replaced, 1);
+        assert_eq!(rep.rows_reparsed, 1);
+
+        // Zero class_uid=2099 deviations emitted during reparse!
+        let snap = coord.snapshot();
+        assert!(
+            !snap
+                .segments
+                .iter()
+                .any(|s| s.class_uid == crate::storage::behavior_ledger::DEVIATION_CLASS_UID),
+            "reparse_segments_coordinated MUST fold with learn_only=true and emit 0 deviations"
+        );
+        // Verify the reparsed edge was learned into the behavior ledger!
+        bhl.publish_local_checkpoint(now + 1_000).unwrap();
+        let learned = bhl
+            .disk_index()
+            .unwrap()
+            .query_entity_baseline(
+                DEFAULT_TENANT_ID,
+                "reparse-learn-only-admin",
+                &HashSet::new(),
+                100,
+            );
+        assert!(
+            !learned.normal_behaviors.is_empty(),
+            "reparse learn_only fold must still learn baseline edges"
+        );
+    }
+
+    #[test]
+    fn fable_r2_blocker5_deviation_uids_unique_across_buckets_and_flushes_with_publish_ingest_time() {
+        use crate::storage::behavior_ledger::{
+            BehaviorRelation, DeviationRecord, DEVIATION_BASELINE_VERSION, DEVIATION_CLASS_UID,
+        };
+        use crate::storage::reader::SegmentReader;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let manifest = ManifestCoordinator::open(tmp.path()).unwrap();
+
+        let same_event_ts = 1_780_000_000_123i64;
+        let stale_ingest_ts = same_event_ts - 2 * 3_600_000;
+
+        let mk_dev = |tenant: &str, subject: &str, src_seg: Option<&str>| DeviationRecord {
+            tenant_id: tenant.to_string(),
+            event_time_ms: same_event_ts,
+            ingest_time_ms: stale_ingest_ts,
+            relation: BehaviorRelation::CloudPrivilegedOp,
+            subject: subject.to_string(),
+            object: "aws:iam:createaccesskey".to_string(),
+            observed: 1.0,
+            expected: 0.001,
+            peer_expected: 0.001,
+            surprise_bits: 12.0,
+            active_days: 5,
+            coverage: "warming".to_string(),
+            baseline_version: DEVIATION_BASELINE_VERSION,
+            shadow: false,
+            origin_source_type: "aws_cloudtrail".to_string(),
+            parser_quarantined: false,
+            fast_lane_ewma: 0.0,
+            lexical_perplexity_bits: 0.0,
+            privileged_budget_30d: 1,
+            exemplar_event_uids: vec!["ev-1".to_string()],
+            src_ip: Some("198.51.100.9".to_string()),
+            device_hostname: None,
+            source_segment_id: src_seg.map(str::to_string),
+            custom_relation_name: None,
+            custom_family: None,
+            custom_privileged: None,
+            definition_id: None,
+            definition_version: None,
+        };
+
+        let before_pub = now_ms();
+        // Flush 1: same-ms deviations across 3 distinct buckets (tenant-a/seg-1, tenant-b/seg-2,
+        // and tenant-a/no-src-seg).
+        let flush1 = vec![
+            mk_dev("tenant-a", "alice", Some("seg-1")),
+            mk_dev("tenant-b", "bob", Some("seg-2")),
+            mk_dev("tenant-a", "carol", None),
+        ];
+        let written1 = persist_single_vm_deviations(tmp.path(), &manifest, &flush1).unwrap();
+        assert_eq!(written1, 3);
+
+        // Flush 2: sequential flush with the EXACT same event_time_ms across new buckets.
+        let flush2 = vec![
+            mk_dev("tenant-a", "dave", Some("seg-3")),
+            mk_dev("tenant-b", "erin", None),
+        ];
+        let written2 = persist_single_vm_deviations(tmp.path(), &manifest, &flush2).unwrap();
+        assert_eq!(written2, 2);
+        let after_pub = now_ms();
+
+        let snap = manifest.snapshot();
+        let dev_segs: Vec<_> = snap
+            .segments
+            .iter()
+            .filter(|s| s.class_uid == DEVIATION_CLASS_UID)
+            .collect();
+        assert_eq!(dev_segs.len(), 5, "expected 5 distinct deviation bucket segments");
+
+        let mut seen_uids = HashSet::new();
+        let mut seen_ids = HashSet::new();
+        for seg in dev_segs {
+            let path = tmp.path().join(&seg.file_name);
+            let reader = SegmentReader::open_local(&path).unwrap();
+            let recs = read_all_records_from_segment(&reader).unwrap();
+            assert_eq!(recs.len(), 1);
+            let rec = &recs[0];
+            let uid = rec.payload["metadata"]["uid"].as_str().unwrap().to_string();
+            assert!(
+                seen_uids.insert(uid.clone()),
+                "same-ms deviations across buckets/flushes MUST NEVER collide on metadata.uid: {uid}"
+            );
+            assert!(
+                seen_ids.insert(rec.id),
+                "same-ms deviations across buckets/flushes MUST NEVER collide on UUIDv8 id"
+            );
+            assert!(
+                rec.ingest_time_ms >= before_pub && rec.ingest_time_ms <= after_pub,
+                "deviation ingest_time_ms ({}) MUST reflect publish wall-clock [{before_pub}, {after_pub}], not stale {stale_ingest_ts}",
+                rec.ingest_time_ms
+            );
+            assert_eq!(
+                rec.event_time_ms, same_event_ts,
+                "event_time_ms MUST preserve original event time"
+            );
+            assert_eq!(
+                rec.payload["time"].as_i64(),
+                Some(same_event_ts),
+                "OCSF payload.time MUST preserve original event time unchanged"
+            );
+        }
+        assert_eq!(seen_uids.len(), 5);
     }
 }

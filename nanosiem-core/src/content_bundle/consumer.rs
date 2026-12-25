@@ -306,6 +306,7 @@ impl RepositoryApplier {
             channels::Kind::MarketplaceCatalog => "enrichment_marketplace_repos",
             channels::Kind::ModelCatalog
             | channels::Kind::MitreCatalog
+            | channels::Kind::Baselines
             | channels::Kind::Extension => return Ok(0),
         };
         let exists: bool = sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")

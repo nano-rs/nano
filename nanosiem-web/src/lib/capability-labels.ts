@@ -26,4 +26,5 @@ export const CAPABILITY_LABELS: Record<keyof Capabilities, string> = {
   complianceExport: 'Compliance export',
   hunts: 'Hunts',
   storageTiering: 'Storage tiering',
+  continuousBaselines: 'Continuous baselines',
 };

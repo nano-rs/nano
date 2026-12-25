@@ -23,6 +23,11 @@ case "${1:-}" in
         shift
         exec python3 -I -u "$SCRIPT_DIR/nano-convert.py" "$@"
         ;;
+    decommission-clickhouse)
+        shift
+        INSTALL_ROOT="$(cd "$SCRIPT_DIR/.." && pwd -P)"
+        exec env NANO_INSTALL_DIR="$INSTALL_ROOT" bash "$INSTALL_ROOT/install.sh" --decommission-clickhouse "$@"
+        ;;
     feeds)
         shift
         exec "$SCRIPT_DIR/nano-feeds" "$@"
@@ -302,6 +307,9 @@ Usage:
                        (--license-env-file FILE | --license-file LICENSE.json)
                        [--dry-run | --resume] [--probe-ingest] [--install-dir DIR]
   scripts/nano convert --rollback --backup-key-file KEY.pem [--backup BACKUP_DIR]
+  scripts/nano decommission-clickhouse [--yes] [--force] [--remove-volumes | --keep-volumes]
+                      (after a committed ClickHouse -> nano/spool cutover: stops and
+                       removes retired ClickHouse/Vector containers and ClickHouse data volume)
   scripts/nano feeds <status | update [--file FILE]>
   scripts/nano status [--install-dir DIR] [COMPOSE_PS_ARGS...]
                       (shows detected storage engine, version, and container status)

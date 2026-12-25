@@ -245,7 +245,9 @@ pub(crate) fn parse_dataset(raw: Option<&str>) -> Result<Dataset, String> {
                     .to_string(),
             ),
             Some(d) => Ok(d),
-            None => Err(format!("Unknown dataset '{s}'. Expected one of: logs, spans, metrics, risk")),
+            None => Err(format!(
+                "Unknown dataset '{s}'. Expected one of: logs, spans, metrics, risk, deviations"
+            )),
         },
     }
 }
@@ -258,6 +260,7 @@ fn dataset_name(dataset: Dataset) -> &'static str {
         Dataset::Metrics => "metrics",
         Dataset::Risk => "risk",
         Dataset::Signals => "signals",
+        Dataset::Deviations => "deviations",
     }
 }
 
@@ -388,6 +391,7 @@ fn dataset_profile(
 ) -> std::sync::Arc<dyn SchemaProfile> {
     match dataset {
         Dataset::Logs => std::sync::Arc::clone(tenant),
+        Dataset::Deviations => profile_for_id(SchemaId::Deviations),
         Dataset::Spans => profile_for_id(SchemaId::Spans),
         Dataset::Metrics => profile_for_id(SchemaId::Metrics),
         Dataset::Risk => profile_for_id(SchemaId::Risk),

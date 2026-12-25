@@ -1,0 +1,57 @@
+slug: saas_oauth_app_consent_rare
+name: Rare SaaS OAuth application consent
+description: Alerts when users or administrators grant OAuth permissions or consent to previously unseen third-party SaaS applications.
+family: identity
+mode: categorical
+privileged: true
+default_enabled: true
+default_shadow: false
+spec:
+  match:
+    class_uids: [3003, 6003]
+    source_types:
+      - microsoft_365
+      - azure_activity
+      - okta
+      - okta_system_log
+      - okta_system
+      - okta_logs
+      - google_workspace
+      - gws_token
+      - gws_admin
+    where:
+      - field: api.operation
+        op: in
+        values:
+          - Consent to application
+          - Consent to application.
+          - Add OAuth2PermissionGrant
+          - Add OAuth2PermissionGrant.
+          - Add delegated permission grant
+          - Add delegated permission grant.
+          - Add app role assignment to service principal
+          - Add app role assignment to service principal.
+          - app.oauth2.as.consent.grant
+          - app.oauth2.consent.grant
+          - application.oauth2.grant
+          - authorize
+          - oauth_grant
+  subject:
+    fields:
+      - actor.user.name
+      - user.name
+    kind: user
+    normalizer: lower
+  object:
+    fields:
+      - app_name
+      - resources.name
+      - unmapped.oauth_application
+      - unmapped.app_id|unmapped.target_id|unmapped.object_id
+    normalizer: lower
+  thresholds:
+    min_active_days: 0
+    surprise_floor_bits: 6.0
+    fleet_common_damping: false
+  limits:
+    max_edges_per_tenant: 25000

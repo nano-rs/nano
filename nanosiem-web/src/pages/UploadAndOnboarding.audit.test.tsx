@@ -6,7 +6,6 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { MemoryRouter } from 'react-router-dom';
 
 const mocks = vi.hoisted(() => ({
-  uploadHistory: { data: null as unknown, loading: false, error: null as Error | null, refetch: vi.fn() },
   onboardingProgress: {
     data: {
       user_id: 'u1',
@@ -64,7 +63,6 @@ vi.mock('@/hooks/use-capabilities', () => ({
 }));
 vi.mock('@/hooks/use-refetch-on-focus', () => ({ useRefetchOnFocus: () => {} }));
 vi.mock('@/hooks/use-api', () => ({
-  useUploadHistory: () => mocks.uploadHistory,
   useOnboardingProgress: () => mocks.onboardingProgress,
   useOnboardingStatus: () => mocks.onboardingStatus,
   useSystemConfig: () => mocks.systemConfig,
@@ -73,11 +71,9 @@ vi.mock('@/hooks/use-api', () => ({
   useDismissOnboarding: () => ({ mutate: mocks.dismissOnboarding }),
 }));
 
-import { UploadHistory } from '@/components/upload/UploadHistory';
 import { OnboardingWizard } from './OnboardingWizard';
 
 beforeEach(() => {
-  mocks.uploadHistory = { data: null, loading: false, error: null, refetch: vi.fn() };
   mocks.onboardingStatus = {
     data: {
       has_ai_provider: false,
@@ -110,47 +106,7 @@ afterEach(() => {
   cleanup();
 });
 
-describe('UploadHistory & OnboardingWizard audit fixes', () => {
-  it('UploadHistory surfaces error state with Retry and formats dates in UTC without dead Logs filter', () => {
-    mocks.uploadHistory = {
-      data: null,
-      loading: false,
-      error: new Error('history db down'),
-      refetch: vi.fn(),
-    };
-    const { rerender } = render(<UploadHistory />);
-    const err = screen.getByTestId('upload-history-error');
-    expect(err.textContent).toContain('history db down');
-    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
-    expect(mocks.uploadHistory.refetch).toHaveBeenCalledTimes(1);
-
-    mocks.uploadHistory = {
-      data: [
-        {
-          id: 'upl_1',
-          filename: 'assets.csv',
-          file_format: 'csv',
-          file_size: 2048,
-          destination_type: 'lookup',
-          destination_name: 'corp_assets',
-          status: 'completed',
-          records_total: 10,
-          records_success: 10,
-          records_failed: 0,
-          created_at: '2026-12-01T14:30:00Z',
-          completed_at: '2026-12-01T14:30:02Z',
-        },
-      ],
-      loading: false,
-      error: null,
-      refetch: vi.fn(),
-    };
-    rerender(<UploadHistory />);
-    expect(screen.getByText('Date (UTC)')).toBeTruthy();
-    expect(screen.queryByText('All Types')).toBeNull();
-    expect(screen.getByText(/2026/)).toBeTruthy();
-  });
-
+describe('OnboardingWizard audit fixes', () => {
   it('OnboardingWizard completes steps sequentially (no concurrent RMW race) and toasts errors', async () => {
     let inFlight = 0;
     let maxInFlight = 0;

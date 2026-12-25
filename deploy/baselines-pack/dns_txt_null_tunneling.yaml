@@ -1,0 +1,34 @@
+slug: dns_txt_null_tunneling
+name: DNS TXT / NULL tunneling burst
+description: Detects sudden bursts in TXT, NULL, AXFR, or IXFR DNS queries from a host indicative of DNS covert command-and-control or exfiltration.
+family: network
+mode: rate_burst
+privileged: false
+default_enabled: true
+default_shadow: true
+spec:
+  match:
+    class_uids: [4003]
+    where:
+      - field: query.type
+        op: in
+        values: ["TXT", "NULL", "AXFR", "IXFR"]
+  subject:
+    fields:
+      - src_endpoint.hostname
+      - src_endpoint.ip
+      - device.hostname
+    kind: host
+    normalizer: lower
+  object:
+    fields:
+      - query.hostname
+    normalizer: registered_domain
+  thresholds:
+    min_active_days: 3
+    surprise_floor_bits: 6.5
+    burst_multiplier: 5.0
+    burst_floor: 25.0
+    fleet_common_damping: true
+  limits:
+    max_edges_per_tenant: 50000

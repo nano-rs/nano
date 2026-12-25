@@ -186,18 +186,16 @@ pub struct DetectionRule {
     /// Useful for prevalence-based detections that need longer lookback windows
     #[sqlx(default)]
     pub lookback_minutes: Option<i32>,
-    /// Dataset this rule queries: None/"logs" (default UDM/OCSF), "spans", or
-    /// "metrics" (NAN-1561). Mirrors `SearchRequest.dataset`. Spans/metrics
-    /// rules are SCHEDULED-ONLY — the real-time MV path rejects them.
-    ///
-    /// NOTE: a spans/metrics rule that wants risk scoring must set an explicit
-    /// `risk_entity_field` to a column that exists in that dataset (e.g.
-    /// `service_name`); `risk::ScoreCalculator::extract_entity` reads the field
-    /// by name, so no UDM allowlist gates it. With no `risk_entity_field` the
-    /// UDM auto-detection falls back to a default entity that won't exist in
-    /// spans/metrics rows and the rule simply records no risk entity.
+    /// Dataset this rule queries: None/"logs" (default UDM/OCSF), "spans",
+    /// "metrics", "risk", or "deviations" (`nano/spool`-only).
     #[sqlx(default)]
     pub dataset: Option<String>,
+    /// Semantic version of the continuous baseline formulas/canonicalizers
+    /// pinned by a `dataset="deviations"` behavioral rule (`NULL` for
+    /// non-deviations rules; `2.7.3-rc.1`).
+    #[sqlx(default)]
+    #[serde(default)]
+    pub baseline_version: Option<i32>,
     /// Whether auto-tuning is enabled for this rule
     #[sqlx(default)]
     pub auto_tuning_enabled: bool,
@@ -342,9 +340,13 @@ pub struct NewDetectionRule {
     pub risk_modifiers: Option<Vec<RiskModifier>>,
     /// Custom lookback period in minutes for scheduled execution
     pub lookback_minutes: Option<i32>,
-    /// Dataset this rule queries: "logs" (default), "spans", or "metrics".
-    /// Spans/metrics force scheduled mode.
+    /// Dataset this rule queries: "logs" (default), "spans", "metrics", "risk",
+    /// or "deviations" (`nano/spool`-only). Non-logs rules force scheduled mode.
     pub dataset: Option<String>,
+    /// Semantic baseline version pinned for `dataset="deviations"` rules
+    /// (defaults to `BEHAVIOR_BASELINE_VERSION` when omitted on deviations rules).
+    #[serde(default)]
+    pub baseline_version: Option<i32>,
     /// Whether auto-tuning is enabled for this rule
     pub auto_tuning_enabled: Option<bool>,
     /// Minimum confidence threshold for auto-tuning (0.0-1.0)
@@ -429,8 +431,12 @@ pub struct UpdateDetectionRule {
     pub archived: Option<bool>,
     /// Custom lookback period in minutes for scheduled execution
     pub lookback_minutes: Option<i32>,
-    /// Dataset this rule queries: "logs" (default), "spans", or "metrics".
+    /// Dataset this rule queries: "logs" (default), "spans", "metrics", "risk",
+    /// or "deviations".
     pub dataset: Option<String>,
+    /// Semantic baseline version pinned for `dataset="deviations"` rules.
+    #[serde(default)]
+    pub baseline_version: Option<i32>,
     /// Whether auto-tuning is enabled for this rule
     pub auto_tuning_enabled: Option<bool>,
     /// Minimum confidence threshold for auto-tuning (0.0-1.0)
@@ -594,7 +600,11 @@ impl std::fmt::Display for FieldValidationError {
                 write!(f, "playbook_id provided but playbook_selector_mode is not 'specific'")
             }
             FieldValidationError::InvalidDataset(value) => {
-                write!(f, "Invalid dataset '{}' (must be 'logs', 'spans', 'metrics', or 'risk')", value)
+                write!(
+                    f,
+                    "Invalid dataset '{}' (must be 'logs', 'spans', 'metrics', 'risk', or 'deviations')",
+                    value
+                )
             }
             FieldValidationError::AlertCooldownOutOfBounds(minutes) => {
                 write!(
@@ -621,11 +631,12 @@ pub const MAX_LOOKBACK_MINUTES: i32 = 10080;
 /// Valid playbook selector modes (rule → playbook assignment at firing time)
 pub const VALID_PLAYBOOK_SELECTOR_MODES: &[&str] = &["none", "specific", "adaptive"];
 
-/// Valid dataset values for a detection rule (NAN-1561, NAN-1805).
+/// Valid dataset values for a detection rule (NAN-1561, NAN-1805, 2.7.3).
 /// NULL/"logs" = default UDM/OCSF logs; "spans"/"metrics" = OTLP datasets;
-/// "risk" = derived accumulated-entity-risk grain. Non-logs datasets are
+/// "risk" = derived accumulated-entity-risk grain; "deviations" = continuous
+/// baseline behavioral deviations (`nano/spool` only). Non-logs datasets are
 /// scheduled-only.
-pub const VALID_DATASETS: &[&str] = &["logs", "spans", "metrics", "risk"];
+pub const VALID_DATASETS: &[&str] = &["logs", "spans", "metrics", "risk", "deviations"];
 
 /// Maximum per-(rule, entity) alert cooldown: 7 days (NAN-1805) — matches
 /// [`MAX_LOOKBACK_MINUTES`] and stays well inside the 30-day opportunistic
@@ -970,6 +981,7 @@ mod tests {
             source_path: None,
             source_repo_url: None,
             alert_cooldown_minutes: None,
+            baseline_version: None,
         }
     }
 
@@ -1099,6 +1111,7 @@ mod tests {
             );
             let update = UpdateDetectionRule {
                 alert_cooldown_minutes: Some(minutes),
+                baseline_version: None,
                 ..Default::default()
             };
             assert!(matches!(

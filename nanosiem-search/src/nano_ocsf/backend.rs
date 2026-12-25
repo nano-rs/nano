@@ -50,7 +50,8 @@ use nano_spool::storage::{
 };
 use nano_spool::types::{
     decode_uuidv8, normalize_prevalence_hex_hash, CmpOp, FilterExpr, OcsfVersion,
-    PrevalenceDiskLookup, PrevalenceEntityKind, PrevalenceRecord, PrevalenceSnapshot, RbacScope,
+    PrevalenceDiskLookup, PrevalenceEntityKind, PrevalenceRecord, PrevalenceRuntimeSettings,
+    PrevalenceSnapshot, PrevalenceTrackingFlags, RbacScope,
 };
 use nanosiem_core::auth::ScopeSet;
 use nanosiem_core::extensions::AiClient;
@@ -769,7 +770,7 @@ fn count_matching_unavailable_local_segments(
         if !rbac.allows_segment(&e.tenant_id, &e.source_type_ids) {
             continue;
         }
-        if class_uid_set.is_some_and(|cs| !cs.matches(e.class_uid)) {
+        if !class_uid_allowed_for_query(class_uid_set, e.class_uid) {
             continue;
         }
         if !segment_overlaps_window(e.min_event_time_ms, e.max_event_time_ms, start_ms, end_ms) {
@@ -782,6 +783,21 @@ fn count_matching_unavailable_local_segments(
         }
     }
     (matching_q, matching_m)
+}
+
+/// Segment-level class filter enforcing `dataset="logs"` vs `dataset="deviations"` isolation:
+/// when a query specifies no explicit `class_uid_set` (default `logs`), materialized deviation
+/// segments (`class_uid == 2099`) are pruned with zero I/O so default log searches and Tier-A
+/// header-only stats are never polluted by deviations.
+#[inline]
+pub(crate) fn class_uid_allowed_for_query(
+    class_uid_set: Option<&nano_spool::query::npl::ClassUidSet>,
+    seg_class_uid: u32,
+) -> bool {
+    match class_uid_set {
+        Some(set) => set.matches(seg_class_uid),
+        None => seg_class_uid != super::adapter::DEVIATION_CLASS_UID,
+    }
 }
 
 fn count_rbac_excluded_unattributed_segments(
@@ -803,7 +819,7 @@ fn count_rbac_excluded_unattributed_segments(
         if !rbac.allows_tenant(&meta.tenant_id) {
             continue;
         }
-        if class_uid_set.is_some_and(|cs| !cs.matches(meta.class_uid)) {
+        if !class_uid_allowed_for_query(class_uid_set, meta.class_uid) {
             continue;
         }
         if !segment_overlaps_window(meta.min_event_time_ms, meta.max_event_time_ms, start_ms, end_ms)
@@ -832,7 +848,7 @@ fn count_rbac_excluded_unattributed_segments(
             if !tenant_ok {
                 continue;
             }
-            if class_uid_set.is_some_and(|cs| !cs.matches(rec.class_uid)) {
+            if !class_uid_allowed_for_query(class_uid_set, rec.class_uid) {
                 continue;
             }
             if !segment_overlaps_window(rec.min_event_time_ms, rec.max_event_time_ms, start_ms, end_ms)
@@ -861,7 +877,7 @@ fn count_rbac_excluded_unattributed_segments(
         if !tenant_ok {
             continue;
         }
-        if class_uid_set.is_some_and(|cs| !cs.matches(cref.class_uid)) {
+        if !class_uid_allowed_for_query(class_uid_set, cref.class_uid) {
             continue;
         }
         if !segment_overlaps_window(cref.min_event_time_ms, cref.max_event_time_ms, start_ms, end_ms)
@@ -4282,7 +4298,7 @@ impl MultiVmCatalogState {
             .iter()
             .filter(|rec| {
                 rec.allows_rbac(rbac)
-                    && class_uid_set.is_none_or(|set| set.matches(rec.class_uid))
+                    && class_uid_allowed_for_query(class_uid_set, rec.class_uid)
                     && source_type_hint_matches_names(source_type_hint, &rec.source_type_names)
                     && start_ms.is_none_or(|s| rec.max_event_time_ms >= s)
                     && end_ms.is_none_or(|e| rec.min_event_time_ms <= e)
@@ -4396,10 +4412,8 @@ impl MultiVmCatalogState {
             if !rbac.allows_segment(&m.tenant_id, &m.source_type_ids) {
                 continue;
             }
-            if let Some(set) = class_uid_set {
-                if !set.matches(m.class_uid) {
-                    continue;
-                }
+            if !class_uid_allowed_for_query(class_uid_set, m.class_uid) {
+                continue;
             }
             if !source_type_hint_matches_names(source_type_hint, &m.source_type_names) {
                 continue;
@@ -4515,7 +4529,7 @@ impl MultiVmCatalogState {
 
         for rec in catalog_entries.iter() {
             if !(rec.allows_rbac(rbac)
-                && class_uid_set.is_none_or(|set| set.matches(rec.class_uid))
+                && class_uid_allowed_for_query(class_uid_set, rec.class_uid)
                 && source_type_hint_matches_names(source_type_hint, &rec.source_type_names)
                 && start_ms.is_none_or(|s| rec.max_event_time_ms >= s)
                 && end_ms.is_none_or(|e| rec.min_event_time_ms <= e)
@@ -4602,10 +4616,8 @@ impl MultiVmCatalogState {
             if !rbac.allows_segment(&m.tenant_id, &m.source_type_ids) {
                 continue;
             }
-            if let Some(set) = class_uid_set {
-                if !set.matches(m.class_uid) {
-                    continue;
-                }
+            if !class_uid_allowed_for_query(class_uid_set, m.class_uid) {
+                continue;
             }
             if !source_type_hint_matches_names(source_type_hint, &m.source_type_names) {
                 continue;
@@ -4764,8 +4776,9 @@ pub struct NanoOcsfBackend {
     default_cancel_token: Option<Arc<AgentLaneCancelToken>>,
     /// Optional `AiClient` (`AiPipeAgent` / `DeferredAiClient`) wired for `| ai`.
     ai_client: Arc<RwLock<Option<Arc<dyn AiClient>>>>,
-    /// Configured prevalence rarity threshold (`host_count < rarity_threshold`).
-    rarity_threshold: Arc<AtomicU64>,
+    /// Packed runtime prevalence settings (`rarity_threshold` + per-family tracking flags)
+    /// for wait-free atomic snapshots without torn reads across concurrent queries.
+    prevalence_settings: Arc<AtomicU64>,
     /// Configured `values()`/`list()` array cap per group (`SearchQueryLimitsConfig::max_group_array_size`).
     max_group_array_size: Arc<AtomicUsize>,
     /// Configured `mvexpand` expanded row cap (`SearchQueryLimitsConfig::max_mvexpand_rows`).
@@ -5069,7 +5082,13 @@ impl NanoOcsfBackend {
             default_search_lane: SearchLane::Interactive,
             default_cancel_token: None,
             ai_client: Arc::new(RwLock::new(None)),
-            rarity_threshold: Arc::new(AtomicU64::new(DEFAULT_RARITY_THRESHOLD)),
+            prevalence_settings: Arc::new(AtomicU64::new(
+                PrevalenceRuntimeSettings::new(
+                    DEFAULT_RARITY_THRESHOLD as u32,
+                    PrevalenceTrackingFlags::ALL,
+                )
+                .pack(),
+            )),
             max_group_array_size: Arc::new(AtomicUsize::new(
                 super::pipes::DEFAULT_MAX_GROUP_ARRAY_SIZE,
             )),
@@ -5158,20 +5177,105 @@ impl NanoOcsfBackend {
         self.ai_client.read().ok().and_then(|g| g.clone())
     }
 
-    /// Update the configured prevalence rarity threshold (`host_count < rarity_threshold`).
+    /// Atomically update the configured prevalence rarity threshold (`host_count < rarity_threshold`)
+    /// while preserving active tracking toggles, and propagate immediately to both `QueryEngine`s.
     pub fn set_rarity_threshold(&self, threshold: u64) {
-        self.rarity_threshold
-            .store(threshold.max(1), Ordering::Relaxed);
+        let clamped_u32 = u32::try_from(threshold.max(1)).unwrap_or(u32::MAX);
+        let mut cur = self.prevalence_settings.load(Ordering::Acquire);
+        let updated = loop {
+            let mut next = PrevalenceRuntimeSettings::unpack(cur);
+            next.rarity_threshold = clamped_u32;
+            match self.prevalence_settings.compare_exchange_weak(
+                cur,
+                next.pack(),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break next,
+                Err(actual) => cur = actual,
+            }
+        };
+        self.engine.set_prevalence_settings(updated);
+        self.priority0_engine.set_prevalence_settings(updated);
     }
 
-    /// Return the configured prevalence rarity threshold (default `3`).
+    /// Atomically update both `rarity_threshold` and per-family tracking toggles (`hash`, `domain`, `ip`)
+    /// and propagate immediately to both `QueryEngine`s and `pipes.rs` runtime contexts.
+    pub fn set_prevalence_settings(
+        &self,
+        rarity_threshold: u64,
+        enable_hash_tracking: bool,
+        enable_domain_tracking: bool,
+        enable_ip_tracking: bool,
+    ) {
+        let settings = PrevalenceRuntimeSettings::new(
+            u32::try_from(rarity_threshold.max(1)).unwrap_or(u32::MAX),
+            PrevalenceTrackingFlags::new(
+                enable_hash_tracking,
+                enable_domain_tracking,
+                enable_ip_tracking,
+            ),
+        );
+        self.prevalence_settings
+            .store(settings.pack(), Ordering::Release);
+        self.engine.set_prevalence_settings(settings);
+        self.priority0_engine.set_prevalence_settings(settings);
+    }
+
+    /// Atomically update only the per-family prevalence tracking toggles (`hash`, `domain`, `ip`)
+    /// while preserving the active `rarity_threshold`.
+    pub fn set_prevalence_tracking(
+        &self,
+        enable_hash_tracking: bool,
+        enable_domain_tracking: bool,
+        enable_ip_tracking: bool,
+    ) {
+        let flags = PrevalenceTrackingFlags::new(
+            enable_hash_tracking,
+            enable_domain_tracking,
+            enable_ip_tracking,
+        );
+        let mut cur = self.prevalence_settings.load(Ordering::Acquire);
+        let updated = loop {
+            let mut next = PrevalenceRuntimeSettings::unpack(cur);
+            next.tracking = flags;
+            match self.prevalence_settings.compare_exchange_weak(
+                cur,
+                next.pack(),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break next,
+                Err(actual) => cur = actual,
+            }
+        };
+        self.engine.set_prevalence_settings(updated);
+        self.priority0_engine.set_prevalence_settings(updated);
+    }
+
+    /// Return an atomic snapshot of the active runtime prevalence settings.
+    pub fn prevalence_settings(&self) -> PrevalenceRuntimeSettings {
+        PrevalenceRuntimeSettings::unpack(self.prevalence_settings.load(Ordering::Acquire))
+    }
+
+    /// Return the active per-family prevalence tracking toggles (`hash`, `domain`, `ip`).
+    pub fn prevalence_tracking(&self) -> PrevalenceTrackingFlags {
+        self.prevalence_settings().tracking
+    }
+
+    /// Return the configured prevalence rarity threshold (default `5`, overridden on boot from PG).
     pub fn rarity_threshold(&self) -> u64 {
-        self.rarity_threshold.load(Ordering::Relaxed).max(1)
+        (self.prevalence_settings().rarity_threshold as u64).max(1)
     }
 
     #[cfg(test)]
     pub(crate) fn with_engine_result_limit_for_test(mut self, limit: usize) -> Self {
-        self.engine = Arc::new(QueryEngine::new(DuckDbConfig::default()).with_result_limit(limit));
+        let settings = self.prevalence_settings();
+        self.engine = Arc::new(
+            QueryEngine::new(DuckDbConfig::default())
+                .with_result_limit(limit)
+                .with_prevalence_settings(settings),
+        );
         self
     }
 
@@ -5583,10 +5687,7 @@ impl NanoOcsfBackend {
             return InteractiveFastClass::Standard;
         };
         let Ok((without_dataset, resolved_dataset)) =
-            nanosiem_core::search::query_processing::resolve_dataset_selector(
-                &req.query,
-                req.dataset.as_deref(),
-            )
+            super::adapter::resolve_spool_dataset_selector(&req.query, req.dataset.as_deref())
         else {
             return InteractiveFastClass::Standard;
         };
@@ -5879,10 +5980,8 @@ impl NanoOcsfBackend {
             {
                 return false;
             }
-            if let Some(ref cset) = class_uid_set {
-                if !cset.matches(class_uid) {
-                    return false;
-                }
+            if !class_uid_allowed_for_query(class_uid_set.as_ref(), class_uid) {
+                return false;
             }
             if let Some(ref pmf) = pure_meta {
                 if !pmf.matches_class_uid(class_uid) {
@@ -6218,12 +6317,14 @@ impl NanoOcsfBackend {
         } else {
             (None, None)
         };
+        let prev_settings = self.prevalence_settings();
         OwnedPostPipeRuntime {
             ai_client: self.ai_client(),
             runtime_handle: self.runtime_handle(),
             identity_resolver,
             batch_identity_resolver,
-            rarity_threshold: self.rarity_threshold(),
+            rarity_threshold: (prev_settings.rarity_threshold as u64).max(1),
+            prevalence_tracking: prev_settings.tracking,
             sample_seed: None,
             actor_user_id: nanosiem_core::search::request_actor::current_request_actor(),
             iqr_stages: None,
@@ -7188,7 +7289,7 @@ impl NanoOcsfBackend {
         nano_spool::storage::filter_matching_live_segments(&meta_snap.segments, |seg| {
             let m = seg.meta();
             effective_rbac.allows_segment(&m.tenant_id, &m.source_type_ids)
-                && class_uid_set.is_none_or(|set| set.matches(m.class_uid))
+                && class_uid_allowed_for_query(class_uid_set, m.class_uid)
                 && source_type_hint_matches_names(source_type_hint, &m.source_type_names)
                 && start_ms.is_none_or(|s| m.max_event_time_ms >= s)
                 && end_ms.is_none_or(|e| m.min_event_time_ms <= e)
@@ -7307,7 +7408,7 @@ impl NanoOcsfBackend {
             nano_spool::storage::open_matching_live_segments_pred(&meta_snap.segments, |seg| {
                 let m = seg.meta();
                 effective_rbac.allows_segment(&m.tenant_id, &m.source_type_ids)
-                    && class_uid_set.is_none_or(|set| set.matches(m.class_uid))
+                    && class_uid_allowed_for_query(class_uid_set, m.class_uid)
                     && source_type_hint_matches_names(source_type_hint, &m.source_type_names)
                     && start_ms.is_none_or(|s| m.max_event_time_ms >= s)
                     && end_ms.is_none_or(|e| m.min_event_time_ms <= e)
@@ -8464,6 +8565,7 @@ impl NanoOcsfBackend {
             nanosiem_core::query::Dataset::Metrics => "metrics".to_string(),
             nanosiem_core::query::Dataset::Risk => "risk".to_string(),
             nanosiem_core::query::Dataset::Signals => "signals".to_string(),
+            nanosiem_core::query::Dataset::Deviations => "deviations".to_string(),
         });
         let sub_req = SearchRequest {
             query: String::new(),
@@ -9536,7 +9638,17 @@ impl NanoOcsfBackend {
                     .skip(offset)
                     .take(page_limit)
                     .collect();
-                let col_order = if (is_tabular_output || compiled.display_type == DisplayType::Table)
+                let has_explicit_projection = compiled.duckdb_stages.iter().any(|c| {
+                    matches!(c, nanosiem_core::query::Command::Fields { keep: true, .. })
+                        || matches!(
+                            c,
+                            nanosiem_core::query::Command::Table { fields }
+                                if !(fields.len() == 1 && fields[0].name == "*")
+                        )
+                });
+                let col_order = if (is_tabular_output
+                    || compiled.display_type == DisplayType::Table
+                    || has_explicit_projection)
                     && !push_res.columns.is_empty()
                 {
                     Some(push_res.columns)
@@ -10321,9 +10433,10 @@ impl NanoOcsfBackend {
                     );
                 }
 
-                let is_table_projection = compiled.display_type == DisplayType::Table
-                    && plan.stages.iter().any(|s| matches!(s, PipeStage::Table(_)));
-                let col_order = if compiled.display_type == DisplayType::Table
+                let is_table_projection =
+                    plan.stages.iter().any(|s| matches!(s, PipeStage::Table(_)));
+                let col_order = if (compiled.display_type == DisplayType::Table
+                    || is_table_projection)
                     && !col_res.table.columns.is_empty()
                 {
                     Some(super::fields::normalize_ui_column_order(
@@ -12253,9 +12366,10 @@ impl NanoOcsfBackend {
                         );
                     }
 
-                    let is_table_projection = compiled.display_type == DisplayType::Table
-                        && plan.stages.iter().any(|s| matches!(s, PipeStage::Table(_)));
-                    let col_order = if compiled.display_type == DisplayType::Table
+                    let is_table_projection =
+                        plan.stages.iter().any(|s| matches!(s, PipeStage::Table(_)));
+                    let col_order = if (compiled.display_type == DisplayType::Table
+                        || is_table_projection)
                         && !col_res.table.columns.is_empty()
                     {
                         Some(super::fields::normalize_ui_column_order(
@@ -14567,7 +14681,7 @@ impl NanoOcsfBackend {
                     by: Vec::new(),
                 }],
             });
-            let opt_count_class_set = plan_class_uid_set(&opt_count_plan);
+            let opt_count_class_set = plan_class_uid_set_for_logs(&opt_count_plan);
             let pre_open_filter = CiCompiledFilter::compile(&opt_count_plan.scan_filter).ok();
             let pre_open_slice: &[CiCompiledFilter] = pre_open_filter
                 .as_ref()
@@ -15087,7 +15201,7 @@ impl NanoOcsfBackend {
                     show_percent: false,
                 }],
             });
-            let top_class_set = plan_class_uid_set(&top_plan);
+            let top_class_set = plan_class_uid_set_for_logs(&top_plan);
             let pre_open_filter = CiCompiledFilter::compile(&top_plan.scan_filter).ok();
             let pre_open_slice: &[CiCompiledFilter] = pre_open_filter
                 .as_ref()
@@ -15324,6 +15438,7 @@ impl NanoOcsfBackend {
 
             let mut buckets = ScatterPointBuckets::default();
             let mut truncated = false;
+            let tracking = this.prevalence_tracking();
 
             let query_trimmed = query.trim();
             // W10-P2-2: Require `prevalence_snapshot_direct_read_allowed(&scope)` (checks
@@ -15345,6 +15460,9 @@ impl NanoOcsfBackend {
                         let mut any_exceeds = false;
                         let mut total_exact = 0usize;
                         for kind in PrevalenceEntityKind::ALL {
+                            if !tracking.allows_kind(kind) {
+                                continue;
+                            }
                             let lo = idx
                                 .entries
                                 .partition_point(|e| (e.tenant_id.as_ref(), e.kind) < (tenant_id.as_str(), kind));
@@ -15376,6 +15494,9 @@ impl NanoOcsfBackend {
                         let mut targets = [0usize; 8];
                         let mut any_exceeds = false;
                         for kind in PrevalenceEntityKind::ALL {
+                            if !tracking.allows_kind(kind) {
+                                continue;
+                            }
                             let lo = idx
                                 .entries
                                 .partition_point(|e| (e.tenant_id.as_ref(), e.kind) < (single_tid, kind));
@@ -15398,6 +15519,9 @@ impl NanoOcsfBackend {
                     }
                     for &entry_i in &idx.rare_order {
                         let entry = &idx.entries[entry_i];
+                        if !tracking.allows_kind(entry.kind) {
+                            continue;
+                        }
                         if filter_by_tenant
                             && !entry.tenant_id.as_ref().eq_ignore_ascii_case(tenant_id.as_str())
                         {
@@ -15416,7 +15540,11 @@ impl NanoOcsfBackend {
                             if buckets.all_targets_met(targets) {
                                 break;
                             }
-                        } else if buckets.all_full_for_tracked(prev_snap, MAX_PREVALENCE_POINTS_PER_KIND) {
+                        } else if buckets.all_full_for_tracked_with_flags(
+                            prev_snap,
+                            tracking,
+                            MAX_PREVALENCE_POINTS_PER_KIND,
+                        ) {
                             break;
                         }
                     }
@@ -15425,6 +15553,7 @@ impl NanoOcsfBackend {
                         prev_snap,
                         &tenant_id,
                         rarity_threshold,
+                        tracking,
                         &mut buckets,
                     );
                 }
@@ -15440,7 +15569,7 @@ impl NanoOcsfBackend {
                     search: base_filter,
                     stages: vec![PipeStage::Table(artifact_cols), PipeStage::Head(2_000)],
                 });
-                let sample_class_set = plan_class_uid_set(&sample_plan);
+                let sample_class_set = plan_class_uid_set_for_logs(&sample_plan);
                 let pre_open_filter = CiCompiledFilter::compile(&sample_plan.scan_filter).ok();
                 let pre_open_slice: &[CiCompiledFilter] = pre_open_filter
                     .as_ref()
@@ -15551,6 +15680,9 @@ impl NanoOcsfBackend {
                 }
 
                 for (kind, val) in seen {
+                    if !tracking.allows_kind(kind) {
+                        continue;
+                    }
                     if let Some(rec) = prev_snap.lookup_record_for_tenant(&tenant_id, kind, &val) {
                         if !push_prevalence_point_with_threshold(
                             kind,
@@ -15704,9 +15836,13 @@ impl NanoOcsfBackend {
                     }
                 };
 
+            let tracking = this.prevalence_tracking();
             let mut collect_kind = |kind: PrevalenceEntityKind,
                                     items: Vec<String>|
              -> Result<Vec<PrevalenceScatterPoint>, SearchError> {
+                if !tracking.allows_kind(kind) {
+                    return Ok(Vec::new());
+                }
                 let mut points = Vec::with_capacity(items.len());
                 for raw in items {
                     let norm = normalize_prevalence_artifact(kind, &raw);
@@ -15983,6 +16119,7 @@ impl NanoOcsfBackend {
                 };
 
             let state = ready_product_state(prev_snap.built_at_ms, now, window_start);
+            let tracking = this.prevalence_tracking();
             let mut results = Vec::with_capacity(artifacts.len());
             for raw in artifacts {
                 let detected = ArtifactType::detect(&raw);
@@ -16028,6 +16165,9 @@ impl NanoOcsfBackend {
 
                 let mut matched: Option<(PrevalenceEntityKind, PrevalenceRecord)> = None;
                 for (idx_cand, &cand_kind) in candidates.iter().enumerate() {
+                    if !tracking.allows_kind(cand_kind) {
+                        continue;
+                    }
                     let cand_norm = if idx_cand == 0 {
                         Some(primary_norm.clone())
                     } else {
@@ -16949,10 +17089,15 @@ impl ScatterPointBuckets {
             .all(|&kind| self.bucket_len(kind) >= targets[kind.wire_tag() as usize])
     }
 
-    fn all_full_for_tracked(&self, snap: &PrevalenceSnapshot, cap: usize) -> bool {
-        PrevalenceEntityKind::ALL
-            .iter()
-            .all(|&kind| !snap.tracks_kind(kind) || self.bucket_len(kind) >= cap)
+    fn all_full_for_tracked_with_flags(
+        &self,
+        snap: &PrevalenceSnapshot,
+        tracking: PrevalenceTrackingFlags,
+        cap: usize,
+    ) -> bool {
+        PrevalenceEntityKind::ALL.iter().all(|&kind| {
+            !tracking.allows_kind(kind) || !snap.tracks_kind(kind) || self.bucket_len(kind) >= cap
+        })
     }
 
     fn into_scatter_data(
@@ -17022,6 +17167,7 @@ fn select_top_prevalence_scatter_points_bounded<'a>(
     prev_snap: &'a PrevalenceSnapshot,
     tenant_id: &str,
     rarity_threshold: u64,
+    tracking: PrevalenceTrackingFlags,
     buckets: &mut ScatterPointBuckets,
 ) -> bool {
     #[derive(Clone, Copy)]
@@ -17061,6 +17207,9 @@ fn select_top_prevalence_scatter_points_bounded<'a>(
     let mut truncated = false;
 
     let mut consider = |kind: PrevalenceEntityKind, val: &'a str, rec: &'a PrevalenceRecord| {
+        if !tracking.allows_kind(kind) {
+            return;
+        }
         let heap = &mut heaps[kind.wire_tag() as usize];
         let cand = WorstFirst { val, rec };
         if heap.len() < MAX_PREVALENCE_POINTS_PER_KIND {
@@ -17130,6 +17279,13 @@ pub(crate) fn effective_class_uid_set(compiled: &CompiledUiQuery) -> Option<Clas
             None => cand,
         });
     }
+    let is_dev_ds = compiled
+        .dataset
+        .as_deref()
+        .is_some_and(super::adapter::is_deviations_dataset_name);
+    if !is_dev_ds {
+        acc = acc.map(|set| set.without(super::adapter::DEVIATION_CLASS_UID));
+    }
     acc
 }
 
@@ -17145,6 +17301,10 @@ fn plan_class_uid_set(plan: &OptimizedNplPlan) -> Option<ClassUidSet> {
     }
 }
 
+fn plan_class_uid_set_for_logs(plan: &OptimizedNplPlan) -> Option<ClassUidSet> {
+    plan_class_uid_set(plan).map(|set| set.without(super::adapter::DEVIATION_CLASS_UID))
+}
+
 /// Metadata-only counterpart to [`narrow_segments_and_simplify_plan`] over lazy [`LiveSegment`]
 /// handles (zero `.seg` opens).
 fn narrow_live_segments_and_simplify_plan(
@@ -17156,6 +17316,7 @@ fn narrow_live_segments_and_simplify_plan(
 ) -> (Vec<Arc<LiveSegment>>, OptimizedNplPlan) {
     let eff_start = plan.time_range_hint.0.or(start_ms);
     let eff_end = plan.time_range_hint.1.or(end_ms);
+    let eff_class_set = plan_class_uid_set(&plan);
     let active_segs: Vec<Arc<LiveSegment>> = segments
         .iter()
         .filter(|seg| {
@@ -17163,15 +17324,8 @@ fn narrow_live_segments_and_simplify_plan(
             if !rbac.allows_segment(&meta.tenant_id, &meta.source_type_ids) {
                 return false;
             }
-            if let Some(cls) = plan.class_uid_hint {
-                if meta.class_uid != cls {
-                    return false;
-                }
-            }
-            if let Some(ref set) = plan.class_uid_set {
-                if !set.matches(meta.class_uid) {
-                    return false;
-                }
+            if !class_uid_allowed_for_query(eff_class_set.as_ref(), meta.class_uid) {
+                return false;
             }
             if !source_type_hint_matches_names(
                 plan.source_type_hint.as_deref(),
@@ -17222,6 +17376,7 @@ fn narrow_segments_and_simplify_plan(
 ) -> (Vec<Arc<SegmentReader>>, OptimizedNplPlan) {
     let eff_start = plan.time_range_hint.0.or(start_ms);
     let eff_end = plan.time_range_hint.1.or(end_ms);
+    let eff_class_set = plan_class_uid_set(&plan);
     let active_segs: Vec<Arc<SegmentReader>> = segments
         .iter()
         .filter(|seg| {
@@ -17229,15 +17384,8 @@ fn narrow_segments_and_simplify_plan(
             if !rbac.allows_segment(&meta.tenant_id, &meta.source_type_ids) {
                 return false;
             }
-            if let Some(cls) = plan.class_uid_hint {
-                if meta.class_uid != cls {
-                    return false;
-                }
-            }
-            if let Some(ref set) = plan.class_uid_set {
-                if !set.matches(meta.class_uid) {
-                    return false;
-                }
+            if !class_uid_allowed_for_query(eff_class_set.as_ref(), meta.class_uid) {
+                return false;
             }
             if !source_type_hint_matches_names(
                 plan.source_type_hint.as_deref(),
@@ -17383,6 +17531,52 @@ impl NanoOcsfBackend {
                 )?;
                 Ok(resp.results)
             }
+            "deviations" => {
+                let now_ms = Utc::now().timestamp_millis();
+                let (parsed, parsed_start, parsed_end, _, meta) =
+                    preprocess_and_parse_query(query, Some("deviations"), now_ms)
+                        .map_err(SearchError::ParseError)?;
+                // Strip pipe stages so sidebar field inventory/stats/values reflect the base filter.
+                let mut cur = &parsed;
+                while let nanosiem_core::Query::Piped { source, .. } = cur {
+                    cur = source;
+                }
+                let base_only = cur.clone();
+                let req = SearchRequest {
+                    query: query.to_string(),
+                    time_range: time_range.clone(),
+                    limit: Some(MAX_RAW_LIMIT),
+                    offset: Some(0),
+                    include_sql: Some(false),
+                    skip_histogram: true,
+                    skip_field_stats: true,
+                    use_cache: false,
+                    table_view: false,
+                    request_id: None,
+                    async_mode: false,
+                    priority: None,
+                    dataset: Some("deviations".to_string()),
+                };
+                let eff_start = parsed_start.unwrap_or(start_ms);
+                let eff_end = parsed_end.unwrap_or(end_ms);
+                let resp = self.execute_parsed_search_sync_with_lane(
+                    &req,
+                    &base_only,
+                    Some(eff_start),
+                    Some(eff_end),
+                    now_ms,
+                    Some("deviations".to_string()),
+                    meta,
+                    scope,
+                    0,
+                    None,
+                    eff_tenant,
+                    SearchLane::Interactive,
+                    None,
+                    None,
+                )?;
+                Ok(resp.results)
+            }
             _ => Ok(Vec::new()),
         }
     }
@@ -17409,6 +17603,7 @@ fn resolve_field_endpoint_dataset(
     {
         Some("signals") => "signals".to_string(),
         Some("risk") => "risk".to_string(),
+        Some("deviations" | "deviation") => "deviations".to_string(),
         Some("spans" | "span" | "traces" | "trace") => "spans".to_string(),
         Some("metrics" | "metric") => "metrics".to_string(),
         _ => "logs".to_string(),
@@ -17828,6 +18023,29 @@ fn compile_with_runtime_post_stages(
 // Core SearchService ExternalSearchExecutor Bridge (NAN-6084 Deliverable 1)
 // ============================================================================
 
+/// Capability guard for the `nano/spool`-native `deviations` dataset (`class_uid = 2099`).
+///
+/// Strictly `nano/spool`-only per architecture decision: returns `true` when [`SearchService`] is
+/// backed by a `nano/spool` external executor and `false` on legacy ClickHouse installs.
+pub trait SearchServiceDeviationsExt {
+    fn supports_deviations_dataset(&self) -> bool;
+}
+
+impl SearchServiceDeviationsExt for nanosiem_core::SearchService {
+    #[inline]
+    fn supports_deviations_dataset(&self) -> bool {
+        self.has_external_executor()
+    }
+}
+
+impl NanoOcsfBackend {
+    /// `nano/spool` natively serves `dataset="deviations"` (`class_uid = 2099` `.seg` segments).
+    #[inline]
+    pub fn supports_deviations_dataset(&self) -> bool {
+        true
+    }
+}
+
 /// Pluggable [`ExternalSearchExecutor`] routing `nanosiem_core::SearchService`
 /// directly into an in-process [`NanoOcsfBackend`] with zero ClickHouse calls.
 pub struct NanoOcsfCoreSearchExecutor {
@@ -17836,6 +18054,12 @@ pub struct NanoOcsfCoreSearchExecutor {
 }
 
 impl NanoOcsfCoreSearchExecutor {
+    /// `nano/spool` executor natively supports `dataset="deviations"`.
+    #[inline]
+    pub fn supports_deviations_dataset(&self) -> bool {
+        true
+    }
+
     pub fn new(backend: Arc<NanoOcsfBackend>) -> Self {
         let quota = AgentLaneQuota::custom(16, 6_000, 10_000, 60, 1024);
         Self {
@@ -30245,8 +30469,13 @@ mod ws3_multivm_cold_tier_tests {
             );
         }
         let mut buckets = ScatterPointBuckets::default();
-        let truncated =
-            select_top_prevalence_scatter_points_bounded(&snap, "default", 3, &mut buckets);
+        let truncated = select_top_prevalence_scatter_points_bounded(
+            &snap,
+            "default",
+            3,
+            PrevalenceTrackingFlags::ALL,
+            &mut buckets,
+        );
         let ip = buckets.ip_points;
         assert!(truncated, "350 IPs into cap=200 must report truncated=true");
         assert_eq!(ip.len(), MAX_PREVALENCE_POINTS_PER_KIND);
@@ -37227,5 +37456,223 @@ mod ws3_multivm_cold_tier_tests {
             resp_globex.total_count, 0,
             "foreign tenant 'globex' MUST NOT see Multi-VM hot 'Acme' segment"
         );
+    }
+
+    #[tokio::test]
+    async fn fields_projection_omits_placeholder_envelope_columns_and_preserves_requested_timestamp()
+    {
+        use nano_spool::ingest::deterministic_source_type_id;
+        use nano_spool::storage::{
+            write_segment_atomic_with_sidecar, LiveOcsfStore, ManifestCoordinator,
+            ManifestSegmentEntry, WriterConfig, TIER_L0,
+        };
+        use nano_spool::types::{mint_uuidv8, OcsfRecord, OcsfVersion};
+
+        let dir = Ws3TestDir::new("fields_projection_no_envelope_placeholders");
+        let coord = ManifestCoordinator::open(dir.path()).unwrap();
+        let now = Utc::now();
+        let event_ms = (now - chrono::Duration::seconds(30)).timestamp_millis();
+        let stid = deterministic_source_type_id("windows_sysmon");
+        let rec = OcsfRecord {
+            id: mint_uuidv8(event_ms, 1007, 0, 777),
+            event_time_ms: event_ms,
+            ingest_time_ms: event_ms,
+            class_uid: 1007,
+            ocsf_version: OcsfVersion::V1_10,
+            source_type_id: stid,
+            source_type: "windows_sysmon".to_string(),
+            payload: serde_json::json!({
+                "class_uid": 1007,
+                "action": "Allowed",
+                "risk_level": "High",
+                "raw_data": "raw-event-payload",
+                "device": { "hostname": "wkstn-fields-01" },
+                "metadata": { "log_source": "windows_sysmon" }
+            }),
+            wire_bytes: 160,
+            matched_rule_ids: Vec::new(),
+        };
+        let (meta, _) = write_segment_atomic_with_sidecar(
+            dir.path().join("seg_fields_proj.seg"),
+            vec![rec],
+            WriterConfig {
+                segment_id: "seg_fields_proj".into(),
+                tenant_id: "default".into(),
+                ..WriterConfig::default()
+            },
+        )
+        .unwrap();
+        coord
+            .commit_segment(
+                ManifestSegmentEntry::from_meta(&meta, "seg_fields_proj.seg".into(), TIER_L0),
+                None,
+            )
+            .unwrap();
+
+        let live = Arc::new(LiveOcsfStore::open(dir.path()).unwrap());
+        let scratch_dir = resolve_scratch_dir(dir.path());
+        let backend = Arc::new(NanoOcsfBackend::from_store_internal(live, scratch_dir, None));
+        let tr = TimeRangeInput::new(
+            now - chrono::Duration::hours(1),
+            now + chrono::Duration::minutes(1),
+        );
+        let scope = ScopeSet::unrestricted();
+        let make_req = |query: &str| SearchRequest {
+            query: query.to_string(),
+            time_range: tr.clone(),
+            limit: Some(10),
+            offset: Some(0),
+            include_sql: Some(false),
+            skip_histogram: true,
+            skip_field_stats: true,
+            use_cache: false,
+            table_view: false,
+            request_id: None,
+            async_mode: false,
+            priority: None,
+            dataset: Some("logs".to_string()),
+        };
+
+        // 1. `| head 1 | fields action, risk_level` MUST return ONLY `action` and `risk_level`
+        //    with ZERO placeholder envelope columns (`class_uid`, `timestamp`, `id`, `source_type`).
+        let resp_keep = backend
+            .execute_search(&make_req("* | head 1 | fields action, risk_level"), &scope)
+            .await
+            .unwrap();
+        assert_eq!(resp_keep.results.len(), 1);
+        let row_keep = resp_keep.results[0].as_object().unwrap();
+        assert_eq!(
+            row_keep.len(),
+            2,
+            "| head 1 | fields action, risk_level must not inject envelope placeholders: {row_keep:?}"
+        );
+        assert_eq!(row_keep.get("action").and_then(Value::as_str), Some("Allowed"));
+        assert_eq!(row_keep.get("risk_level").and_then(Value::as_str), Some("High"));
+        assert!(!row_keep.contains_key("class_uid"));
+        assert!(!row_keep.contains_key("timestamp"));
+        assert!(!row_keep.contains_key("id"));
+        assert!(!row_keep.contains_key("source_type"));
+        assert_eq!(
+            resp_keep.column_order.as_deref(),
+            Some(&["action".to_string(), "risk_level".to_string()][..])
+        );
+
+        // 2. Companion: `| fields timestamp, action` MUST return RFC3339 `timestamp` + `action`
+        //    only, without injecting absent `class_uid` / `id` / `source_type` placeholders.
+        let resp_ts = backend
+            .execute_search(&make_req("* | fields timestamp, action"), &scope)
+            .await
+            .unwrap();
+        assert_eq!(resp_ts.results.len(), 1);
+        let row_ts = resp_ts.results[0].as_object().unwrap();
+        assert_eq!(
+            row_ts.len(),
+            2,
+            "| fields timestamp, action must return only timestamp and action: {row_ts:?}"
+        );
+        assert_eq!(
+            row_ts.get("timestamp").and_then(Value::as_str),
+            Some(crate::nano_ocsf::fields::format_epoch_ms_rfc3339(event_ms).as_str())
+        );
+        assert_eq!(row_ts.get("action").and_then(Value::as_str), Some("Allowed"));
+        assert!(!row_ts.contains_key("event_time_ms"));
+        assert!(!row_ts.contains_key("class_uid"));
+        assert!(!row_ts.contains_key("id"));
+        assert!(!row_ts.contains_key("source_type"));
+        assert_eq!(
+            resp_ts.column_order.as_deref(),
+            Some(&["timestamp".to_string(), "action".to_string()][..])
+        );
+
+        // 3. DuckDB pushdown path (`| tail 1 | fields action, risk_level` and `| tail 1 | fields timestamp, action`)
+        //    MUST behave identically with zero envelope placeholders.
+        let resp_tail_keep = backend
+            .execute_search(&make_req("* | tail 1 | fields action, risk_level"), &scope)
+            .await
+            .unwrap();
+        assert_eq!(resp_tail_keep.results.len(), 1);
+        let row_tail = resp_tail_keep.results[0].as_object().unwrap();
+        assert_eq!(
+            row_tail.len(),
+            2,
+            "| tail 1 | fields action, risk_level must not inject envelope placeholders: {row_tail:?}"
+        );
+        assert_eq!(row_tail.get("action").and_then(Value::as_str), Some("Allowed"));
+        assert_eq!(row_tail.get("risk_level").and_then(Value::as_str), Some("High"));
+
+        let resp_tail_ts = backend
+            .execute_search(&make_req("* | tail 1 | fields timestamp, action"), &scope)
+            .await
+            .unwrap();
+        assert_eq!(resp_tail_ts.results.len(), 1);
+        let row_tail_ts = resp_tail_ts.results[0].as_object().unwrap();
+        assert_eq!(
+            row_tail_ts.len(),
+            2,
+            "| tail 1 | fields timestamp, action must return only timestamp and action: {row_tail_ts:?}"
+        );
+        assert_eq!(
+            row_tail_ts.get("timestamp").and_then(Value::as_str),
+            Some(crate::nano_ocsf::fields::format_epoch_ms_rfc3339(event_ms).as_str())
+        );
+        assert_eq!(row_tail_ts.get("action").and_then(Value::as_str), Some("Allowed"));
+
+        // 4. Drop mode (`| fields - risk_level`) and unprojected (`| head 1`) keep full event envelope.
+        let resp_raw = backend
+            .execute_search(&make_req("* | head 1"), &scope)
+            .await
+            .unwrap();
+        assert_eq!(resp_raw.results.len(), 1);
+        let row_raw = resp_raw.results[0].as_object().unwrap();
+        assert_eq!(row_raw.get("risk_level").and_then(Value::as_str), Some("High"));
+        assert_eq!(row_raw.get("action").and_then(Value::as_str), Some("Allowed"));
+        assert_eq!(
+            row_raw.get("device.hostname").and_then(Value::as_str),
+            Some("wkstn-fields-01")
+        );
+        assert_eq!(row_raw.get("class_uid").and_then(Value::as_i64), Some(1007));
+        assert_eq!(
+            row_raw.get("source_type").and_then(Value::as_str),
+            Some("windows_sysmon")
+        );
+        assert_eq!(
+            row_raw.get("timestamp").and_then(Value::as_str),
+            Some(crate::nano_ocsf::fields::format_epoch_ms_rfc3339(event_ms).as_str())
+        );
+        assert!(!row_raw
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .is_empty());
+
+        let resp_drop = backend
+            .execute_search(&make_req("* | head 1 | fields - risk_level"), &scope)
+            .await
+            .unwrap();
+        assert_eq!(resp_drop.results.len(), 1);
+        let row_drop = resp_drop.results[0].as_object().unwrap();
+        assert!(
+            !row_drop.contains_key("risk_level"),
+            "drop mode must remove risk_level: {row_drop:?}"
+        );
+        assert_eq!(row_drop.get("action").and_then(Value::as_str), Some("Allowed"));
+        assert_eq!(
+            row_drop.get("device.hostname").and_then(Value::as_str),
+            Some("wkstn-fields-01")
+        );
+        assert_eq!(row_drop.get("class_uid").and_then(Value::as_i64), Some(1007));
+        assert_eq!(
+            row_drop.get("source_type").and_then(Value::as_str),
+            Some("windows_sysmon")
+        );
+        assert_eq!(
+            row_drop.get("timestamp").and_then(Value::as_str),
+            Some(crate::nano_ocsf::fields::format_epoch_ms_rfc3339(event_ms).as_str())
+        );
+        assert!(!row_drop
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .is_empty());
     }
 }

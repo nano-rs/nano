@@ -182,6 +182,27 @@ const SELECTED_FIELDS_BY_DATASET: Record<string, Set<string>> = {
     'rule_name', 'rule_id', 'severity', 'entity_value', 'entity_type',
     'risk_score', 'class_uid', 'metadata.log_source', 'timestamp',
   ]),
+  deviations: new Set([
+    'deviation.subject',
+    'deviation.subject_kind',
+    'deviation.relation',
+    'deviation.object',
+    'deviation.family',
+    'deviation.surprise_bits',
+    'deviation.observed',
+    'deviation.expected',
+    'deviation.peer_expected',
+    'deviation.active_days',
+    'deviation.coverage',
+    'deviation.privileged',
+    'deviation.shadow',
+    'deviation.origin_source_type',
+    'deviation.definition_id',
+    'deviation.definition_version',
+    'deviation.baseline_version',
+    'metadata.log_source',
+    'timestamp',
+  ]),
 };
 
 // NAN-1427: pinned columns always included in the reduced field-stats request
@@ -295,9 +316,10 @@ export function FieldsPanel({
     staleTime: Infinity,
     gcTime: Infinity,
   });
+  const normalizedDataset = dataset === 'deviation' ? 'deviations' : dataset;
   const selectedFieldSet =
-    dataset && dataset !== 'logs' && SELECTED_FIELDS_BY_DATASET[dataset]
-      ? SELECTED_FIELDS_BY_DATASET[dataset]
+    normalizedDataset && normalizedDataset !== 'logs' && SELECTED_FIELDS_BY_DATASET[normalizedDataset]
+      ? SELECTED_FIELDS_BY_DATASET[normalizedDataset]
       : schemaFields?.schema === 'udm'
         ? SELECTED_FIELDS_UDM
         : SELECTED_FIELDS_OCSF;
@@ -795,7 +817,9 @@ export function FieldsPanel({
                                       <span className="text-str whitespace-nowrap overflow-hidden text-ellipsis" title={valueInfo.value}>
                                         {valueInfo.value}
                                       </span>
-                                      {(stat.field === 'source_type' || stat.field === 'sourcetype') &&
+                                      {(stat.field === 'source_type' ||
+                                        stat.field === 'sourcetype' ||
+                                        stat.field === 'deviation.origin_source_type') &&
                                         restrictedSourceTypes.has(valueInfo.value) && (
                                           <span
                                             className="shrink-0 inline-flex items-center gap-0.5 h-[13px] px-1 rounded-[3px] bg-amber-500/12 text-amber-500 text-[8.5px] uppercase tracking-wider"

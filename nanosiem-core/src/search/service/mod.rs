@@ -242,14 +242,14 @@ pub fn touches_signals_dataset_parsed(
 ) -> bool {
     use crate::query::Dataset;
     let explicit = dataset.map(str::trim).filter(|d| !d.is_empty());
-    if explicit.map(Dataset::from_selector) == Some(Dataset::Signals) {
+    if explicit.and_then(|d| Dataset::from_selector(d).ok()) == Some(Dataset::Signals) {
         return true;
     }
     if explicit.is_none() {
         if let Ok((_, Some(d))) =
             crate::search::query_processing::resolve_dataset_selector(raw_query, None)
         {
-            if Dataset::from_selector(&d) == Dataset::Signals {
+            if Dataset::from_selector(&d).ok() == Some(Dataset::Signals) {
                 return true;
             }
         }
@@ -331,7 +331,7 @@ pub const SIGNALS_FORBIDDEN: &str =
     "Searching dataset=signals (detections that fired) requires the detections:view permission";
 
 pub(super) fn touches_risk_dataset(dataset: Option<&str>, raw_query: &str) -> bool {
-    crate::query::Dataset::from_selector(dataset.unwrap_or("logs")) == crate::query::Dataset::Risk
+    crate::query::Dataset::parse_optional(dataset).ok() == Some(crate::query::Dataset::Risk)
         || raw_query.to_ascii_lowercase().contains("dataset=risk")
 }
 
@@ -1172,7 +1172,7 @@ impl SearchService {
     /// `DISTRIBUTED_TABLE_SET`) rather than being hardcoded here.
     fn logs_table_key(profile: &dyn crate::schema::SchemaProfile) -> &'static str {
         match profile.id() {
-            crate::schema::SchemaId::Ocsf => "ocsf_logs",
+            crate::schema::SchemaId::Ocsf | crate::schema::SchemaId::Deviations => "ocsf_logs",
             crate::schema::SchemaId::Udm
             | crate::schema::SchemaId::Spans
             | crate::schema::SchemaId::Metrics
@@ -1190,7 +1190,7 @@ impl SearchService {
     /// Vector's transitional dual-write and break raw/agg parity.
     fn dimension_agg_table_key(profile: &dyn crate::schema::SchemaProfile) -> &'static str {
         match profile.id() {
-            crate::schema::SchemaId::Ocsf => "ocsf_entity_dimension_day_agg",
+            crate::schema::SchemaId::Ocsf | crate::schema::SchemaId::Deviations => "ocsf_entity_dimension_day_agg",
             crate::schema::SchemaId::Udm
             | crate::schema::SchemaId::Spans
             | crate::schema::SchemaId::Metrics
@@ -1205,7 +1205,7 @@ impl SearchService {
     /// baseline agg's backfill-extension gate to check pre-activation days.
     fn dimension_agg_lane(profile: &dyn crate::schema::SchemaProfile) -> &'static str {
         match profile.id() {
-            crate::schema::SchemaId::Ocsf => "ocsf",
+            crate::schema::SchemaId::Ocsf | crate::schema::SchemaId::Deviations => "ocsf",
             crate::schema::SchemaId::Udm
             | crate::schema::SchemaId::Spans
             | crate::schema::SchemaId::Metrics
@@ -1225,7 +1225,7 @@ impl SearchService {
         &self,
         dataset: Option<&str>,
     ) -> std::sync::Arc<dyn crate::schema::SchemaProfile> {
-        match crate::query::Dataset::from_selector(dataset.unwrap_or("logs")) {
+        match crate::query::Dataset::parse_optional(dataset).unwrap_or(crate::query::Dataset::Logs) {
             crate::query::Dataset::Spans => {
                 crate::schema::profile_for_id(crate::schema::SchemaId::Spans)
             }
@@ -1240,7 +1240,12 @@ impl SearchService {
             crate::query::Dataset::Signals => {
                 crate::schema::profile_for_id(crate::schema::SchemaId::Signals)
             }
-            crate::query::Dataset::Logs => self.active_profile.clone(),
+            crate::query::Dataset::Deviations => {
+                crate::schema::profile_for_id(crate::schema::SchemaId::Deviations)
+            }
+            crate::query::Dataset::Logs => {
+                self.active_profile.clone()
+            }
         }
     }
 
@@ -1261,7 +1266,7 @@ impl SearchService {
         raw_query: &str,
         scope: &crate::auth::ScopeSet,
     ) -> ClickHouseSqlGenerator {
-        let ds = crate::query::Dataset::from_selector(dataset.unwrap_or("logs"));
+        let ds = crate::query::Dataset::parse_optional(dataset).unwrap_or(crate::query::Dataset::Logs);
         // NAN-2009 (F20/F21): carry the caller's source-scope deny-set so the
         // resolve_identity ASOF join to identity_observations (reached via the
         // explain and field-values paths, which build their generator here)
@@ -1285,14 +1290,15 @@ impl SearchService {
     /// are guaranteed to exist on the table); logs keep the curated high-value UDM
     /// subset. Associated fn (no `self`) — depends only on the selector.
     fn field_stats_fallback_columns(dataset: Option<&str>) -> Vec<String> {
-        let ds = crate::query::Dataset::from_selector(dataset.unwrap_or("logs"));
+        let ds = crate::query::Dataset::parse_optional(dataset).unwrap_or(crate::query::Dataset::Logs);
         match ds {
             crate::query::Dataset::Spans
             | crate::query::Dataset::Metrics
             // NAN-1798 P2: the risk dataset's columns ARE its derived
             // projection — the guaranteed-correct inventory.
             | crate::query::Dataset::Risk
-            | crate::query::Dataset::Signals => {
+            | crate::query::Dataset::Signals
+            | crate::query::Dataset::Deviations => {
                 ds.columns().iter().map(|c| c.to_string()).collect()
             }
             crate::query::Dataset::Logs => [
@@ -1546,6 +1552,15 @@ impl SearchService {
     /// Whether an external search executor is attached to this `SearchService`.
     pub fn has_external_executor(&self) -> bool {
         self.external_executor.is_some()
+    }
+
+    /// Whether the active storage engine supports continuous behavioral
+    /// baselines and the `dataset="deviations"` (`class_uid = 2099`) dataset.
+    ///
+    /// Strictly `nano/spool`-only (`true` iff an external executor is attached;
+    /// `false` on legacy ClickHouse deployments).
+    pub fn supports_deviations_dataset(&self) -> bool {
+        self.has_external_executor()
     }
 
     /// Resolve native window source-type provenance from an attached segment-indexed

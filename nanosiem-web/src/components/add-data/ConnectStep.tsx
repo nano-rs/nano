@@ -9,18 +9,18 @@ export type ConnectStepState = 'active' | 'done' | 'locked' | 'warn' | 'error';
 
 const MARK_TONE: Record<ConnectStepState, string> = {
   active: 'border-primary/60 text-primary',
-  done: 'border-emerald-500/60 text-emerald-500',
+  done: 'border-success/60 text-success',
   locked: 'border-border text-muted-foreground/60',
-  warn: 'border-amber-500/60 text-amber-500',
-  error: 'border-red-500/60 text-red-500',
+  warn: 'border-warning/60 text-warning',
+  error: 'border-destructive/60 text-destructive',
 };
 
 const STATUS_TONE: Record<ConnectStepState, string> = {
   active: 'text-foreground/80',
-  done: 'text-emerald-500',
+  done: 'text-success',
   locked: 'text-muted-foreground/60',
-  warn: 'text-amber-500',
-  error: 'text-red-500',
+  warn: 'text-warning',
+  error: 'text-destructive',
 };
 
 /** One numbered row of the Connect sequence: credential → send → first events. */

@@ -1,0 +1,214 @@
+{
+  "schema_version": "2.7.3-rc.1",
+  "calibrated_at_utc": "2026-12-23T03:56:34Z",
+  "corpus": {
+    "name": "enterprise-30d-standard-seed273",
+    "seed": 273,
+    "days": 30,
+    "total_events": 26861,
+    "attack_scenarios": 30,
+    "benign_lookalikes": 8,
+    "fingerprint_sha256_16": "ff57537040f62052"
+  },
+  "defaults": {
+    "alpha": 3.0,
+    "beta": 10.0,
+    "M_max": 25.0,
+    "ewma_z_threshold": 4.5,
+    "mad_iqr_floor": 2.5,
+    "surprise_floor_bits": 8.0,
+    "min_episode_score": 9.0,
+    "top_k_per_day": 20,
+    "max_slots_per_subject": 2,
+    "reserved_priv_slots": 5,
+    "peer_min_days": 10,
+    "parser_quarantine_hours": 6,
+    "route_cap": 4096,
+    "priv_budget_cap": 64,
+    "hub_min_actors": 10,
+    "hub_min_days": 3,
+    "shadow_anonymous_web": true
+  },
+  "per_family_guidance": {
+    "cloud_iam": {
+      "alpha": 3.0,
+      "M_max": 25.0,
+      "surprise_floor_bits": 8.0,
+      "denied_ops_per_hour_floor": 8,
+      "priv_budget_cap_30d": 64
+    },
+    "identity": {
+      "alpha": 3.0,
+      "surprise_floor_bits": 8.0,
+      "auth_failure_burst_15m_floor": 12,
+      "unknown_auth_overflow_cap": true
+    },
+    "process": {
+      "alpha": 3.0,
+      "surprise_floor_bits": 8.0,
+      "cmd_perplexity_floor_bits": 5.1
+    },
+    "web_api": {
+      "ewma_z_threshold": 4.5,
+      "route_cap": 4096,
+      "spa_catchall_distinct_paths_threshold": 8,
+      "route_admission_min_net24": 3,
+      "route_admission_min_6h_blocks": 2,
+      "shadow_anonymous_client_cluster": true
+    },
+    "dns_network": {
+      "mad_iqr_floor": 2.5,
+      "volume_abs_floor_bytes": 52428800,
+      "volume_median_multiplier_floor": 3.0,
+      "dns_perplexity_floor_bits": 4.9
+    }
+  },
+  "validation_metrics": {
+    "daily_top20_precision": 0.9024,
+    "global_top20_precision": 1.0,
+    "rarest_first_precision": 0.3659,
+    "lift_over_rarest_first": 2.467,
+    "attack_recall": 1.0,
+    "attack_scenarios_recalled": 30,
+    "attack_scenarios_total": 30,
+    "benign_lookalike_fp_rate": 0.0,
+    "benign_lookalikes_fp": 0,
+    "benign_lookalikes_total": 8,
+    "background_fp_episodes": 4,
+    "all_gates_passed": true,
+    "gates_passed": {
+      "precision_min_30pct": true,
+      "precision_target_60pct": true,
+      "lift_over_rarest_first_2x": true,
+      "seeded_attack_recall_80pct": true,
+      "benign_lookalike_fp_rate_low": true,
+      "spa_catchall_not_in_top20": true,
+      "route_cap_respected": true,
+      "ledger_ram_under_96mib": true,
+      "subject_table_bounded": true,
+      "backdated_poisoning_rejected": true,
+      "no_false_nat_hub_merges": true
+    }
+  },
+  "stress_metrics": {
+    "total_events_processed": 26861,
+    "total_deviations_emitted": 84,
+    "shadow_deviations_emitted": 3,
+    "total_episodes": 44,
+    "backdated_events_rejected_from_learning": 18,
+    "unknown_auth_overflow_events": 10000,
+    "subject_table_size": 56,
+    "spa_catchall_hosts_learned": 1,
+    "spa_catchall_requests_suppressed": 4994,
+    "admitted_routes": 10,
+    "rejected_unadmitted_routes": 4994,
+    "route_cap_exceeded": false,
+    "parser_quarantine_triggers": 1,
+    "parser_quarantine_suppressed": 8,
+    "hub_pivots_split": 1,
+    "false_cross_actor_nat_merges": 0,
+    "late_arrival_merges": 4,
+    "prompt_injection_events_fenced": 4,
+    "max_priv_budget_used": 14,
+    "priv_budget_saturations": 0,
+    "estimated_ledger_ram_bytes": 56176
+  },
+  "public_dataset_adapter_check": {
+    "parsed_events": 9,
+    "invalid_events": 0,
+    "engines": {
+      "aws_cloudtrail": "vector_vrl",
+      "windows_sysmon": "vector_vrl",
+      "windows_event": "vector_vrl",
+      "cloudflare": "vector_vrl"
+    },
+    "datasets": [
+      "flaws_cloud",
+      "otrf_mordor",
+      "splunk_attack_data",
+      "stratus_red_team"
+    ]
+  },
+  "grid_search_summary": {
+    "candidates_evaluated": 35,
+    "candidates_passing_all_gates": 35,
+    "elapsed_seconds": 3.62,
+    "top_5_candidates": [
+      {
+        "params": {
+          "alpha": 3.0,
+          "M_max": 25.0,
+          "ewma_z_threshold": 4.5,
+          "mad_iqr_floor": 2.5,
+          "surprise_floor_bits": 8.0
+        },
+        "attack_recall": 1.0,
+        "daily_top20_precision": 0.9024,
+        "lift_over_rarest_first": 2.467,
+        "benign_lookalike_fp_rate": 0.0,
+        "utility_score": 0.9282,
+        "all_gates_passed": true
+      },
+      {
+        "params": {
+          "alpha": 2.0,
+          "M_max": 25.0,
+          "ewma_z_threshold": 4.5,
+          "mad_iqr_floor": 2.5,
+          "surprise_floor_bits": 8.0
+        },
+        "attack_recall": 1.0,
+        "daily_top20_precision": 0.9024,
+        "lift_over_rarest_first": 2.467,
+        "benign_lookalike_fp_rate": 0.0,
+        "utility_score": 0.9282,
+        "all_gates_passed": true
+      },
+      {
+        "params": {
+          "alpha": 3.0,
+          "M_max": 25.0,
+          "ewma_z_threshold": 3.5,
+          "mad_iqr_floor": 2.5,
+          "surprise_floor_bits": 8.0
+        },
+        "attack_recall": 1.0,
+        "daily_top20_precision": 0.9024,
+        "lift_over_rarest_first": 2.467,
+        "benign_lookalike_fp_rate": 0.0,
+        "utility_score": 0.9282,
+        "all_gates_passed": true
+      },
+      {
+        "params": {
+          "alpha": 3.0,
+          "M_max": 25.0,
+          "ewma_z_threshold": 5.5,
+          "mad_iqr_floor": 2.5,
+          "surprise_floor_bits": 8.0
+        },
+        "attack_recall": 1.0,
+        "daily_top20_precision": 0.9024,
+        "lift_over_rarest_first": 2.467,
+        "benign_lookalike_fp_rate": 0.0,
+        "utility_score": 0.9282,
+        "all_gates_passed": true
+      },
+      {
+        "params": {
+          "alpha": 4.0,
+          "M_max": 25.0,
+          "ewma_z_threshold": 4.5,
+          "mad_iqr_floor": 2.5,
+          "surprise_floor_bits": 8.0
+        },
+        "attack_recall": 1.0,
+        "daily_top20_precision": 0.9024,
+        "lift_over_rarest_first": 2.467,
+        "benign_lookalike_fp_rate": 0.0,
+        "utility_score": 0.9282,
+        "all_gates_passed": true
+      }
+    ]
+  }
+}

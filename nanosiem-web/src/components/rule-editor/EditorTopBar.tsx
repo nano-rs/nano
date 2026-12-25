@@ -45,6 +45,7 @@ import {
   DropdownMenuSeparator,
 } from '@/components/ui/dropdown-menu';
 import { cn } from '@/lib/utils';
+import { DEVIATIONS_ALERTING_DISABLED_REASON, isDeviationsRule } from '@/lib/detection-metadata';
 import { MODE_META, SEV_COLOR, SEV_LABEL, cronHuman, displayMode, normalizeSeverity } from './helpers';
 import { iconForSlug } from './folder-icons';
 
@@ -54,6 +55,8 @@ interface Metadata {
   title?: string;
   severity?: string;
   mode?: string;
+  dataset?: string;
+  baseline_version?: string;
   schedule?: string;
   mitre_tactics?: string;
   mitre_techniques?: string;
@@ -70,6 +73,8 @@ interface EditorTopBarProps {
   metadata: Metadata;
   /** Whether this editor is for a new rule (no ruleId yet). */
   isNewMode: boolean;
+  /** Rule nPL body (used to detect inline `dataset=deviations` prefixes). */
+  query?: string;
   /** Current mode coming from the API rule (so the pill reflects saved state, not draft). */
   apiMode?: string;
   archived?: boolean;
@@ -406,6 +411,24 @@ export function MetaChipStrip({
       </span>
       <Separator orientation="vertical" className="h-4" />
 
+      {(metadata.dataset === 'deviations' || metadata.baseline_version) && (
+        <>
+          <span
+            data-testid="rule-baseline-version-pill"
+            className="inline-flex items-center gap-1 h-6 px-1.5 rounded-[4px] text-muted-foreground whitespace-nowrap"
+          >
+            <span className="text-[10px] font-mono uppercase tracking-[0.08em]">dataset</span>
+            <span className="text-[11px] font-mono text-foreground">{metadata.dataset || 'deviations'}</span>
+            {metadata.baseline_version && (
+              <span className="ml-0.5 rounded-sm border border-border bg-card px-1 text-[10px] font-mono text-primary">
+                v{metadata.baseline_version}
+              </span>
+            )}
+          </span>
+          <Separator orientation="vertical" className="h-4" />
+        </>
+      )}
+
       {tactics.length > 0 && (
         <>
           <span className="inline-flex items-center gap-1 h-6 px-1.5 rounded-[4px] text-muted-foreground whitespace-nowrap">
@@ -473,6 +496,7 @@ export function MetaChipStrip({
 
 export function EditorTopBar({
   metadata,
+  query,
   isNewMode,
   apiMode,
   archived,
@@ -511,6 +535,8 @@ export function EditorTopBar({
   const demotable = !paused && !archived && (effectiveMode === 'live' || effectiveMode === 'alerting');
   const promoteTarget = effectiveMode === 'staging' ? 'live' : 'alerting';
   const demoteTarget = effectiveMode === 'alerting' ? 'live' : 'staging';
+  const promoteToAlertingBlocked =
+    promoteTarget === 'alerting' && isDeviationsRule(metadata.dataset, query);
 
   return (
     <div className="border-b border-border bg-background shrink-0">
@@ -639,7 +665,14 @@ export function EditorTopBar({
               <DropdownMenuSeparator className="bg-border" />
               <DropdownMenuLabel density="compact">Lifecycle</DropdownMenuLabel>
               {onPromote && promotable && (
-                <DropdownMenuItem density="compact" onClick={onPromote} disabled={lifecyclePending}>
+                <DropdownMenuItem
+                  density="compact"
+                  onClick={promoteToAlertingBlocked ? undefined : onPromote}
+                  disabled={lifecyclePending || promoteToAlertingBlocked}
+                  title={promoteToAlertingBlocked ? DEVIATIONS_ALERTING_DISABLED_REASON : undefined}
+                  aria-description={promoteToAlertingBlocked ? DEVIATIONS_ALERTING_DISABLED_REASON : undefined}
+                  data-testid={promoteToAlertingBlocked ? 'promote-alerting-disabled' : undefined}
+                >
                   <ArrowUp strokeWidth={1.5} />
                   Promote to {promoteTarget}
                 </DropdownMenuItem>

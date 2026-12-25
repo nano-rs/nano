@@ -117,28 +117,43 @@ async fn build_overview(
     let log_sources = state.log_source_service.list(None).await?;
     let mut live_snapshots = Vec::with_capacity(log_sources.len());
 
+    // Compute the RBAC-scoped `nano/spool` telemetry overview ONCE for all sources (O(segments)
+    // instead of O(N_sources * segments)) while deriving real 24h OCSF parse rates and classes!
+    let spool_overview = state.nano_ocsf.as_ref().map(|nano| {
+        // P2-3: when running inside a hosted MSSP enclave and the caller carries no explicit
+        // `tenant:` role claim, pin `for_tenant(Some(enclave_id))` instead of clearing
+        // `tenant_filter`.
+        nano.for_tenant(effective_nano_tenant.clone())
+            .telemetry_overview(&scope, now)
+    });
+
     for ls in log_sources {
         let route_keys = pipe_route_keys(&ls);
         // NAN-2059: denied source_types never leak live telemetry.
         let denied = route_keys.iter().any(|k| scope.deny_set().contains(k));
-        let telemetry = if denied {
-            SourceLiveTelemetry::missing(backend)
-        } else if let Some(ref nano) = state.nano_ocsf {
-            // P2-3: when running inside a hosted MSSP enclave and the caller carries no explicit
-            // `tenant:` role claim, pin `for_tenant(Some(enclave_id))` instead of clearing
-            // `tenant_filter`.
-            let health = nano
-                .for_tenant(effective_nano_tenant.clone())
-                .log_source_health(&ls, &scope, now);
-            classify_health(
-                &health,
-                ls.enabled,
-                ls.validation_error.is_some(),
-                backend,
-                now,
+        let (telemetry, inferred_ocsf_classes) = if denied {
+            (SourceLiveTelemetry::missing(backend), Vec::new())
+        } else if let Some(ref overview) = spool_overview {
+            let health =
+                nanosiem_search::nano_ocsf::NanoOcsfBackend::log_source_health_from_overview(
+                    overview, &ls, now,
+                );
+            let classes =
+                nanosiem_search::nano_ocsf::NanoOcsfBackend::observed_ocsf_classes_from_overview(
+                    overview, &ls,
+                );
+            (
+                classify_health(
+                    &health,
+                    ls.enabled,
+                    ls.validation_error.is_some(),
+                    backend,
+                    now,
+                ),
+                classes,
             )
         } else {
-            match state.log_source_service.get_health(ls.id, &scope).await {
+            let t = match state.log_source_service.get_health(ls.id, &scope).await {
                 Ok(health) => classify_health(
                     &health,
                     ls.enabled,
@@ -147,7 +162,8 @@ async fn build_overview(
                     now,
                 ),
                 Err(_) => SourceLiveTelemetry::missing(backend),
-            }
+            };
+            (t, Vec::new())
         };
 
         live_snapshots.push(LiveSourceSnapshot {
@@ -159,7 +175,7 @@ async fn build_overview(
             has_validation_error: ls.validation_error.is_some(),
             route_keys,
             telemetry,
-            inferred_ocsf_classes: Vec::new(),
+            inferred_ocsf_classes,
         });
     }
 

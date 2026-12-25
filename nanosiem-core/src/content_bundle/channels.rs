@@ -53,6 +53,8 @@ pub enum Kind {
     ModelCatalog,
     /// The pinned MITRE ATT&CK STIX catalog.
     MitreCatalog,
+    /// Curated continuous behavioral baseline definitions (`nano/spool` OCSF only).
+    Baselines,
     /// A channel registered by an extension; applied by the extension's
     /// applier (see `consumer::register_extension_applier`).
     Extension,
@@ -92,6 +94,7 @@ pub const CHANNELS: &[Channel] = &[
     Channel { id: "integrations.main", kind: Kind::MarketplaceCatalog, repo: "nano-rs/nano-integrations", branch: "main", artifact_path: None, route: Route::Open, subscribers: Subscribers::EnterpriseOnly },
     Channel { id: "models.main", kind: Kind::ModelCatalog, repo: "nano-rs/models", branch: "main", artifact_path: None, route: Route::Open, subscribers: Subscribers::EnterpriseOnly },
     Channel { id: "mitre-attack.v19-1", kind: Kind::MitreCatalog, repo: "mitre-attack/attack-stix-data", branch: "v19.1", artifact_path: Some("enterprise-attack/enterprise-attack.json"), route: Route::Open, subscribers: Subscribers::All },
+    Channel { id: "baselines.main", kind: Kind::Baselines, repo: "nano-rs/baselines", branch: "main", artifact_path: None, route: Route::Open, subscribers: Subscribers::All },
 ];
 
 static EXTENSION_CHANNELS: std::sync::OnceLock<&'static [Channel]> = std::sync::OnceLock::new();
@@ -164,6 +167,7 @@ pub fn subscribed(profile: SchemaId, enterprise: bool) -> Vec<&'static Channel> 
         .filter(|c| enterprise || c.subscribers == Subscribers::All)
         .filter(|c| match c.kind {
             Kind::Parsers | Kind::Rules => c.branch == branch,
+            Kind::Baselines => profile == SchemaId::Ocsf,
             _ => true,
         })
         .collect()

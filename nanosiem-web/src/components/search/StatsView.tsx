@@ -290,29 +290,25 @@ export function StatsView({
   return (
     <div className="flex flex-col min-h-0 min-w-0 overflow-hidden">
       {/* Header row */}
-      <div className="py-2 px-3 border-b border-border flex flex-wrap items-center gap-2 font-mono text-[10.5px] tracking-[0.12em] uppercase text-foreground/70 font-semibold">
-        <span className="flex items-center gap-1.5 shrink-0">
-          <TableIcon className="w-[12px] h-[12px] text-primary" />
+      <div className="py-2 px-3 border-b border-border flex flex-wrap items-center gap-2 text-[11px] font-medium text-muted-foreground">
+        <span className="flex items-center gap-2 shrink-0">
+          <TableIcon className="w-3 h-3 text-primary" strokeWidth={1.5} />
           <span>Stats</span>
-          <span className="text-muted-foreground/60">·</span>
-          <span className="normal-case tracking-normal text-foreground">{headerLabel}</span>
+          <span className="font-mono text-foreground">{headerLabel}</span>
         </span>
         {fieldsCollapsed && onExpandFields && (
           <button
             type="button"
             onClick={onExpandFields}
-            className="inline-flex items-center gap-1.5 py-1 px-2 rounded-md border border-primary/25 bg-primary/8 text-primary text-[10px] font-medium cursor-pointer hover:bg-primary/14 transition-colors normal-case tracking-normal shrink-0"
+            className="inline-flex items-center gap-1.5 py-0.5 px-2 rounded-sm border border-border text-[11px] font-medium text-foreground cursor-pointer hover:bg-foreground/5 transition-colors shrink-0"
             title="Show field index"
           >
-            <span className="relative flex w-[7px] h-[7px] items-center justify-center">
-              <span className="absolute inset-0 rounded-full bg-primary/50 animate-ping" />
-              <span className="relative w-[4px] h-[4px] rounded-full bg-primary" />
-            </span>
-            <span className="font-mono uppercase tracking-[0.12em] text-[9.5px]">Fields</span>
+            <span aria-hidden="true" className="h-1.5 w-1.5 shrink-0 rounded-full bg-primary" />
+            <span>Fields</span>
             {fieldsCount !== undefined && (
-              <span className="text-primary/70 tabular-nums text-[10px]">{fieldsCount}</span>
+              <span className="font-mono text-[10.5px] text-muted-foreground tabular-nums">{fieldsCount}</span>
             )}
-            <ChevronRight className="w-[10px] h-[10px]" />
+            <ChevronRight className="w-3 h-3 text-muted-foreground" strokeWidth={1.5} />
           </button>
         )}
         <span className="flex-1" aria-hidden />

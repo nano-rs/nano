@@ -5,10 +5,8 @@ export { FieldsPanel, FIELD_STATS_PINNED_COLUMNS, type FieldStat } from './Field
 export { SearchResults } from './SearchResults';
 export { SearchQueryInput } from './SearchQueryInput';
 // Search Analyze runs in the pivt panel (NAN-4589): enterprise/components/pivt/drafts/search-analysis.ts.
-export { QueryLibrary } from './QueryLibrary';
 export { SavedQueriesPalette } from './SavedQueriesPalette';
 export { SearchJobsModal } from './SearchJobsModal';
-export { PrevalenceSlider } from './PrevalenceSlider';
 export { DatasetSelector } from './DatasetSelector';
 export { TreeVisualization } from './TreeVisualization';
 export { PaginatedTable } from './PaginatedTable';
@@ -18,5 +16,4 @@ export { TransactionCards } from './TransactionCards';
 export { SequenceView } from './SequenceView';
 export { FunnelView } from './FunnelView';
 export { FlowVisualization } from './FlowVisualization';
-export { ActiveSearchesPanel } from './ActiveSearchesPanel';
 export { EventInspectorPanel } from './EventInspectorPanel';

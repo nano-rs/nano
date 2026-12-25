@@ -28,8 +28,8 @@ use nano_migrate::proof_engine::{
     UnknownFieldDiagnostic,
 };
 use nano_migrate::pullers::{
-    parse_pasted_rules, pull_vendor_rules, LivePullRequest, PullCredentials, PullError,
-    VendorPullOptions, MAX_PULL_RULES,
+    parse_pasted_rules, pull_vendor_rules_with_policy, LivePullRequest, PullCredentials, PullError,
+    PullNetworkPolicy, VendorPullOptions, MAX_PULL_RULES,
 };
 use nano_migrate::skill::{
     current_skill, vendor_catalog, CanonicalLogSourceDef, MIGRATIONS_CHANNEL_ID,
@@ -112,6 +112,57 @@ fn check_migration_npl_ai_policy(query: &str, allowed_commands: &[String]) -> Re
     Ok(())
 }
 
+/// Convert a vendor rule title into nano's canonical `snake_case` rule name
+/// (`^[a-z0-9][a-z0-9_-]*$`, max 120 chars) so imported rules pass Rule Editor
+/// validation on the very first save without manual renaming.
+fn canonical_snake_case_rule_name(raw: &str, fallback_id: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(120));
+    let mut last_was_sep = true;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            last_was_sep = false;
+        } else if ch == '-' && !last_was_sep {
+            out.push('-');
+            last_was_sep = true;
+        } else if !last_was_sep {
+            out.push('_');
+            last_was_sep = true;
+        }
+        if out.len() >= 120 {
+            break;
+        }
+    }
+    let trimmed = out.trim_matches(|c| c == '_' || c == '-').to_string();
+    if !trimmed.is_empty() && trimmed.chars().next().is_some_and(|c| c.is_ascii_alphanumeric()) {
+        return trimmed;
+    }
+    let fallback: String = fallback_id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' })
+        .collect();
+    let fallback = fallback.trim_matches('_');
+    if fallback.is_empty() {
+        "migrated_detection_rule".to_string()
+    } else {
+        format!("migrated_{fallback}")
+    }
+}
+
+/// Extract the first safe `https://` reference URL from vendor rule metadata
+/// (e.g. Sigma `references: ["https://..."]`).
+fn extract_reference_url(metadata: &serde_json::Value) -> Option<String> {
+    let candidates = metadata.get("references").and_then(|v| v.as_array())?;
+    for item in candidates {
+        if let Some(url) = item.as_str().map(str::trim) {
+            if (url.starts_with("https://") || url.starts_with("http://")) && url.len() <= 512 {
+                return Some(url.to_string());
+            }
+        }
+    }
+    None
+}
+
 /// Returns `true` when synthetic fixtures persisted from the proof bundle remain verified
 /// (`false` whenever `npl_override` modified the proven query).
 #[inline]
@@ -119,9 +170,16 @@ fn fixture_verified_passed(has_npl_override: bool) -> bool {
     !has_npl_override
 }
 
+fn resolve_pull_network_policy(state: &AppState) -> PullNetworkPolicy {
+    let is_hosted = state.config.deployment_mode != crate::config::DeploymentMode::SelfHosted
+        || nano_migrate::pullers::is_hosted_enclave();
+    PullNetworkPolicy::for_deployment(is_hosted)
+}
+
 fn map_pull_err(err: PullError) -> ApiError {
     match err {
         PullError::InvalidRequest(m) | PullError::ParseError(m) => ApiError::ValidationError(m),
+        PullError::PolicyDenied(m) => ApiError::Forbidden(m),
         PullError::SsrfBlocked(m) => ApiError::BadRequest(format!("Blocked by SSRF guard: {m}")),
         PullError::ResponseTooLarge(m) => ApiError::BadRequest(m),
         PullError::Upstream(m) => ApiError::BadRequest(m),
@@ -236,10 +294,22 @@ pub struct ListMigrationVendorsResponse {
     pub ocsf_version: String,
     pub content_channel: String,
     pub ai_available: bool,
+    /// True on hosted enclaves / managed deployments where insecure TLS and
+    /// RFC 1918 private-network pulls are strictly disabled.
+    #[serde(default)]
+    pub hosted_enclave: bool,
+    /// Whether server policy permits opt-in `allowInsecureTls` for self-managed
+    /// on-prem vendors (`splunk`, `elastic`, `wazuh`, `qradar`).
+    #[serde(default)]
+    pub allow_insecure_tls_permitted: bool,
+    /// Whether server policy permits RFC 1918 / IPv6-ULA private-network pulls
+    /// for self-managed on-prem vendors.
+    #[serde(default)]
+    pub private_networks_permitted: bool,
     pub vendors: Vec<VendorCatalogEntry>,
 }
 
-#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[derive(Clone, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct PullMigrationRulesRequest {
     /// Source SIEM vendor (`splunk`, `sentinel`, `chronicle`, `elastic`,
@@ -269,6 +339,49 @@ pub struct PullMigrationRulesRequest {
     /// Optional cap on rules fetched (1..=500, default 100).
     #[serde(default)]
     pub max_rules: Option<usize>,
+    /// Optional X.509 CA certificate bundle in PEM format (<= 64 KiB) for
+    /// trusting an internal corporate CA during `api_pull`. Never logged or persisted.
+    #[serde(default)]
+    pub ca_pem: Option<String>,
+    /// Opt-in bypass of TLS certificate verification for self-managed/on-prem
+    /// SIEMs (`splunk`, `elastic`, `wazuh`, `qradar`). Strictly refused on
+    /// hosted enclaves and on cloud SaaS vendors.
+    #[serde(default)]
+    pub allow_insecure_tls: bool,
+}
+
+impl std::fmt::Debug for PullMigrationRulesRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PullMigrationRulesRequest")
+            .field("vendor", &self.vendor)
+            .field("mode", &self.mode)
+            .field("session_name", &self.session_name)
+            .field(
+                "endpoint_url",
+                &self
+                    .endpoint_url
+                    .as_deref()
+                    .map(nanosiem_core::ai_provider_safety::redact_url_for_log),
+            )
+            .field("credentials", &self.credentials)
+            .field("options", &self.options)
+            .field("format", &self.format)
+            .field(
+                "content",
+                &self.content.as_ref().map(|c| format!("<{} bytes>", c.len())),
+            )
+            .field("max_rules", &self.max_rules)
+            .field(
+                "ca_pem",
+                &if self.ca_pem.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+                    "[REDACTED]"
+                } else {
+                    "<none>"
+                },
+            )
+            .field("allow_insecure_tls", &self.allow_insecure_tls)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -479,18 +592,22 @@ pub async fn list_siem_migration_vendors(
 ) -> Result<Json<ListMigrationVendorsResponse>, ApiError> {
     ensure_permission(&auth, permissions::DETECTIONS_VIEW)?;
     let skill = current_skill();
+    let policy = resolve_pull_network_policy(&state);
     Ok(Json(ListMigrationVendorsResponse {
         skill_version: skill.version.clone(),
         ocsf_version: skill.ocsf_version.clone(),
         content_channel: MIGRATIONS_CHANNEL_ID.to_string(),
         ai_available: is_ai_available(&state).await,
+        hosted_enclave: policy.is_hosted_enclave(),
+        allow_insecure_tls_permitted: policy.allows_insecure_tls(),
+        private_networks_permitted: policy.allows_private_networks(),
         vendors: vendor_catalog(),
     }))
 }
 
 /// Pull detection rules (read-only, rules-only) from a source SIEM REST API via
 /// SSRF-pinned HTTPS, OR ingest pasted/uploaded rules in any of the 9 supported
-/// vendor formats. Credentials are never logged or persisted.
+/// vendor formats. Credentials and custom CA PEMs are never logged or persisted.
 #[utoipa::path(
     post,
     path = "/api/siem-migration/pull",
@@ -499,7 +616,7 @@ pub async fn list_siem_migration_vendors(
     responses(
         (status = 200, description = "Pulled or parsed vendor rules saved into a new migration session", body = PullMigrationRulesResponse),
         (status = 400, description = "Invalid request, SSRF block, or vendor API error", body = ErrorResponse),
-        (status = 403, description = "Missing permission: detections:create", body = ErrorResponse),
+        (status = 403, description = "Missing permission: detections:create, or TLS/network policy denied", body = ErrorResponse),
     ),
     security(("bearer_auth" = []), ("api_key" = []))
 )]
@@ -512,19 +629,34 @@ pub async fn pull_siem_migration_rules(
     ensure_permission(&auth, permissions::DETECTIONS_CREATE)?;
     let tenant_id = resolve_tenant_id(&auth)?;
     let skill = current_skill();
+    let policy = resolve_pull_network_policy(&state);
+
+    let has_custom_ca_used = request.mode == IngestMethod::ApiPull
+        && request
+            .ca_pem
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+    let allow_insecure_tls_used =
+        request.mode == IngestMethod::ApiPull && request.allow_insecure_tls;
 
     let pull_result = match request.mode {
         IngestMethod::ApiPull => {
+            let redacted_target = request
+                .endpoint_url
+                .as_deref()
+                .map(nanosiem_core::ai_provider_safety::redact_url_for_log);
             let live_req = LivePullRequest {
                 vendor: request.vendor,
                 endpoint_url: request.endpoint_url.clone(),
                 credentials: request.credentials,
                 options: request.options,
                 max_rules: request.max_rules.unwrap_or(100).clamp(1, MAX_PULL_RULES),
+                ca_pem: request.ca_pem,
+                allow_insecure_tls: request.allow_insecure_tls,
             };
             tokio::time::timeout(
                 std::time::Duration::from_secs(MIGRATION_PULL_TIMEOUT_SECS),
-                pull_vendor_rules(&live_req),
+                pull_vendor_rules_with_policy(&live_req, &policy),
             )
             .await
             .map_err(|_| {
@@ -532,7 +664,22 @@ pub async fn pull_siem_migration_rules(
                     "SIEM migration rule pull timed out after {MIGRATION_PULL_TIMEOUT_SECS} seconds"
                 ))
             })?
-            .map_err(map_pull_err)?
+            .map_err(|err| {
+                if matches!(err, PullError::PolicyDenied(_) | PullError::SsrfBlocked(_)) {
+                    tracing::warn!(
+                        target: "nano_security_egress",
+                        event_type = "siem_migration_pull_blocked",
+                        vendor = request.vendor.as_str(),
+                        redacted_endpoint = redacted_target.as_deref().unwrap_or("<vendor-default>"),
+                        hosted_enclave = policy.is_hosted_enclave(),
+                        allow_insecure_tls = allow_insecure_tls_used,
+                        has_custom_ca = has_custom_ca_used,
+                        error = %err,
+                        "Blocked SIEM migration live pull"
+                    );
+                }
+                map_pull_err(err)
+            })?
         }
         IngestMethod::ManualPaste | IngestMethod::FileUpload => {
             let format = request.format.unwrap_or_else(|| request.vendor.default_format());
@@ -591,7 +738,7 @@ pub async fn pull_siem_migration_rules(
         })
         .collect::<Vec<_>>();
 
-    // Audit the read-only pull/paste session creation durably (ONLY redacted origin, NEVER secrets).
+    // Audit the read-only pull/paste session creation durably (ONLY redacted origin & boolean TLS/network flags, NEVER secrets or ca_pem).
     state
         .emit_audit_durable(
             AuditEvent::builder(AuditSource::Detection, "siem_migration_pulled")
@@ -605,6 +752,9 @@ pub async fn pull_siem_migration_rules(
                     "redacted_endpoint": session.source_endpoint_redacted,
                     "pulled_count": rules.len(),
                     "truncated": pull_result.truncated,
+                    "allow_insecure_tls": allow_insecure_tls_used,
+                    "has_custom_ca": has_custom_ca_used,
+                    "used_private_network": pull_result.used_private_network,
                 }))
                 .build(),
         )
@@ -990,13 +1140,28 @@ pub async fn import_siem_migration_rules(
             .unwrap_or_default();
         // P1-8: strip nPL comments (matching `detections/crud.rs:233`) before validation & storage.
         let final_npl = super::detections::strip_comments(&raw_final_npl);
-        let final_title = ov
+        let raw_title = ov
             .and_then(|o| o.title_override.as_deref())
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(String::from)
             .or_else(|| conv.converted_title.clone())
             .unwrap_or_else(|| conv.vendor_rule_name.clone());
+        let final_title = canonical_snake_case_rule_name(&raw_title, &conv.vendor_rule_id);
+        let final_description = conv
+            .converted_description
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .or_else(|| {
+                Some(format!(
+                    "Migrated from {}: {}",
+                    conv.vendor.display_name(),
+                    raw_title
+                ))
+            });
+        let reference_url = extract_reference_url(&conv.vendor_metadata);
 
         // P1-8: Never allow unconverted `Pending` rules to be imported (especially to Live/Alerting).
         if conv.classification == ConversionClassification::Pending {
@@ -1153,24 +1318,68 @@ pub async fn import_siem_migration_rules(
             )?;
         }
 
+        let (mut mitre_tactics, mut mitre_techniques) =
+            nano_migrate::normalize_mitre_mappings_for_rule_write(
+                &conv.converted_mitre_tactics,
+                &conv.converted_mitre_techniques,
+            );
+        let mut mitre_fallback_note: Option<String> = None;
+        if !mitre_tactics.is_empty() && !mitre_techniques.is_empty() {
+            match nanosiem_core::mitre::validate_mitre_mapping_for_write(
+                &state.pool,
+                &mitre_tactics,
+                &mitre_techniques,
+            )
+            .await
+            {
+                Ok(None) => {}
+                Ok(Some(reason)) => {
+                    tracing::warn!(
+                        conversion_id = %conv.id,
+                        tactics = ?mitre_tactics,
+                        techniques = ?mitre_techniques,
+                        reason = %reason,
+                        "Clearing mismatched vendor MITRE mapping during migration import"
+                    );
+                    mitre_fallback_note = Some(format!(
+                        "Vendor MITRE tags omitted during import ({reason})."
+                    ));
+                    mitre_tactics.clear();
+                    mitre_techniques.clear();
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        conversion_id = %conv.id,
+                        error = %err,
+                        "MITRE catalog validation check failed; continuing with canonicalized IDs"
+                    );
+                }
+            }
+        }
+
+        let mut narrative_notes = conv.adaptation_notes.clone();
+        if let Some(note) = mitre_fallback_note {
+            narrative_notes.push(note);
+        }
+
         let new_rule = NewDetectionRule {
             name: final_title.clone(),
-            description: conv.converted_description.clone(),
+            description: final_description,
             query: final_npl.clone(),
             severity,
-            mitre_tactics: Some(conv.converted_mitre_tactics.clone()),
-            mitre_techniques: Some(conv.converted_mitre_techniques.clone()),
+            mitre_tactics: Some(mitre_tactics),
+            mitre_techniques: Some(mitre_techniques),
             schedule_cron,
             mode: Some(target_mode),
-            narrative: (!conv.adaptation_notes.is_empty()).then(|| {
+            narrative: (!narrative_notes.is_empty()).then(|| {
                 format!(
                     "Migrated from {} (rule {}). Notes: {}",
                     conv.vendor.display_name(),
                     conv.vendor_rule_id,
-                    conv.adaptation_notes.join("; ")
+                    narrative_notes.join("; ")
                 )
             }),
-            reference_url: None,
+            reference_url,
             author: author_name.clone(),
             tags: reconciled_tags,
             ai_generated: Some(true),
@@ -1195,6 +1404,7 @@ pub async fn import_siem_migration_rules(
             source_path: None,
             source_repo_url: None,
             alert_cooldown_minutes: None,
+            baseline_version: None,
         };
 
         if let Err(e) = new_rule.validate_fields() {
@@ -1516,9 +1726,36 @@ mod tests {
     }
 
     #[test]
-    fn pull_error_maps_ssrf_to_bad_request_without_internal_500() {
-        let err = map_pull_err(PullError::SsrfBlocked("Access to cloud metadata endpoint is blocked".into()));
+    fn pull_error_maps_ssrf_and_policy_denied_without_internal_500() {
+        let err = map_pull_err(PullError::SsrfBlocked(
+            "Access to cloud metadata endpoint is blocked".into(),
+        ));
         assert!(matches!(err, ApiError::BadRequest(_)));
+
+        let denied = map_pull_err(PullError::PolicyDenied(
+            "allow_insecure_tls is prohibited on hosted enclaves".into(),
+        ));
+        assert!(matches!(denied, ApiError::Forbidden(_)));
+
+        // Verify Debug on PullMigrationRulesRequest never leaks ca_pem or credentials.
+        let req = PullMigrationRulesRequest {
+            vendor: VendorKind::Splunk,
+            mode: IngestMethod::ApiPull,
+            session_name: None,
+            endpoint_url: Some("https://splunk.corp:8089/secret-path?token=xyz".into()),
+            credentials: PullCredentials::bearer("super-secret-splunk-token"),
+            options: VendorPullOptions::default(),
+            format: None,
+            content: None,
+            max_rules: None,
+            ca_pem: Some("-----BEGIN CERTIFICATE-----\nSECRET_CORP_CA_BODY\n-----END CERTIFICATE-----".into()),
+            allow_insecure_tls: false,
+        };
+        let dbg = format!("{req:?}");
+        assert!(!dbg.contains("SECRET_CORP_CA_BODY"), "Debug leaked ca_pem: {dbg}");
+        assert!(!dbg.contains("super-secret-splunk-token"), "Debug leaked token: {dbg}");
+        assert!(!dbg.contains("secret-path"), "Debug leaked URL path/query: {dbg}");
+        assert!(dbg.contains("[REDACTED]"));
     }
 
     #[test]
@@ -1658,5 +1895,31 @@ mod tests {
         );
         assert!(!fixture_verified_passed(true));
         assert!(fixture_verified_passed(false));
+    }
+
+    #[test]
+    fn canonical_snake_case_rule_name_and_reference_url_extraction() {
+        assert_eq!(
+            canonical_snake_case_rule_name(
+                "Suspicious PowerShell Encoded Command Execution",
+                "6d3b2c4e"
+            ),
+            "suspicious_powershell_encoded_command_execution"
+        );
+        assert_eq!(
+            canonical_snake_case_rule_name("  AWS: Root-Console / Login!  ", "r1"),
+            "aws_root-console_login"
+        );
+        assert_eq!(
+            canonical_snake_case_rule_name("!!!", "sigma-42"),
+            "migrated_sigma_42"
+        );
+        let meta = serde_json::json!({
+            "references": ["ftp://ignored.example", "https://attack.mitre.org/techniques/T1059/001/"]
+        });
+        assert_eq!(
+            extract_reference_url(&meta).as_deref(),
+            Some("https://attack.mitre.org/techniques/T1059/001/")
+        );
     }
 }

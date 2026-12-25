@@ -43,6 +43,7 @@ import {
   ContextMenuTrigger,
 } from '@/components/ui/context-menu';
 import { cn } from '@/lib/utils';
+import { DEVIATIONS_ALERTING_DISABLED_REASON, isDeviationsRule } from '@/lib/detection-metadata';
 import type { DetectionRule } from '@/lib/api/types';
 import {
   SEV_COLOR,
@@ -211,7 +212,9 @@ function RuleRowWithContext({
   if (!actions) return row;
 
   const paused = rule.mode === 'paused';
+  const isDeviations = isDeviationsRule(rule.dataset, rule.query);
   const promotable = !paused && !rule.archived && (rule.mode === 'staging' || rule.mode === 'live');
+  const promoteBlocked = rule.mode === 'live' && isDeviations;
   const demotable = !paused && !rule.archived && (rule.mode === 'live' || rule.mode === 'alerting');
   const showSetMode = Boolean(actions.onSetMode);
 
@@ -234,8 +237,10 @@ function RuleRowWithContext({
         {(actions.onPromote || actions.onDemote || actions.onTogglePause || showSetMode) && <ContextMenuSeparator />}
         {actions.onPromote && promotable && (
           <ContextMenuItem
-            onClick={() => actions.onPromote?.(rule.id)}
-            disabled={actions.lifecyclePending}
+            onClick={promoteBlocked ? undefined : () => actions.onPromote?.(rule.id)}
+            disabled={actions.lifecyclePending || promoteBlocked}
+            title={promoteBlocked ? DEVIATIONS_ALERTING_DISABLED_REASON : undefined}
+            aria-description={promoteBlocked ? DEVIATIONS_ALERTING_DISABLED_REASON : undefined}
           >
             <ArrowUp className="w-3.5 h-3.5 mr-2" strokeWidth={1.75} />
             Promote
@@ -275,16 +280,21 @@ function RuleRowWithContext({
               Set mode
             </ContextMenuSubTrigger>
             <ContextMenuSubContent className="w-40">
-              {(['staging', 'live', 'alerting'] as const).map((m) => (
-                <ContextMenuItem
-                  key={m}
-                  onClick={() => actions.onSetMode?.(rule.id, m)}
-                  disabled={rule.mode === m}
-                >
-                  <span className="capitalize">{m}</span>
-                  {rule.mode === m && <CircleCheck className="w-3 h-3 ml-auto" strokeWidth={1.75} />}
-                </ContextMenuItem>
-              ))}
+              {(['staging', 'live', 'alerting'] as const).map((m) => {
+                const blocked = m === 'alerting' && isDeviations && rule.mode !== 'alerting';
+                return (
+                  <ContextMenuItem
+                    key={m}
+                    onClick={blocked || rule.mode === m ? undefined : () => actions.onSetMode?.(rule.id, m)}
+                    disabled={rule.mode === m || blocked}
+                    title={blocked ? DEVIATIONS_ALERTING_DISABLED_REASON : undefined}
+                    aria-description={blocked ? DEVIATIONS_ALERTING_DISABLED_REASON : undefined}
+                  >
+                    <span className="capitalize">{m}</span>
+                    {rule.mode === m && <CircleCheck className="w-3 h-3 ml-auto" strokeWidth={1.75} />}
+                  </ContextMenuItem>
+                );
+              })}
             </ContextMenuSubContent>
           </ContextMenuSub>
         )}

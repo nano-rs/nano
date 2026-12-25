@@ -19,6 +19,8 @@ pub mod agentlane_findings;
 #[cfg(feature = "enterprise")]
 pub mod soar_findings;
 pub mod analyzer;
+// Continuous baselines ledger & triage health findings (nano/spool, Opus P0-7).
+pub mod baseline_findings;
 // NAN-5470: nano's ClickHouse users meeting their hourly quota.
 pub mod clickhouse_quota;
 // NAN-5390: ClickHouse refusing nano's logins or writes.

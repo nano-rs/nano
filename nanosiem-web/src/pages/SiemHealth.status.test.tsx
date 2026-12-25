@@ -131,11 +131,13 @@ describe('SIEM Health status mapping (UI-012)', () => {
     // Enrichment is 0 while Ingestion (95) and Parsing (92) are healthy -> name Enrichment!
     expect(heading.textContent).toContain('Enrichment is down');
     expect(heading.textContent).not.toContain('Pipeline is down');
-    expect(heading.textContent).toContain('DOWN');
     expect(heading.textContent).not.toMatch(/warming|silent|IDLE/i);
 
-    // Zero-traffic Alerting stage with score 70 stays IDLE on its stage card.
-    expect(screen.getByText('IDLE')).toBeTruthy();
+    // Zero-traffic Alerting stage with score 70 stays Idle on its stage card.
+    expect(screen.getByText('Idle')).toBeTruthy();
+    // No zero-padded ordinals or pulsing dots.
+    expect(container.textContent).not.toMatch(/stage 01/i);
+    expect(container.querySelectorAll('.animate-ping').length).toBe(0);
 
     // UI-008: only the primary "Run health check" button exists, no "re-analyze" or "re-check".
     expect(screen.getByRole('button', { name: /Run health check/ })).toBeTruthy();
@@ -210,7 +212,35 @@ describe('SIEM Health status mapping (UI-012)', () => {
     await screen.findByTestId('siem-health-overall-score');
     const heading = screen.getByRole('heading', { level: 1 });
     expect(heading.textContent).toContain('Pipeline needs attention');
-    expect(heading.textContent).toContain('NEEDS ATTENTION');
     expect(heading.textContent).not.toMatch(/warming/i);
+  });
+
+  it('uses plain-English dictionary refresh labels instead of internal staging MV jargon', async () => {
+    const base = sampleReport();
+    reportRef.current = sampleReport({
+      overall_score: 92,
+      enrichment_score: 95,
+      metrics: {
+        ...base.metrics,
+        ingestion: {
+          ...base.metrics!.ingestion,
+          insert_integrity: {
+            probes_available: true,
+            failed_logs_dictionaries: [],
+            logs_inserts_1h: 24,
+            new_parts_1h: 6,
+            async_insert_failures_1h: 0,
+            memory_limit_errors: 0,
+            cache_dictionary_update_fails: 0,
+            stale_dict_refreshes: [{ view: 'geoip_dict_refresh', status: 'stale' }],
+            ingest_watchdog: [],
+          },
+        },
+      } as never,
+    });
+    const { container } = renderHealth();
+    await screen.findByTestId('siem-health-overall-score');
+    expect(screen.getByText('Stale enrichment dictionary refreshes')).toBeTruthy();
+    expect(container.textContent).not.toMatch(/staging MVs/i);
   });
 });

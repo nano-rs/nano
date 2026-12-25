@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import errno
 import hashlib
 import hmac
 import http.client
@@ -36,6 +37,7 @@ import re
 import secrets
 import shutil
 import ssl
+import stat
 import subprocess
 import sys
 import tempfile
@@ -54,6 +56,7 @@ LICENSE_WITNESS_BACKUP_RELPATH = "license_witness/.license_witness"
 PG_DUMP_RELPATH = "postgres/nanosiem.pgdump"
 MULTIVM_CATALOG_RELPATH = "catalog/nanostore_segments.jsonl"
 MULTIVM_OBJECTS_PREFIX = "objects"
+IMMUTABLE_SEGMENT_CATEGORIES = frozenset({"segment", "segment_tombstone"})
 SHA256_CHUNK_BYTES = 1024 * 1024
 CONSISTENCY_MAX_PASSES = 3
 
@@ -299,6 +302,212 @@ def atomic_write_json(
 def canonical_files_digest(files: list[dict[str, Any]]) -> str:
     canonical = json.dumps(files, separators=(",", ":"), sort_keys=True).encode("utf-8")
     return hashlib.sha256(canonical).hexdigest()
+
+
+def build_license_witness_note(includes_license_witness: bool, license_mode: str | None = None) -> str:
+    """Return a clear operator-facing explanation of `includes_license_witness`."""
+    if includes_license_witness:
+        return "Captured offline/sovereign C05 .license_witness anchor."
+    mode = (license_mode if license_mode is not None else os.environ.get("NANO_LICENSE_MODE", "")).strip().lower()
+    if mode == "offline":
+        return (
+            "No .license_witness file was present while NANO_LICENSE_MODE=offline; "
+            "pass --license-witness-dir (or set NANO_LICENSE_WITNESS_DIR) if a sovereign C05 license is installed."
+        )
+    return (
+        "Expected for online token licenses and open-source installs "
+        "(.license_witness is only created by offline/sovereign C05 licenses)."
+    )
+
+
+def _load_prior_segment_index(
+    prior_dir: pathlib.Path,
+) -> tuple[dict[str, tuple[pathlib.Path, str, int]], str] | None:
+    """Load verified immutable `.seg` entries from a completed prior `--include-events` snapshot.
+
+    Returns `(segment_index, created_at_utc)` or `None` if `prior_dir` does not hold a valid
+    event-bearing `backup_manifest.json`.
+    """
+    if prior_dir.is_symlink() or not prior_dir.is_dir():
+        return None
+    bm_path = prior_dir / BACKUP_MANIFEST_NAME
+    if bm_path.is_symlink() or not bm_path.is_file():
+        return None
+    try:
+        bm = json.loads(bm_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(bm, dict) or bm.get("format_version") != BACKUP_FORMAT_VERSION:
+        return None
+    if not bm.get("includes_events", False):
+        return None
+    files = bm.get("files")
+    if not isinstance(files, list):
+        return None
+    expected_digest = bm.get("files_sha256")
+    if expected_digest is not None and canonical_files_digest(files) != expected_digest:
+        return None
+
+    index: dict[str, tuple[pathlib.Path, str, int]] = {}
+    for entry in files:
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("category") not in IMMUTABLE_SEGMENT_CATEGORIES:
+            continue
+        raw_path = entry.get("path")
+        expected_sha = entry.get("sha256")
+        expected_size = entry.get("size_bytes")
+        if (
+            not isinstance(raw_path, str)
+            or not raw_path.endswith(".seg")
+            or not isinstance(expected_sha, str)
+            or not SHA256_HEX_RE.fullmatch(expected_sha)
+            or not isinstance(expected_size, int)
+            or isinstance(expected_size, bool)
+            or expected_size < 0
+        ):
+            continue
+        try:
+            rel = validate_safe_relpath(raw_path)
+            full_path = resolve_within(prior_dir, rel)
+        except BackupError:
+            continue
+        if full_path.is_symlink() or not full_path.is_file():
+            continue
+        index[rel.as_posix()] = (full_path, expected_sha.lower(), expected_size)
+
+    created_at = str(bm.get("created_at_utc") or "")
+    return index, created_at
+
+
+def find_latest_prior_snapshot(
+    parent_dir: pathlib.Path,
+    *,
+    exclude_dir: pathlib.Path | None = None,
+) -> tuple[pathlib.Path, dict[str, tuple[pathlib.Path, str, int]]] | None:
+    """Auto-detect the newest valid `--include-events` snapshot under `parent_dir` for hardlink dedup."""
+    if parent_dir.is_symlink() or not parent_dir.is_dir():
+        return None
+    exclude_resolved = exclude_dir.resolve(strict=False) if exclude_dir is not None else None
+    best_key: tuple[str, str, int] | None = None
+    best_result: tuple[pathlib.Path, dict[str, tuple[pathlib.Path, str, int]]] | None = None
+
+    try:
+        entries = list(parent_dir.iterdir())
+    except OSError:
+        return None
+
+    for child in entries:
+        if child.name.startswith(".") or child.is_symlink() or not child.is_dir():
+            continue
+        if exclude_resolved is not None and child.resolve(strict=False) == exclude_resolved:
+            continue
+        loaded = _load_prior_segment_index(child)
+        if loaded is None:
+            continue
+        seg_index, created_at = loaded
+        if not seg_index:
+            continue
+        try:
+            mtime_ns = child.stat().st_mtime_ns
+        except OSError:
+            mtime_ns = 0
+        sort_key = (created_at, child.name, mtime_ns)
+        if best_key is None or sort_key > best_key:
+            best_key = sort_key
+            best_result = (child, seg_index)
+
+    return best_result
+
+
+def _try_hardlink_immutable_segment(
+    src: pathlib.Path,
+    dst: pathlib.Path,
+    prior_entry: tuple[pathlib.Path, str, int],
+    *,
+    root_boundary: pathlib.Path | None = None,
+) -> tuple[str | None, int, bool, bool, str | None]:
+    """Attempt to hardlink an unchanged immutable `.seg` file from a prior snapshot.
+
+    Uses a link-then-verify sequence to eliminate TOCTOU races on `prior_path`: verifies
+    regular-file status, strict private permissions, byte size, and `src` SHA-256, creates
+    the hardlink into the private `0o700` staging dir, and then verifies the pinned `dst`
+    inode's metadata and SHA-256 before accepting it. Never hardlinks into `src` itself.
+
+    Returns `(sha256, size_bytes, hardlinked, disable_hardlinks, fallback_reason)`.
+    """
+    prior_path, expected_sha, expected_size = prior_entry
+    try:
+        src_st = src.lstat()
+        prior_st = prior_path.lstat()
+    except OSError:
+        return None, 0, False, False, None
+
+    if not stat.S_ISREG(src_st.st_mode) or not stat.S_ISREG(prior_st.st_mode):
+        return None, 0, False, False, None
+    # Never create a hardlink directly to the live data_dir inode.
+    if (src_st.st_dev, src_st.st_ino) == (prior_st.st_dev, prior_st.st_ino):
+        return None, 0, False, False, None
+    if src_st.st_size != expected_size or prior_st.st_size != expected_size:
+        return None, 0, False, False, None
+    # Enforce private mode and safe ownership before reusing the prior inode.
+    if (prior_st.st_mode & 0o077) != 0:
+        return None, 0, False, False, None
+    euid = os.geteuid()
+    if prior_st.st_uid != euid and euid != 0:
+        return None, 0, False, False, None
+
+    src_sha, src_size = sha256_file(src)
+    if src_size != expected_size or src_sha.lower() != expected_sha:
+        return None, 0, False, False, None
+
+    ensure_private_dir(dst.parent, stop_at=root_boundary)
+    if dst.exists() or dst.is_symlink():
+        dst.unlink()
+    try:
+        os.link(prior_path, dst)
+    except OSError as exc:
+        try:
+            if dst.exists():
+                dst.unlink()
+        except OSError:
+            pass
+        fs_unsupported = exc.errno in (
+            errno.EXDEV,
+            errno.EPERM,
+            errno.ENOTSUP,
+            errno.EOPNOTSUPP,
+            errno.ENOSYS,
+        )
+        reason = f"hardlink fallback to copy ({exc.strerror or exc.__class__.__name__})"
+        return None, 0, False, fs_unsupported, reason
+
+    # Verify the pinned destination inode inside private staging (TOCTOU-safe).
+    try:
+        dst_st = dst.lstat()
+        if (
+            not stat.S_ISREG(dst_st.st_mode)
+            or (dst_st.st_mode & 0o077) != 0
+            or (dst_st.st_uid != euid and euid != 0)
+            or (dst_st.st_dev, dst_st.st_ino) == (src_st.st_dev, src_st.st_ino)
+            or dst_st.st_size != expected_size
+        ):
+            dst.unlink()
+            return None, 0, False, False, None
+        dst_sha, dst_size = sha256_file(dst)
+        if dst_size != expected_size or dst_sha.lower() != expected_sha:
+            dst.unlink()
+            return None, 0, False, False, None
+    except OSError:
+        try:
+            if dst.exists():
+                dst.unlink()
+        except OSError:
+            pass
+        return None, 0, False, False, None
+
+    fsync_dir(dst.parent)
+    return src_sha, src_size, True, False, None
 
 
 # --------------------------------------------------------------------------- Manifest & Delta Parsing
@@ -1386,6 +1595,8 @@ def create_backup(
     source_s3_cfg: S3Config | None = None,
     object_store_dir: pathlib.Path | None = None,
     include_events: bool = False,
+    incremental: bool = False,
+    link_dest: pathlib.Path | None = None,
 ) -> dict[str, Any]:
     """Atomically snapshot `data_dir` and/or Multi-VM catalog+ObjectStore into `dest_dir`.
 
@@ -1393,6 +1604,12 @@ def create_backup(
     auto-generated parsers and prevalence tables. Event data (manifest, segments, WAL, cold
     parquet, OTel spans/metrics, the Multi-VM segment catalog and its ObjectStore objects) is
     copied only with `include_events=True` (`--include-events`).
+
+    With `incremental=True` or `link_dest=<prior_snapshot_dir>` alongside `include_events=True`,
+    unchanged immutable `.seg` files are hardlinked from the prior verified snapshot (saving disk
+    space and write I/O) while all mutable files (manifest, WAL, Postgres dump, metadata) are
+    always written fresh. Cross-device (`EXDEV`) or unsupported filesystems transparently fall
+    back to normal durable copy.
     """
     if pg_url and pg_dump_file is not None:
         raise BackupError("--pg-url and --pg-dump-file cannot be used together")
@@ -1410,6 +1627,8 @@ def create_backup(
         raise BackupError(f"license witness directory does not exist: {license_witness_dir}")
     if object_store_dir is not None and not object_store_dir.is_dir():
         raise BackupError(f"object store directory does not exist: {object_store_dir}")
+    if link_dest is not None and (link_dest.is_symlink() or not link_dest.is_dir()):
+        raise BackupError(f"--link-dest directory does not exist or is not a directory: {link_dest}")
     if dest_dir.exists() and not force:
         raise BackupError(f"backup destination already exists (use --force to replace): {dest_dir}")
 
@@ -1426,6 +1645,33 @@ def create_backup(
         consistency_converged = True
         backup_warnings: list[str] = []
 
+        incremental_enabled = bool(incremental or link_dest is not None)
+        resolved_link_dest: pathlib.Path | None = None
+        prior_segment_index: dict[str, tuple[pathlib.Path, str, int]] = {}
+        hardlinks_disabled = False
+        hardlink_fallback_warned = False
+        hardlinked_segments: dict[str, int] = {}
+        copied_segments: set[str] = set()
+
+        if include_events and incremental_enabled:
+            if link_dest is not None:
+                loaded = _load_prior_segment_index(link_dest)
+                if loaded is not None:
+                    prior_segment_index = loaded[0]
+                    resolved_link_dest = link_dest.resolve()
+                else:
+                    msg = (
+                        f"--link-dest {link_dest} does not contain a valid --include-events "
+                        f"{BACKUP_MANIFEST_NAME}; copying all segments fresh"
+                    )
+                    backup_warnings.append(msg)
+                    print(f"WARNING: {msg}", file=sys.stderr)
+            else:
+                found_prior = find_latest_prior_snapshot(dest_dir.parent, exclude_dir=dest_dir)
+                if found_prior is not None:
+                    resolved_link_dest = found_prior[0].resolve()
+                    prior_segment_index = found_prior[1]
+
         def record_staged(rel: pathlib.PurePosixPath, digest: str, size: int, category: str) -> None:
             copied_records[rel.as_posix()] = {
                 "path": rel.as_posix(),
@@ -1435,7 +1681,9 @@ def create_backup(
             }
 
         def stage_rel(src_root: pathlib.Path, rel_str: str, category: str, required: bool = True) -> bool:
+            nonlocal hardlinks_disabled, hardlink_fallback_warned
             rel = validate_safe_relpath(rel_str)
+            rel_key = rel.as_posix()
             src = resolve_within(src_root, rel)
             if not src.exists():
                 if required:
@@ -1444,8 +1692,30 @@ def create_backup(
             if not src.is_file():
                 raise BackupError(f"expected regular file at {src}")
             dst = resolve_within(staging, rel)
+            is_immutable_seg = category in IMMUTABLE_SEGMENT_CATEGORIES and rel_key.endswith(".seg")
+            if is_immutable_seg and not hardlinks_disabled and rel_key in prior_segment_index:
+                digest, size, linked, disable_hl, fb_reason = _try_hardlink_immutable_segment(
+                    src,
+                    dst,
+                    prior_segment_index[rel_key],
+                    root_boundary=staging,
+                )
+                if linked and digest is not None:
+                    record_staged(rel, digest, size, category)
+                    hardlinked_segments[rel_key] = size
+                    copied_segments.discard(rel_key)
+                    return True
+                if disable_hl:
+                    hardlinks_disabled = True
+                if fb_reason and not hardlink_fallback_warned:
+                    hardlink_fallback_warned = True
+                    backup_warnings.append(fb_reason)
+                    print(f"WARNING: {fb_reason}", file=sys.stderr)
             digest, size = copy_file_durable(src, dst, mode=FILE_MODE_PRIVATE, root_boundary=staging)
             record_staged(rel, digest, size, category)
+            if is_immutable_seg:
+                copied_segments.add(rel_key)
+                hardlinked_segments.pop(rel_key, None)
             return True
 
         # Single-VM / local NVMe data_dir snapshot
@@ -1670,6 +1940,10 @@ def create_backup(
         cold_parquet_count = sum(1 for entry in file_list if entry["category"] == "cold_parquet")
         wal_file_count = sum(1 for entry in file_list if entry["category"] == "wal")
         includes_license_witness = any(entry["category"] == "license_witness" for entry in file_list)
+        license_witness_note = build_license_witness_note(includes_license_witness)
+        incremental_hardlinked_segments = len(hardlinked_segments)
+        incremental_copied_segments = len(copied_segments)
+        bytes_saved_by_hardlinks = sum(hardlinked_segments.values())
         manifest_gen = discovery.generation if discovery is not None else 0
 
         backup_manifest: dict[str, Any] = {
@@ -1691,6 +1965,12 @@ def create_backup(
             "includes_postgres": includes_postgres,
             "includes_multivm_catalog": includes_multivm_catalog,
             "includes_license_witness": includes_license_witness,
+            "license_witness_note": license_witness_note,
+            "incremental_enabled": incremental_enabled and include_events,
+            "incremental_link_dest": str(resolved_link_dest) if resolved_link_dest is not None else None,
+            "incremental_hardlinked_segments": incremental_hardlinked_segments,
+            "incremental_copied_segments": incremental_copied_segments,
+            "bytes_saved_by_hardlinks": bytes_saved_by_hardlinks,
             "torn_delta_tail_repaired": torn_delta_tail_repaired,
             "files": file_list,
             "files_sha256": canonical_files_digest(file_list),
@@ -1736,6 +2016,12 @@ def create_backup(
             "includes_postgres": includes_postgres,
             "includes_multivm_catalog": includes_multivm_catalog,
             "includes_license_witness": includes_license_witness,
+            "license_witness_note": license_witness_note,
+            "incremental_enabled": incremental_enabled and include_events,
+            "incremental_link_dest": str(resolved_link_dest) if resolved_link_dest is not None else None,
+            "incremental_hardlinked_segments": incremental_hardlinked_segments,
+            "incremental_copied_segments": incremental_copied_segments,
+            "bytes_saved_by_hardlinks": bytes_saved_by_hardlinks,
             "torn_delta_tail_repaired": torn_delta_tail_repaired,
             "consistency_converged": consistency_converged,
             "warnings": backup_warnings,
@@ -1887,6 +2173,8 @@ def verify_backup(
         "includes_multivm_catalog": bool(bm.get("includes_multivm_catalog", False)),
         "includes_events": bool(bm.get("includes_events", True)),
         "includes_license_witness": bool(bm.get("includes_license_witness", False)),
+        "license_witness_note": bm.get("license_witness_note")
+        or build_license_witness_note(bool(bm.get("includes_license_witness", False))),
         "manifest_generation": bm.get("manifest_generation", 0),
         "errors": errors,
     }
@@ -2519,7 +2807,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_backup.add_argument("--data-dir", default="", help="Source nanostore data directory (NANO_OCSF_DATA_DIR)")
     p_backup.add_argument("--dest", required=True, help="Destination snapshot directory")
     p_backup.add_argument("--force", action="store_true", help="Replace existing destination directory atomically")
-    p_backup.add_argument("--license-witness-dir", default="", help="Optional dedicated directory holding .license_witness")
+    p_backup.add_argument(
+        "--license-witness-dir",
+        default="",
+        help="Optional dedicated directory holding .license_witness (only created by offline/sovereign C05 licenses; not used by online token licenses)",
+    )
     p_backup.add_argument(
         "--pg-url",
         default="",
@@ -2555,6 +2847,17 @@ def build_parser() -> argparse.ArgumentParser:
         "--metadata-only",
         action="store_true",
         help="Accepted for compatibility; metadata-only is the default.",
+    )
+    p_backup.add_argument(
+        "--incremental",
+        action="store_true",
+        help="With --include-events: hardlink unchanged immutable .seg files from the latest verified prior "
+        "snapshot under the destination's parent directory (falls back transparently to copy on EXDEV/unsupported FS).",
+    )
+    p_backup.add_argument(
+        "--link-dest",
+        default="",
+        help="With --include-events: explicit prior verified snapshot directory to hardlink unchanged immutable .seg files from.",
     )
     _add_s3_args(p_backup, flag_prefix="s3-", label="Backup S3 / RustFS")
     _add_s3_args(p_backup, flag_prefix="source-s3-", label="Multi-VM Source ObjectStore S3 / RustFS")
@@ -2634,15 +2937,28 @@ def main(argv: list[str] | None = None) -> int:
                 source_s3_cfg=source_s3_config_from_args(args),
                 object_store_dir=pathlib.Path(args.object_store_dir) if args.object_store_dir else None,
                 include_events=args.include_events,
+                incremental=args.incremental,
+                link_dest=pathlib.Path(args.link_dest) if args.link_dest else None,
             )
+            if not result["includes_license_witness"]:
+                print(
+                    f"nano-ocsf-backup: note: includes_license_witness=false ({result['license_witness_note']})",
+                    file=sys.stderr,
+                )
             if args.json:
                 print(json.dumps(result, indent=2, sort_keys=True))
             else:
+                inc_summary = ""
+                if result.get("incremental_enabled") or result.get("incremental_hardlinked_segments", 0) > 0:
+                    hl_n = result.get("incremental_hardlinked_segments", 0)
+                    cp_n = result.get("incremental_copied_segments", 0)
+                    saved = result.get("bytes_saved_by_hardlinks", 0)
+                    inc_summary = f", incremental: {hl_n} hardlinked / {cp_n} copied segments, {saved} bytes saved"
                 print(
                     f"Backup OK ({result['mode']}): {result['dest_dir']} "
                     f"({result['file_count']} files, {result['segment_count']} segments, "
                     f"{result['cold_parquet_count']} cold parquet, {result['wal_file_count']} wal, "
-                    f"{result['total_bytes']} bytes, gen={result['manifest_generation']})"
+                    f"{result['total_bytes']} bytes, gen={result['manifest_generation']}{inc_summary})"
                 )
             return 0
 

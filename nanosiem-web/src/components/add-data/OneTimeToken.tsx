@@ -39,16 +39,16 @@ export function OneTimeToken({
   return (
     <div
       ref={panelRef}
-      className="rounded-md border border-emerald-500/40 bg-emerald-500/[0.04]"
+      className="rounded-md border border-success/40 bg-success/[0.04]"
       data-testid="one-time-token"
       role="region"
       aria-label={`Ingest token for ${credential.label}`}
     >
-      <div className="flex items-center gap-2 px-3 h-8 border-b border-emerald-500/25">
-        <KeyRound className="w-3.5 h-3.5 text-emerald-500" strokeWidth={1.5} />
+      <div className="flex items-center gap-2 px-3 h-8 border-b border-success/25">
+        <KeyRound className="w-3.5 h-3.5 text-success" strokeWidth={1.5} />
         <span className="text-[12px] font-medium text-foreground">Token issued</span>
         <span className="font-mono text-[10.5px] text-muted-foreground truncate">{credential.label}</span>
-        <span className="font-mono text-[10.5px] text-muted-foreground">· {PROTOCOL_LABEL[credential.protocol] ?? credential.protocol}</span>
+        <span className="text-[11px] text-muted-foreground">{PROTOCOL_LABEL[credential.protocol] ?? credential.protocol}</span>
         {credential.sourceSlugs.map((s) => (
           <span key={s} className="font-mono text-[10.5px] px-1.5 h-4 inline-flex items-center rounded-sm border border-border text-foreground/80">
             {s}
@@ -73,7 +73,7 @@ export function OneTimeToken({
           <CopyButton ref={copyRef} text={credential.token} label="Copy token" onCopied={onCopied} className="h-7" />
         </div>
         <div className="flex items-center gap-2">
-          <AlertTriangle className="w-3 h-3 text-amber-500 shrink-0" strokeWidth={1.5} />
+          <AlertTriangle className="w-3 h-3 text-warning shrink-0" strokeWidth={1.5} />
           <span className="text-[11px] text-muted-foreground">
             Shown once. nano keeps only a hash; if you lose it, rotate or revoke the token and issue another.
           </span>

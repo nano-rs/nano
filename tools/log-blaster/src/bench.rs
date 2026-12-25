@@ -28,8 +28,7 @@ use tokio::time::{Duration as TokioDuration, Instant as TokioInstant};
 use event_core::entity::WorldState;
 use event_core::event::Event;
 use event_core::generators::{
-    ApacheGenerator, CloudTrailGenerator, LateralChainGenerator, ProxyGenerator, SysmonGenerator,
-    WindowsEventGenerator,
+    generate_attack_needle, LateralChainGenerator, RealisticBaselineConfig, ATTACK_SCENARIO_COUNT,
 };
 use event_core::http::{send_batch_with_retry_bytes, Transport};
 
@@ -583,6 +582,10 @@ impl BackfillSchedule {
     }
 }
 
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
 /// Sender-side view of a run, written by `--summary-json`.
 #[derive(Debug, Serialize, Default)]
 pub struct RunSummary {
@@ -617,6 +620,8 @@ pub struct RunSummary {
     pub backfill_end: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub needles: Vec<NeedleRecord>,
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    pub attack_needles_injected: u64,
 }
 
 impl RunSummary {
@@ -632,11 +637,18 @@ impl RunSummary {
     }
 }
 
+/// Optional extensions for `--output` mode (2.7.3 realistic baselines & attack needles).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct OutputModeOptions {
+    pub realistic: Option<RealisticBaselineConfig>,
+    pub inject_attacks: bool,
+}
+
 /// Offline generation: `events` records on a simulated clock starting at
 /// `start`, spaced `1/eps` seconds apart, with a lateral-movement chain every
 /// `chain_interval_secs` of simulated time. Single-threaded on purpose: with a
 /// seed set, the output is byte-for-byte reproducible.
-#[allow(clippy::too_many_arguments)]
+#[allow(dead_code, clippy::too_many_arguments)]
 pub fn run_output_mode(
     world: &WorldState,
     path: &Path,
@@ -646,6 +658,32 @@ pub fn run_output_mode(
     chain_interval_secs: u64,
     chain_max_hops: usize,
 ) -> Result<u64> {
+    let (written, _) = run_output_mode_with_options(
+        world,
+        path,
+        events,
+        eps,
+        start,
+        chain_interval_secs,
+        chain_max_hops,
+        OutputModeOptions::default(),
+    )?;
+    Ok(written)
+}
+
+/// Offline generation with optional realistic 8-source enterprise baseline
+/// telemetry and deterministic correlated attack needle injection.
+#[allow(clippy::too_many_arguments)]
+pub fn run_output_mode_with_options(
+    world: &WorldState,
+    path: &Path,
+    events: u64,
+    eps: u32,
+    start: DateTime<Utc>,
+    chain_interval_secs: u64,
+    chain_max_hops: usize,
+    opts: OutputModeOptions,
+) -> Result<(u64, u64)> {
     if event_core::rng::seed().is_none() {
         tracing::warn!("--output without --seed: the file will not be reproducible");
     }
@@ -653,19 +691,40 @@ pub fn run_output_mode(
     let file = std::fs::File::create(path).with_context(|| format!("create {}", path.display()))?;
     let mut out = BufWriter::with_capacity(1 << 20, file);
 
-    let sysmon_gen = SysmonGenerator::new();
-    let winevt_gen = WindowsEventGenerator::new();
-    let proxy_gen = ProxyGenerator::new();
-    let apache_gen = ApacheGenerator::new();
-    let cloudtrail_gen = CloudTrailGenerator::new();
+    let gens = crate::EventGenerators::new();
     let chain_gen = LateralChainGenerator::new();
     let mut rng = event_core::rng::stream_rng(1);
     let mut chain_rng = event_core::rng::stream_rng(1_000);
+    let mut attack_rng = event_core::rng::stream_rng(2_000);
+
+    let mix = if opts.realistic.is_some() {
+        crate::spike::REALISTIC_BASELINES_MIX
+    } else {
+        crate::spike::DEFAULT_MIX
+    };
 
     let ws_count = world.workstation_count.max(1).min(world.entities().len().max(1));
     let chain_every = (chain_interval_secs as i64).saturating_mul(eps).max(0) as u64;
     let mut chain_cursor = 0usize;
     let mut written = 0u64;
+    let mut attacks_injected = 0u64;
+
+    // Emit one full 13-scenario correlated attack cycle across 87%..=99% of the
+    // simulated timeline so multi-day baseline maturation completes first.
+    let attack_indices: [u64; ATTACK_SCENARIO_COUNT] =
+        if opts.inject_attacks && events >= ATTACK_SCENARIO_COUNT as u64 {
+            std::array::from_fn(|slot| {
+                if events >= 100 {
+                    let start_pct = (100usize).saturating_sub(ATTACK_SCENARIO_COUNT) as u64;
+                    (events * (start_pct + slot as u64)) / 100
+                } else {
+                    events - (ATTACK_SCENARIO_COUNT as u64) + (slot as u64)
+                }
+            })
+        } else {
+            [u64::MAX; ATTACK_SCENARIO_COUNT]
+        };
+    let mut next_attack_slot = 0usize;
 
     for i in 0..events {
         let ts = start + ChronoDuration::nanoseconds((i as i64).saturating_mul(1_000_000_000) / eps);
@@ -674,12 +733,9 @@ pub fn run_output_mode(
             ts,
             entity,
             world.entities(),
-            &sysmon_gen,
-            &winevt_gen,
-            &proxy_gen,
-            &apache_gen,
-            &cloudtrail_gen,
-            &crate::spike::DEFAULT_MIX,
+            &gens,
+            &mix,
+            opts.realistic,
             &mut rng,
         );
         serde_json::to_writer(&mut out, &ev)?;
@@ -695,9 +751,30 @@ pub fn run_output_mode(
                 written += 1;
             }
         }
+
+        while next_attack_slot < attack_indices.len() && i == attack_indices[next_attack_slot] {
+            let ents = world.entities();
+            let target_entity = crate::pick_attack_target(next_attack_slot, ents);
+            let (_name, attack_evs) = generate_attack_needle(
+                next_attack_slot as u64,
+                ts,
+                target_entity,
+                &gens.cloudflare,
+                &gens.okta,
+                &gens.linux_sysmon,
+                &mut attack_rng,
+            );
+            for ev in attack_evs {
+                serde_json::to_writer(&mut out, &ev)?;
+                out.write_all(b"\n")?;
+                written += 1;
+            }
+            attacks_injected += 1;
+            next_attack_slot += 1;
+        }
     }
     out.flush()?;
-    Ok(written)
+    Ok((written, attacks_injected))
 }
 
 #[cfg(test)]
@@ -729,6 +806,91 @@ mod tests {
         assert_eq!(a, b, "same seed must produce identical bytes");
         // Lateral chains (every 2 simulated seconds) are interleaved.
         assert!(a.len() > 1_000_000);
+    }
+
+    #[test]
+    fn realistic_baselines_output_emits_all_16_sources_and_13_attack_needles_deterministically() {
+        event_core::rng::set_seed(20261223);
+        let dir = std::env::temp_dir().join(format!("lb-real-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let start = DateTime::parse_from_rfc3339("2026-12-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let opts = OutputModeOptions {
+            realistic: Some(RealisticBaselineConfig {
+                oom_stress_rate: 0.20,
+            }),
+            inject_attacks: true,
+        };
+
+        let gen_once = |name: &str| {
+            event_core::rng::reseed_thread(0);
+            let world = WorldState::new(40);
+            let path = dir.join(name);
+            let (written, attacks) =
+                run_output_mode_with_options(&world, &path, 2_000, 10, start, 0, 0, opts).unwrap();
+            assert_eq!(attacks, ATTACK_SCENARIO_COUNT as u64);
+            assert!(written > 2_000);
+            std::fs::read(path).unwrap()
+        };
+
+        let a = gen_once("a.ndjson");
+        let b = gen_once("b.ndjson");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(a, b, "seeded realistic output must be byte-reproducible");
+
+        let mut sources = std::collections::HashSet::new();
+        let text = String::from_utf8(a).unwrap();
+        for line in text.lines() {
+            let v: serde_json::Value = serde_json::from_str(line).unwrap();
+            sources.insert(v["source_type"].as_str().unwrap().to_string());
+        }
+        for expected in [
+            "cloudflare",
+            "windows_sysmon",
+            "linux_sysmon",
+            "aws_cloudtrail",
+            "aws_vpc_flow",
+            "cisco_umbrella",
+            "kubernetes_audit",
+            "okta",
+            "windows_event",
+            "azure_signin",
+            "github_audit",
+            "conduit_proxy",
+            "aws_s3_access",
+            "apache_access",
+            "microsoft_365",
+            "linux_auditd",
+        ] {
+            assert!(
+                sources.contains(expected),
+                "missing expected realistic source_type `{expected}`; saw {:?}",
+                sources
+            );
+        }
+        // Scenarios 0..=5 markers
+        assert!(text.contains("/uploads/shell.aspx"));
+        assert!(text.contains(".oastify.com"));
+        assert!(text.contains("CreateAccessKey"));
+        assert!(text.contains("user.authentication.auth_via_mfa"));
+        assert!(text.contains("10.0.76.44"));
+        assert!(text.contains("cdn-telemetry-sync-8a4f.xyz"));
+        // Scenarios 6..=12 markers
+        assert!(text.contains("kafka-uat-ec2-role"));
+        assert!(text.contains("/admin/config/encrypted-creds"));
+        assert!(text.contains("local_password"));
+        assert!(text.contains("ZZ_admin"));
+        assert!(text.contains("kali-ai-agent"));
+        assert!(text.contains("/var/run/secrets/kubernetes.io/serviceaccount/token"));
+        assert!(text.contains("clusterrolebindings"));
+        assert!(text.contains("0x17"));
+        assert!(text.contains("Domain Admins"));
+        assert!(text.contains("personal_access_token.create"));
+        assert!(text.contains(".github/workflows/release.yml"));
+        assert!(text.contains("mshta.exe"));
+        assert!(text.contains("ntds.dit"));
+        assert!(text.contains("svc_legacy_archive"));
     }
 
     #[test]

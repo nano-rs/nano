@@ -11911,7 +11911,12 @@ pub fn prune_cold_segments<'a>(
         }
 
         // 3. Class & time-window pruning.
-        if class_uid_hint.is_some_and(|cls| cref.class_uid != cls) {
+        // Materialized behavioral deviation segments (`class_uid == 2099`) are strictly isolated
+        // to `dataset="deviations"` queries (`class_uid_hint == Some(2099)`).
+        if class_uid_hint.is_some_and(|cls| cref.class_uid != cls)
+            || (class_uid_hint.is_none()
+                && cref.class_uid == crate::storage::behavior_ledger::DEVIATION_CLASS_UID)
+        {
             stats.cold_segments_pruned_time_or_class += 1;
             continue;
         }

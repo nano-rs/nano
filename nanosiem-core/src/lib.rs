@@ -33,6 +33,7 @@ pub mod audit;
 pub mod auth;
 pub mod backup_status;
 pub mod baseline;
+pub mod behavior;
 pub(crate) mod config_safety;
 pub mod config_secrets;
 pub mod content_bundle;

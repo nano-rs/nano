@@ -34,6 +34,7 @@ impl SearchService {
                 crate::query::Dataset::Metrics => Some("metrics".to_string()),
                 crate::query::Dataset::Risk => return Ok(Vec::new()),
                 crate::query::Dataset::Signals => Some("signals".to_string()),
+                crate::query::Dataset::Deviations => Some("deviations".to_string()),
             };
             let scope = crate::auth::ScopeSet::from_denied(deny_set.clone());
             let req = SearchRequest {

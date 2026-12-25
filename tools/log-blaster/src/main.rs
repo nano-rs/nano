@@ -25,6 +25,8 @@
 //!     --clickhouse-url http://localhost:8123                                   # Spans→otel_spans + correlated auth-failure logs→nanosiem.logs (validate spans↔logs join)
 
 mod bench;
+#[cfg(test)]
+mod scenario_tests;
 mod spike;
 
 use anyhow::{bail, Result};
@@ -42,8 +44,13 @@ use tracing::{error, info, warn};
 use event_core::entity::WorldState;
 use event_core::event::Event;
 use event_core::generators::{
-    ApacheGenerator, CloudTrailGenerator, LateralChainGenerator, ProxyGenerator, SysmonGenerator,
-    WindowsEventGenerator,
+    generate_attack_needle, generate_realistic_cloudtrail, generate_realistic_proxy,
+    generate_realistic_sysmon, generate_realistic_winevt, ApacheGenerator, AwsS3AccessGenerator,
+    AwsVpcFlowGenerator, AzureSigninGenerator, CloudflareGenerator, CloudTrailGenerator,
+    EnterpriseDnsGenerator, GithubAuditGenerator, KubernetesAuditGenerator, LateralChainGenerator,
+    LinuxAuditdGenerator, LinuxSysmonGenerator, Microsoft365Generator, OktaGenerator,
+    ProxyGenerator, RealisticBaselineConfig, SysmonGenerator, WindowsEventGenerator,
+    ATTACK_SCENARIO_COUNT,
 };
 use event_core::http::{
     send_batch_with_retry, send_event, send_otlp_with_retry, OtlpSignal, Transport,
@@ -336,6 +343,55 @@ struct Args {
     /// Simulated start time for --output (RFC 3339).
     #[arg(long, default_value = "2026-01-01T00:00:00Z")]
     start_time: String,
+
+    // --- 2.7.3 Continuous Baselines & 20 TB/day OOM Stress Testing ----------
+    /// Enable realistic 16-source enterprise telemetry for Continuous Baselines
+    /// convergence and 20 TB/day OOM stress testing (`cloudflare`,
+    /// `windows_sysmon`, `linux_sysmon`, `aws_cloudtrail`, `aws_vpc_flow`,
+    /// `cisco_umbrella`, `kubernetes_audit`, `okta`, `windows_event`,
+    /// `azure_signin`, `github_audit`, `conduit_proxy`, `aws_s3_access`,
+    /// `apache_access`, `microsoft_365`, `linux_auditd`). Off by default so
+    /// legacy `--seed` benchmark streams stay 100% byte-identical.
+    #[arg(long, conflicts_with_all = ["otlp", "combo_join"])]
+    realistic_baselines: bool,
+
+    /// Fraction (`0.0..=0.85`) of events turned into adversarial cardinality &
+    /// OOM stressors (spoofed random `Host:` headers, identical-body SPA-200
+    /// URL storms, nonexistent failed-login username sprays, ephemeral STS/K8s/CI
+    /// churn, 48h backdated skew). Defaults to `0.05` when `--realistic-baselines`
+    /// is set; setting `--oom-stress` explicitly also enables realistic baselines.
+    #[arg(long, conflicts_with_all = ["otlp", "combo_join"])]
+    oom_stress: Option<f64>,
+
+    /// Periodically inject all 14 correlated enterprise attack chains (IIS
+    /// webshell, blind SSRF -> OAST, CloudTrail IAM recon, Okta MFA fatigue,
+    /// Linux Java RCE + ncat C2, server weird-domain egress + :4352, Kafka RCE
+    /// -> IMDS -> EKS, web auth-bypass -> direct SaaS pivot, AI pentest ZZ* DNS
+    /// + rogue host, K8s SA token theft, AD Kerberoast -> Domain Admins, GitHub
+    /// CI PAT supply chain, endpoint ransomware + dormant S3/M365 exfil, and
+    /// routine apache2 -> curl -> ajsd833.tk).
+    #[arg(long, conflicts_with_all = ["otlp", "combo_join"])]
+    inject_attacks: bool,
+
+    /// Seconds between live correlated attack needle injections when
+    /// `--inject-attacks` is set in non-backfill `--blast` mode (default 120).
+    #[arg(long, default_value = "120", conflicts_with_all = ["otlp", "combo_join"])]
+    attack_interval_secs: u64,
+}
+
+fn resolve_realistic_config(args: &Args) -> Result<Option<RealisticBaselineConfig>> {
+    if let Some(rate) = args.oom_stress {
+        if !rate.is_finite() || !(0.0..=0.85).contains(&rate) {
+            bail!("--oom-stress must be a finite fraction in 0.0..=0.85 (got {rate})");
+        }
+        return Ok(Some(RealisticBaselineConfig {
+            oom_stress_rate: rate,
+        }));
+    }
+    if args.realistic_baselines {
+        return Ok(Some(RealisticBaselineConfig::default()));
+    }
+    Ok(None)
 }
 
 #[tokio::main]
@@ -469,6 +525,8 @@ async fn main() -> Result<()> {
         }
     };
 
+    let realistic_cfg = resolve_realistic_config(&args)?;
+
     info!("Initializing World State ({} assets)...", args.assets);
     let world = Arc::new(parking_lot::RwLock::new(WorldState::new(args.assets)));
 
@@ -483,9 +541,20 @@ async fn main() -> Result<()> {
         println!("  Servers:      {}", w.server_count);
         println!("  Users:        {}", w.user_count);
         println!("  IP range:     10.1.x.x (endpoints), 10.2.x.x (servers)");
-        println!(
-            "  Source types:  windows_sysmon, windows_event, conduit_proxy, aws_cloudtrail"
-        );
+        if let Some(cfg) = realistic_cfg {
+            println!(
+                "  Source types:  cloudflare, windows_sysmon, linux_sysmon, aws_cloudtrail, aws_vpc_flow, cisco_umbrella, kubernetes_audit, okta, windows_event, azure_signin, github_audit, conduit_proxy, aws_s3_access, apache_access, microsoft_365, linux_auditd"
+            );
+            println!(
+                "  Baselines:     realistic (oom_stress={:.0}%, inject_attacks={}, scenarios={ATTACK_SCENARIO_COUNT})",
+                cfg.oom_stress_rate * 100.0,
+                args.inject_attacks
+            );
+        } else {
+            println!(
+                "  Source types:  windows_sysmon, windows_event, conduit_proxy, apache_access, aws_cloudtrail"
+            );
+        }
         println!("--------------------------------------\n");
     }
 
@@ -496,7 +565,7 @@ async fn main() -> Result<()> {
             .with_timezone(&Utc);
         let started = Utc::now();
         let t0 = Instant::now();
-        let written = bench::run_output_mode(
+        let (written, attacks_injected) = bench::run_output_mode_with_options(
             &world.read(),
             &path,
             args.events,
@@ -504,9 +573,19 @@ async fn main() -> Result<()> {
             start,
             args.chain_interval_secs,
             args.chain_max_hops,
+            bench::OutputModeOptions {
+                realistic: realistic_cfg,
+                inject_attacks: args.inject_attacks,
+            },
         )?;
         let elapsed = t0.elapsed().as_secs_f64();
-        info!("Wrote {} records to {} in {:.1}s", written, path.display(), elapsed);
+        info!(
+            "Wrote {} records ({} attack needles) to {} in {:.1}s",
+            written,
+            attacks_injected,
+            path.display(),
+            elapsed
+        );
         bench::RunSummary {
             tool: "log-blaster",
             version: env!("CARGO_PKG_VERSION"),
@@ -521,6 +600,7 @@ async fn main() -> Result<()> {
             elapsed_secs: elapsed,
             events_sent: written,
             achieved_eps: written as f64 / elapsed.max(1e-9),
+            attack_needles_injected: attacks_injected,
             ..Default::default()
         }
         .write(args.summary_json.as_deref())?;
@@ -678,40 +758,158 @@ async fn run_chain_emitter(
     }
 }
 
+/// Bundle of all event generators instantiated per worker thread.
+pub(crate) struct EventGenerators {
+    pub sysmon: SysmonGenerator,
+    pub winevt: WindowsEventGenerator,
+    pub proxy: ProxyGenerator,
+    pub apache: ApacheGenerator,
+    pub cloudtrail: CloudTrailGenerator,
+    pub cloudflare: CloudflareGenerator,
+    pub okta: OktaGenerator,
+    pub linux_sysmon: LinuxSysmonGenerator,
+    pub kubernetes_audit: KubernetesAuditGenerator,
+    pub github_audit: GithubAuditGenerator,
+    pub enterprise_dns: EnterpriseDnsGenerator,
+    pub aws_vpc_flow: AwsVpcFlowGenerator,
+    pub azure_signin: AzureSigninGenerator,
+    pub aws_s3_access: AwsS3AccessGenerator,
+    pub microsoft_365: Microsoft365Generator,
+    pub linux_auditd: LinuxAuditdGenerator,
+}
+
+impl EventGenerators {
+    pub(crate) fn new() -> Self {
+        Self {
+            sysmon: SysmonGenerator::new(),
+            winevt: WindowsEventGenerator::new(),
+            proxy: ProxyGenerator::new(),
+            apache: ApacheGenerator::new(),
+            cloudtrail: CloudTrailGenerator::new(),
+            cloudflare: CloudflareGenerator::new(),
+            okta: OktaGenerator::new(),
+            linux_sysmon: LinuxSysmonGenerator::new(),
+            kubernetes_audit: KubernetesAuditGenerator::new(),
+            github_audit: GithubAuditGenerator::new(),
+            enterprise_dns: EnterpriseDnsGenerator::new(),
+            aws_vpc_flow: AwsVpcFlowGenerator::new(),
+            azure_signin: AzureSigninGenerator::new(),
+            aws_s3_access: AwsS3AccessGenerator::new(),
+            microsoft_365: Microsoft365Generator::new(),
+            linux_auditd: LinuxAuditdGenerator::new(),
+        }
+    }
+}
+
+/// Choose a realistic target entity for attack scenario `slot` (server for server-egress
+/// scenarios, rotating fleet entity otherwise).
+pub(crate) fn pick_attack_target(
+    slot: usize,
+    ents: &[event_core::entity::Entity],
+) -> &event_core::entity::Entity {
+    if slot % ATTACK_SCENARIO_COUNT == 5 {
+        ents.iter()
+            .find(|e| e.ip.starts_with("10.2.") || e.hostname.starts_with("SRV-"))
+            .unwrap_or(&ents[slot % ents.len().max(1)])
+    } else {
+        &ents[slot % ents.len().max(1)]
+    }
+}
+
 /// Generate a single event, sampling source type from `mix` (assumed
 /// normalized — caller is responsible). The historical fixed distribution
-/// (60/10/12/10/8) lives in [`spike::DEFAULT_MIX`].
-#[allow(clippy::too_many_arguments)]
-fn generate_event(
+/// (60/10/12/10/8) lives in [`spike::DEFAULT_MIX`]; the 16-source 2.7.3
+/// Continuous Baselines distribution lives in [`spike::REALISTIC_BASELINES_MIX`].
+pub(crate) fn generate_event(
     timestamp: chrono::DateTime<Utc>,
     entity: &event_core::entity::Entity,
     all_entities: &[event_core::entity::Entity],
-    sysmon_gen: &SysmonGenerator,
-    winevt_gen: &WindowsEventGenerator,
-    proxy_gen: &ProxyGenerator,
-    apache_gen: &ApacheGenerator,
-    cloudtrail_gen: &CloudTrailGenerator,
+    gens: &EventGenerators,
     mix: &spike::SourceMix,
+    realistic: Option<RealisticBaselineConfig>,
     rng: &mut impl Rng,
 ) -> Event {
     let r: f64 = rng.random();
+    let oom_rate = realistic.map(|c| c.oom_stress_rate).unwrap_or(0.0);
     let mut cum = mix.sysmon;
     if r < cum {
-        return sysmon_gen.generate(timestamp, entity, rng);
+        return match realistic {
+            Some(cfg) => generate_realistic_sysmon(&gens.sysmon, timestamp, entity, cfg, rng),
+            None => gens.sysmon.generate(timestamp, entity, rng),
+        };
     }
     cum += mix.winevt;
     if r < cum {
-        return winevt_gen.generate(timestamp, entity, all_entities, rng);
+        return match realistic {
+            Some(cfg) => {
+                generate_realistic_winevt(&gens.winevt, timestamp, entity, all_entities, cfg, rng)
+            }
+            None => gens.winevt.generate(timestamp, entity, all_entities, rng),
+        };
     }
     cum += mix.proxy;
     if r < cum {
-        return proxy_gen.generate(timestamp, entity, rng);
+        return match realistic {
+            Some(cfg) => generate_realistic_proxy(timestamp, entity, cfg, rng),
+            None => gens.proxy.generate(timestamp, entity, rng),
+        };
     }
     cum += mix.apache;
     if r < cum {
-        return apache_gen.generate(timestamp, entity, rng);
+        return gens.apache.generate(timestamp, entity, rng);
     }
-    cloudtrail_gen.generate(timestamp, entity, rng)
+    cum += mix.cloudtrail;
+    if r < cum || !mix.has_extended_sources() {
+        return match realistic {
+            Some(cfg) => generate_realistic_cloudtrail(timestamp, entity, cfg, rng),
+            None => gens.cloudtrail.generate(timestamp, entity, rng),
+        };
+    }
+    cum += mix.cloudflare;
+    if r < cum {
+        return gens.cloudflare.generate(timestamp, entity, oom_rate, rng);
+    }
+    cum += mix.okta;
+    if r < cum {
+        return gens.okta.generate(timestamp, entity, oom_rate, rng);
+    }
+    cum += mix.linux_sysmon;
+    if r < cum {
+        return gens.linux_sysmon.generate(timestamp, entity, oom_rate, rng);
+    }
+    cum += mix.kubernetes_audit;
+    if r < cum {
+        return gens
+            .kubernetes_audit
+            .generate(timestamp, entity, oom_rate, rng);
+    }
+    cum += mix.github_audit;
+    if r < cum {
+        return gens.github_audit.generate(timestamp, entity, oom_rate, rng);
+    }
+    cum += mix.cisco_umbrella;
+    if r < cum {
+        return gens
+            .enterprise_dns
+            .generate(timestamp, entity, oom_rate, rng);
+    }
+    cum += mix.aws_vpc_flow;
+    if r < cum {
+        return gens.aws_vpc_flow.generate(timestamp, entity, rng);
+    }
+    cum += mix.azure_signin;
+    if r < cum {
+        return gens.azure_signin.generate(timestamp, entity, oom_rate, rng);
+    }
+    cum += mix.aws_s3_access;
+    if r < cum {
+        return gens.aws_s3_access.generate(timestamp, entity, rng);
+    }
+    cum += mix.microsoft_365;
+    if r < cum {
+        return gens.microsoft_365.generate(timestamp, entity, rng);
+    }
+    gens.linux_auditd.generate(timestamp, entity, rng)
 }
 
 async fn run_normal_mode(
@@ -731,11 +929,13 @@ async fn run_normal_mode(
         info!("High rate detected ({}epm), using batched sends", args.rate);
     }
 
-    let sysmon_gen = SysmonGenerator::new();
-    let winevt_gen = WindowsEventGenerator::new();
-    let proxy_gen = ProxyGenerator::new();
-    let apache_gen = ApacheGenerator::new();
-    let cloudtrail_gen = CloudTrailGenerator::new();
+    let realistic_cfg = resolve_realistic_config(&args)?;
+    let mix = if realistic_cfg.is_some() {
+        spike::REALISTIC_BASELINES_MIX
+    } else {
+        spike::DEFAULT_MIX
+    };
+    let gens = EventGenerators::new();
 
     let sleep_ms = (60_000.0 / args.rate as f64) as u64;
     info!(
@@ -761,12 +961,9 @@ async fn run_normal_mode(
                 sim_time,
                 entity,
                 w.entities(),
-                &sysmon_gen,
-                &winevt_gen,
-                &proxy_gen,
-                &apache_gen,
-                &cloudtrail_gen,
-                &spike::DEFAULT_MIX,
+                &gens,
+                &mix,
+                realistic_cfg,
                 &mut rng,
             )
         };
@@ -992,6 +1189,14 @@ async fn run_blast_mode(
         .duration_secs
         .unwrap_or(args.duration.saturating_mul(60));
     let run_started_at = Utc::now();
+    let realistic_cfg = resolve_realistic_config(&args)?;
+    let blast_mix = if realistic_cfg.is_some() {
+        spike::REALISTIC_BASELINES_MIX
+    } else {
+        spike::DEFAULT_MIX
+    };
+    let inject_attacks = args.inject_attacks;
+    let attack_interval_secs = args.attack_interval_secs;
     let backfill = resolve_blast_backfill(&args, run_started_at, run_secs)?;
     let target_bps = bench::resolve_target_bytes_per_sec(args.target_tb_per_day, args.target_mbps)?;
     let per_thread_bps = target_bps.map(|bps| bps / args.threads as f64);
@@ -1082,6 +1287,11 @@ async fn run_blast_mode(
     let max_retries = args.max_retries;
     let failed_batches = Arc::new(AtomicU64::new(0));
     let failed_events = Arc::new(AtomicU64::new(0));
+    let attack_needles_injected = Arc::new(AtomicU64::new(0));
+    // For backfill + `--inject-attacks`, claim each of the 13 scenarios once
+    // when simulated time crosses 87%..=99% of `[start, end)`.
+    let backfill_attack_slots: Arc<[AtomicBool; ATTACK_SCENARIO_COUNT]> =
+        Arc::new(std::array::from_fn(|_| AtomicBool::new(false)));
     let request_log = match args.request_log.as_ref() {
         Some(path) => {
             let mut file = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
@@ -1091,6 +1301,80 @@ async fn run_blast_mode(
         }
         None => None,
     };
+
+    // Live (non-backfill) periodic correlated attack needle emitter routed
+    // through `bench::Router` so per-source tokens (`cloudflare`, `okta`,
+    // `linux_sysmon`, `windows_sysmon`, `aws_cloudtrail`) work cleanly.
+    let attack_handle = if inject_attacks && backfill.is_none() && attack_interval_secs > 0 {
+        let atk_world = world.clone();
+        let atk_router = router.clone();
+        let atk_totals = sent_totals.clone();
+        let atk_wire_failed = wire_bytes_failed.clone();
+        let atk_events_failed = failed_events.clone();
+        let atk_count = attack_needles_injected.clone();
+        let mut atk_stop = stop_rx.clone();
+        Some(tokio::spawn(async move {
+            let client = match Client::builder()
+                .connect_timeout(TokioDuration::from_secs(10))
+                .timeout(TokioDuration::from_secs(30))
+                .build()
+            {
+                Ok(c) => c,
+                Err(e) => {
+                    warn!("attack emitter: failed to build HTTP client: {e}");
+                    return;
+                }
+            };
+            let cf = CloudflareGenerator::new();
+            let okta = OktaGenerator::new();
+            let linux = LinuxSysmonGenerator::new();
+            let mut rng = event_core::rng::stream_rng(2_000);
+            let mut seq = 0u64;
+            info!(
+                "Correlated attack needle emitter active: every {}s ({} real attack chains)",
+                attack_interval_secs, ATTACK_SCENARIO_COUNT
+            );
+            let prime = attack_interval_secs.min(5);
+            tokio::select! {
+                _ = tokio::time::sleep(TokioDuration::from_secs(prime)) => {}
+                _ = atk_stop.wait_for(|&s| s) => return,
+            }
+            while !*atk_stop.borrow() {
+                let (name, evs) = {
+                    let w = atk_world.read();
+                    let ents = w.entities();
+                    if ents.is_empty() {
+                        break;
+                    }
+                    let target = pick_attack_target(seq as usize, ents);
+                    generate_attack_needle(seq, Utc::now(), target, &cf, &okta, &linux, &mut rng)
+                };
+                let sent = atk_router.send(&client, evs, max_retries).await;
+                {
+                    let mut totals = atk_totals.lock();
+                    totals.0 += sent.events_ok;
+                    totals.1 += sent.wire_bytes_ok;
+                }
+                atk_wire_failed.fetch_add(sent.wire_bytes_failed, Ordering::Relaxed);
+                atk_events_failed.fetch_add(sent.events_failed, Ordering::Relaxed);
+                if sent.events_ok > 0 {
+                    atk_count.fetch_add(1, Ordering::Relaxed);
+                    info!(
+                        "[ATTACK_NEEDLE] scenario={} seq={} events_ok={} events_failed={}",
+                        name, seq, sent.events_ok, sent.events_failed
+                    );
+                }
+                seq = seq.wrapping_add(1);
+                tokio::select! {
+                    _ = tokio::time::sleep(TokioDuration::from_secs(attack_interval_secs)) => {}
+                    _ = atk_stop.wait_for(|&s| s) => break,
+                }
+            }
+        }))
+    } else {
+        None
+    };
+
     let mut handles = Vec::new();
     for thread_id in 0..args.threads {
         let router = router.clone();
@@ -1107,6 +1391,8 @@ async fn run_blast_mode(
         let active_workers = active_workers.clone();
         let workers_done = workers_done.clone();
         let backfill = backfill.clone();
+        let backfill_attack_slots = backfill_attack_slots.clone();
+        let attack_needles_injected = attack_needles_injected.clone();
         let worker_world = world.clone();
         let batch_size = effective_batch_size;
         let max_inflight = inflight_per_thread;
@@ -1126,11 +1412,7 @@ async fn run_blast_mode(
                 .build()
                 .expect("Failed to create HTTP client");
 
-            let sysmon_gen = SysmonGenerator::new();
-            let winevt_gen = WindowsEventGenerator::new();
-            let proxy_gen = ProxyGenerator::new();
-            let apache_gen = ApacheGenerator::new();
-            let cloudtrail_gen = CloudTrailGenerator::new();
+            let gens = EventGenerators::new();
             // Seeded per worker when --seed is set (OS-seeded otherwise).
             let mut rng = event_core::rng::stream_rng(thread_id as u64 + 1);
 
@@ -1189,18 +1471,47 @@ async fn run_blast_mode(
                                 pending_needle_records.push(needle_rec);
                                 batch.push(needle_ev);
                             }
+                            if inject_attacks {
+                                let span_ms = (sched.end() - sched.start()).num_milliseconds().max(1);
+                                let pos_ms = (sim_time - sched.start()).num_milliseconds().max(0);
+                                let pct = (pos_ms.saturating_mul(100)) / span_ms;
+                                for slot in 0..ATTACK_SCENARIO_COUNT {
+                                    let threshold = 87i64 + slot as i64;
+                                    if pct >= threshold
+                                        && !backfill_attack_slots[slot].load(Ordering::Relaxed)
+                                        && !backfill_attack_slots[slot].swap(true, Ordering::AcqRel)
+                                    {
+                                        let ents = w.entities();
+                                        let target = pick_attack_target(slot, ents);
+                                        let (name, evs) = generate_attack_needle(
+                                            slot as u64,
+                                            sim_time,
+                                            target,
+                                            &gens.cloudflare,
+                                            &gens.okta,
+                                            &gens.linux_sysmon,
+                                            &mut rng,
+                                        );
+                                        info!(
+                                            "[ATTACK_NEEDLE:backfill] scenario={} ts={} events={}",
+                                            name,
+                                            sim_time.to_rfc3339(),
+                                            evs.len()
+                                        );
+                                        batch.extend(evs);
+                                        attack_needles_injected.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                }
+                            }
                         }
                         let entity = w.random_entity();
                         let event = generate_event(
                             sim_time,
                             entity,
                             w.entities(),
-                            &sysmon_gen,
-                            &winevt_gen,
-                            &proxy_gen,
-                            &apache_gen,
-                            &cloudtrail_gen,
-                            &spike::DEFAULT_MIX,
+                            &gens,
+                            &blast_mix,
+                            realistic_cfg,
                             &mut rng,
                         );
                         batch.push(event);
@@ -1403,6 +1714,9 @@ async fn run_blast_mode(
     for handle in handles {
         handle.await?;
     }
+    if let Some(h) = attack_handle {
+        let _ = h.await;
+    }
     stats_handle.abort();
 
     let (total, total_wire_bytes) = *sent_totals.lock();
@@ -1441,6 +1755,7 @@ async fn run_blast_mode(
         backfill_start: backfill.as_ref().map(|s| s.start().to_rfc3339()),
         backfill_end: backfill.as_ref().map(|s| s.end().to_rfc3339()),
         needles,
+        attack_needles_injected: attack_needles_injected.load(Ordering::Relaxed),
     }
     .write(args.summary_json.as_deref())?;
     info!(
@@ -2281,7 +2596,11 @@ async fn run_spike_mode(
         .spike_profile
         .as_ref()
         .expect("clap requires guarantees --spike-profile is present");
-    let profile = spike::SpikeProfile::load(profile_path)?;
+    let mut profile = spike::SpikeProfile::load(profile_path)?;
+    let realistic_cfg = resolve_realistic_config(&args)?;
+    if profile.baseline_mix.is_none() && realistic_cfg.is_some() {
+        profile.baseline_mix = Some(spike::REALISTIC_BASELINES_MIX);
+    }
 
     info!(
         "SPIKE MODE: baseline {:.0} EPS, {} rhythms (profile: {})",
@@ -2353,11 +2672,7 @@ async fn run_spike_mode(
                 .build()
                 .expect("Failed to create HTTP client");
 
-            let sysmon_gen = SysmonGenerator::new();
-            let winevt_gen = WindowsEventGenerator::new();
-            let proxy_gen = ProxyGenerator::new();
-            let apache_gen = ApacheGenerator::new();
-            let cloudtrail_gen = CloudTrailGenerator::new();
+            let gens = EventGenerators::new();
             let mut rng = rand::rngs::StdRng::from_os_rng();
 
             let sem = Arc::new(tokio::sync::Semaphore::new(max_inflight));
@@ -2397,12 +2712,9 @@ async fn run_spike_mode(
                                 sim_time,
                                 entity,
                                 w.entities(),
-                                &sysmon_gen,
-                                &winevt_gen,
-                                &proxy_gen,
-                                &apache_gen,
-                                &cloudtrail_gen,
+                                &gens,
                                 &mix,
+                                realistic_cfg,
                                 &mut rng,
                             );
                             batch.push(event);
@@ -2826,5 +3138,37 @@ mod tests {
             summary.get("needles").is_none(),
             "failed CloudTrail batches must never emit phantom needles into RunSummary"
         );
+    }
+
+    #[test]
+    fn resolve_realistic_config_validates_oom_stress_bounds() {
+        let default_args = Args::try_parse_from(["log-blaster", "--blast"]).unwrap();
+        assert!(resolve_realistic_config(&default_args).unwrap().is_none());
+
+        let realistic =
+            Args::try_parse_from(["log-blaster", "--blast", "--realistic-baselines"]).unwrap();
+        let cfg = resolve_realistic_config(&realistic).unwrap().unwrap();
+        assert!((cfg.oom_stress_rate - 0.05).abs() < 1e-9);
+
+        let custom = Args::try_parse_from([
+            "log-blaster",
+            "--blast",
+            "--realistic-baselines",
+            "--oom-stress",
+            "0.25",
+            "--inject-attacks",
+        ])
+        .unwrap();
+        let cfg2 = resolve_realistic_config(&custom).unwrap().unwrap();
+        assert!((cfg2.oom_stress_rate - 0.25).abs() < 1e-9);
+        assert!(custom.inject_attacks);
+
+        let too_high =
+            Args::try_parse_from(["log-blaster", "--blast", "--oom-stress", "0.95"]).unwrap();
+        assert!(resolve_realistic_config(&too_high).is_err());
+
+        let negative =
+            Args::try_parse_from(["log-blaster", "--blast", "--oom-stress=-0.1"]).unwrap();
+        assert!(resolve_realistic_config(&negative).is_err());
     }
 }

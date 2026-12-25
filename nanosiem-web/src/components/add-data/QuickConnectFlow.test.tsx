@@ -373,7 +373,9 @@ describe('QuickConnectFlow', () => {
     );
 
     const liveMeta = await screen.findByTestId('quick-parser-live-meta');
-    expect(liveMeta.textContent).toContain('OCSF 1.10.0 · gen 9 · 340 µs');
+    expect(liveMeta.textContent).toContain('OCSF 1.10.0 live');
+    expect(liveMeta.textContent).not.toContain('gen 9');
+    expect(liveMeta.textContent).not.toContain('340 µs');
     expect(screen.getByTestId('quick-verification-strip').textContent).toContain('94.0%');
     expect(screen.getByTestId('sample-preview-parsed-list').textContent).toContain('disposition=Allowed');
     expect(screen.getByTestId('quick-step-live').getAttribute('data-state')).toBe('done');
@@ -451,7 +453,7 @@ describe('QuickConnectFlow', () => {
 
     expect(await screen.findByTestId('quick-deterministic-badge')).toBeTruthy();
     expect(screen.getByTestId('quick-deterministic-badge').textContent).toContain(
-      'Deterministic draft · no AI',
+      'Deterministic draft (no AI)',
     );
 
     // 1. Open Coding Agent DetailSheet and verify secrets are redacted
@@ -490,9 +492,10 @@ describe('QuickConnectFlow', () => {
         }),
       ),
     );
-    expect((await screen.findByTestId('quick-parser-live-meta')).textContent).toContain(
-      'OCSF 1.10.0 · gen 12 · 190 µs',
-    );
+    const promotedMeta = (await screen.findByTestId('quick-parser-live-meta')).textContent ?? '';
+    expect(promotedMeta).toContain('OCSF 1.10.0 live');
+    expect(promotedMeta).not.toContain('gen 12');
+    expect(promotedMeta).not.toContain('190 µs');
   });
 
   it('disables Promote draft when 5-Gate fails and supports Syslog / Vector without push token', async () => {
@@ -766,7 +769,7 @@ describe('QuickConnectFlow', () => {
     expect(fallbackNotice.textContent).toContain('Connection refused');
     expect(fallbackNotice.textContent).toContain('keeping deterministic offline draft');
     expect(screen.getByTestId('quick-deterministic-badge').textContent).toContain(
-      'Deterministic draft · no AI',
+      'Deterministic draft (no AI)',
     );
     expect((screen.getByTestId('quick-promote-draft-btn') as HTMLButtonElement).disabled).toBe(false);
     expect(screen.queryByTestId('quick-forge-error')).toBeNull();

@@ -438,6 +438,13 @@ pub struct ValidateParserYamlReport {
     pub golden_total: usize,
     pub golden_passed: usize,
     pub golden_failures: Vec<String>,
+    /// Maximum sanitized embedded golden samples retained for cold replay on promotion
+    /// (`max(12, min(ir_branch_count, 64))`).
+    #[serde(default)]
+    pub embedded_golden_cap: usize,
+    /// Optional advisory warnings (for example when input samples exceed `embedded_golden_cap`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     pub verification: VerificationReport,
 }
 
@@ -1108,6 +1115,43 @@ impl ForgeAutoSynthesizer {
         is_repair: bool,
         replace_fingerprints: bool,
     ) -> Result<ForgeHotSwapResult> {
+        self.promote_parser_yaml_with_replace_mode_and_raw_vrl(
+            registry,
+            parser_yaml,
+            tenant_id,
+            fingerprint,
+            extra_fingerprints,
+            source_hint,
+            samples,
+            backend_used,
+            auto_parsers_dir,
+            allow_global_builtin_override,
+            is_repair,
+            replace_fingerprints,
+            false,
+        )
+    }
+
+    /// Extended variant of [`Self::promote_parser_yaml_with_replace_mode`] that also accepts an
+    /// explicit `allow_raw_vrl` privilege flag (strictly gated at the API boundary or read from a
+    /// PostgreSQL row persisted with `allow_raw_vrl = true`). Defaults to `false` everywhere else.
+    #[allow(clippy::too_many_arguments)]
+    pub fn promote_parser_yaml_with_replace_mode_and_raw_vrl(
+        &self,
+        registry: &ParserRegistry,
+        parser_yaml: &str,
+        tenant_id: Option<&str>,
+        fingerprint: Option<&str>,
+        extra_fingerprints: &[String],
+        source_hint: Option<&str>,
+        samples: &[String],
+        backend_used: Option<&str>,
+        auto_parsers_dir: Option<&Path>,
+        allow_global_builtin_override: bool,
+        is_repair: bool,
+        replace_fingerprints: bool,
+        allow_raw_vrl: bool,
+    ) -> Result<ForgeHotSwapResult> {
         let (parsed, parsed_yaml_meta) = validate_cold_parser_yaml_schema(parser_yaml)?;
 
         let raw_tenant = tenant_id.map(str::trim).filter(|s| !s.is_empty());
@@ -1290,7 +1334,12 @@ impl ForgeAutoSynthesizer {
         // P1-01: Treat deterministic YAML/golden validation errors (e.g. whitespace-only/empty
         // embedded goldens) as terminal rejection (`Ok(promoted=false)`), NEVER retryable `Err`
         // wedging `/readyz` during cold PG hydration!
-        let val_report = match validate_parser_yaml(parser_yaml, &effective_samples, None) {
+        let val_report = match validate_parser_yaml_with_options(
+            parser_yaml,
+            &effective_samples,
+            None,
+            allow_raw_vrl,
+        ) {
             Ok(rep) => rep,
             Err(val_err) => {
                 let mut verif = VerificationReport::default();
@@ -5015,9 +5064,32 @@ pub fn dry_run_cold_promote_yaml(
     source_hint: Option<&str>,
     is_builtin_override: bool,
 ) -> Result<ForgeHotSwapResult> {
+    dry_run_cold_promote_yaml_with_options(
+        parser_yaml,
+        tenant_id,
+        fingerprint,
+        extra_fingerprints,
+        source_hint,
+        is_builtin_override,
+        false,
+    )
+}
+
+/// Extended variant of [`dry_run_cold_promote_yaml`] honoring an explicitly authorized
+/// `allow_raw_vrl` privilege flag (gated strictly at the API boundary for unrestricted
+/// platform-global admins).
+pub fn dry_run_cold_promote_yaml_with_options(
+    parser_yaml: &str,
+    tenant_id: &str,
+    fingerprint: Option<&str>,
+    extra_fingerprints: &[String],
+    source_hint: Option<&str>,
+    is_builtin_override: bool,
+    allow_raw_vrl: bool,
+) -> Result<ForgeHotSwapResult> {
     let empty_registry = ParserRegistry::new();
     let bridge = ForgeAutoSynthesizer::offline();
-    bridge.promote_parser_yaml_with_options(
+    bridge.promote_parser_yaml_with_replace_mode_and_raw_vrl(
         &empty_registry,
         parser_yaml,
         Some(tenant_id),
@@ -5029,6 +5101,8 @@ pub fn dry_run_cold_promote_yaml(
         None,
         false,
         is_builtin_override,
+        false,
+        allow_raw_vrl,
     )
 }
 
@@ -5164,7 +5238,7 @@ pub fn validate_parser_yaml_with_options(
     let min_cov = clamp_min_entity_coverage(
         min_entity_coverage.unwrap_or(DEFAULT_MIN_ENTITY_COVERAGE),
     );
-    let mut report = ocsf_forge::verifier::verify_parser_with_contract_and_auto_normalize(
+    let (mut report, compiled_vrl) = ocsf_forge::verifier::verify_parser_with_contract_and_compiled(
         &profile,
         &validation_ir,
         &parsed.parser_vrl,
@@ -5248,8 +5322,8 @@ pub fn validate_parser_yaml_with_options(
     let mut golden_failures = Vec::new();
     let mut golden_passed = 0usize;
     if !parsed.golden_samples.is_empty() {
-        match compile_vrl_safe(&parsed.parser_vrl) {
-            Ok(compiled) => {
+        match compiled_vrl.as_ref() {
+            Some(compiled) => {
                 let golden_hints = ocsf_forge::OcsfNormalizeHints {
                     vendor_name: (!validation_ir.vendor_name.trim().is_empty())
                         .then_some(validation_ir.vendor_name.as_str()),
@@ -5304,10 +5378,37 @@ pub fn validate_parser_yaml_with_options(
                     }
                 }
             }
-            Err(compile_err) => {
+            None => {
+                let compile_err = report
+                    .errors
+                    .iter()
+                    .find(|e| e.code == "VRL_COMPILE_ERROR")
+                    .map(|e| e.message.as_str())
+                    .unwrap_or("Gate-1 VRL compile failed");
                 golden_failures.push(format!("safe VRL compile failed: {compile_err}"));
             }
         }
+    }
+
+    let ir_branch_count = parsed.ir.as_ref().map_or(0, |ir| ir.router.branches.len());
+    let embedded_golden_cap =
+        ocsf_forge::vrl_compiler::recommended_embedded_golden_cap(ir_branch_count);
+    let input_golden_count = parsed.golden_samples.len().max(sample_lines.len());
+    let mut advisory_warnings = Vec::new();
+    if input_golden_count > embedded_golden_cap {
+        let msg = format!(
+            "input supplies {input_golden_count} golden/sample events, exceeding the embedded cold-replay cap of {embedded_golden_cap}; promotion retains up to {embedded_golden_cap} samples stratified round-robin across exercised IR branches"
+        );
+        report.warnings.push(Diagnostic {
+            gate: "gate2_runtime".to_string(),
+            code: "GOLDEN_CAP_EXCEEDED".to_string(),
+            attribute_path: "$samples".to_string(),
+            message: msg.clone(),
+            suggestion: Some(format!(
+                "Supply at most {embedded_golden_cap} representative samples covering all IR branches, or rely on round-robin branch stratification during promotion."
+            )),
+        });
+        advisory_warnings.push(msg);
     }
 
     let all_ok = report.passed && golden_failures.is_empty();
@@ -5318,6 +5419,8 @@ pub fn validate_parser_yaml_with_options(
         golden_total: parsed.golden_samples.len(),
         golden_passed,
         golden_failures,
+        embedded_golden_cap,
+        warnings: advisory_warnings,
         verification: report,
     })
 }
@@ -11304,5 +11407,133 @@ parser_vrl: |
             .unwrap();
         assert_eq!(del_rep.total_found, 0, "deleted parser must not resurrect: {del_rep:?}");
         assert_eq!(del_rep.loaded_ok, 0);
+    }
+
+    #[test]
+    fn dry_run_cold_promote_and_replace_mode_honor_allow_raw_vrl_strictly() {
+        let samples = vec![
+            r#"{"ts":"2026-07-15T12:00:00Z","src":"192.0.2.10","dst":"198.51.100.20","bytes":128}"#
+                .to_string(),
+            r#"{"ts":"2026-07-15T12:01:00Z","src":"192.0.2.11","dst":"198.51.100.21","bytes":256}"#
+                .to_string(),
+        ];
+        // Hand-written raw VRL parser with NO `ir:` block
+        let raw_vrl = r#"raw = string!(.message)
+p, err = parse_json(raw)
+if err != null || !is_object(p) {
+    . = {
+        "class_uid": 0,
+        "class_name": "Base Event",
+        "category_uid": 0,
+        "category_name": "Uncategorized",
+        "activity_id": 0,
+        "activity_name": "Unknown",
+        "type_uid": 0,
+        "severity_id": 1,
+        "severity": "Informational",
+        "status_id": 0,
+        "status": "Unknown",
+        "time": to_unix_timestamp(now(), unit: "milliseconds"),
+        "raw_data": raw,
+        "metadata": {
+            "version": "1.10.0",
+            "uid": uuid_v4(),
+            "log_source": "raw_net",
+            "product": { "name": "RawNet", "vendor_name": "Acme" }
+        }
+    }
+    return .
+}
+p = object!(p)
+ts_str = string!(get!(p, ["ts"]))
+t, _ = parse_timestamp(ts_str, "%+")
+. = {
+    "class_uid": 4001,
+    "class_name": "Network Activity",
+    "category_uid": 4,
+    "category_name": "Network Activity",
+    "activity_id": 1,
+    "activity_name": "Open",
+    "type_uid": 400101,
+    "severity_id": 1,
+    "severity": "Informational",
+    "status_id": 1,
+    "status": "Success",
+    "time": to_unix_timestamp(t, unit: "milliseconds"),
+    "raw_data": raw,
+    "src_endpoint": { "ip": string!(get!(p, ["src"])) },
+    "dst_endpoint": { "ip": string!(get!(p, ["dst"])) },
+    "traffic": { "bytes": int!(get!(p, ["bytes"])) },
+    "metadata": {
+        "version": "1.10.0",
+        "uid": uuid_v4(),
+        "log_source": "raw_net",
+        "product": { "name": "RawNet", "vendor_name": "Acme" }
+    }
+}
+"#;
+        let raw_yaml = format!(
+            "name: raw_net_ocsf\ndisplay_name: RawNet\nversion: \"1.0.0\"\nocsf_version: \"1.10.0\"\nmatch_values:\n  - raw_net\nvendor: Acme\nproduct: RawNet\nparser_vrl: |\n{}\nsamples:\n  - raw: '{}'\n    expect:\n      class_uid: 4001\n      activity_id: 1\n  - raw: '{}'\n    expect:\n      class_uid: 4001\n      activity_id: 1\n",
+            raw_vrl
+                .lines()
+                .map(|l| format!("  {l}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            samples[0],
+            samples[1]
+        );
+
+        // 1. Default (`allow_raw_vrl = false`) MUST still fail-closed with RAW_VRL_REQUIRES_IR!
+        let denied = dry_run_cold_promote_yaml(&raw_yaml, "default", None, &[], Some("raw_net"), false)
+            .expect("dry_run returns deterministic rejection");
+        assert!(!denied.promoted, "raw VRL without allow_raw_vrl must be rejected");
+        assert!(
+            denied.diagnostics.iter().any(|d| d.code == "RAW_VRL_REQUIRES_IR"),
+            "expected RAW_VRL_REQUIRES_IR, got {:?}",
+            denied.diagnostics
+        );
+
+        // 2. Explicit `allow_raw_vrl = true` passes cold precheck AND promotes cleanly!
+        let allowed = dry_run_cold_promote_yaml_with_options(
+            &raw_yaml,
+            "default",
+            None,
+            &[],
+            Some("raw_net"),
+            false,
+            true,
+        )
+        .expect("dry_run with allow_raw_vrl=true");
+        assert!(
+            allowed.promoted,
+            "raw VRL with allow_raw_vrl=true should pass cold precheck, reason={:?}, diags={:?}",
+            allowed.rejection_reason,
+            allowed.diagnostics
+        );
+
+        // 3. Direct promote via `promote_parser_yaml_with_replace_mode_and_raw_vrl(..., true)`
+        let reg = ParserRegistry::new();
+        let bridge = ForgeAutoSynthesizer::offline();
+        let live = bridge
+            .promote_parser_yaml_with_replace_mode_and_raw_vrl(
+                &reg,
+                &raw_yaml,
+                Some("default"),
+                None,
+                &[],
+                Some("raw_net"),
+                &[],
+                Some("direct_promote"),
+                None,
+                false,
+                false,
+                true,
+                true,
+            )
+            .expect("live raw VRL promote");
+        assert!(live.promoted, "reason={:?}", live.rejection_reason);
+        let parsed = reg.parse_raw_for_tenant("default", Some("raw_net"), &samples[0], 1_784_116_800_000, 0);
+        assert_eq!(parsed.class_uid, 4001);
+        assert_eq!(parsed.payload["src_endpoint"]["ip"], "192.0.2.10");
     }
 }

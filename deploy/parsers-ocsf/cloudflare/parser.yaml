@@ -306,8 +306,9 @@ parser_vrl: |
           rule_desc = string(p.Description) ?? ""
           if rule_desc == "" { rule_desc = string(p.WAFRuleMessage) ?? "" }
 
-          for_each(["SecurityLevel", "BotScoreSrc", "JA3Hash", "ClientSSLProtocol", "ClientSSLCipher", "CacheCacheStatus", "ZoneName", "EdgeColoCode", "ClientDeviceType", "ClientIPClass", "Source", "Kind", "WAFProfile"]) -> |_i, key| {
-              v = to_string(get(p, [key]) ?? "") ?? ""
+          for_each(["SecurityLevel", "BotScoreSrc", "JA3Hash", "JA4", "JA4Signals", "ClientSSLProtocol", "ClientSSLCipher", "CacheCacheStatus", "ZoneName", "EdgeColoCode", "ClientDeviceType", "ClientIPClass", "Source", "Kind", "WAFProfile"]) -> |_i, key| {
+              raw_v = get(p, [key]) ?? null
+              v = if is_object(raw_v) || is_array(raw_v) { encode_json(raw_v) } else { to_string(raw_v) ?? "" }
               if v != "" { unmapped = set!(unmapped, [downcase(key)], v) }
           }
           ort = to_int(p.OriginResponseTime) ?? 0

@@ -1,0 +1,42 @@
+slug: gcp_bigquery_export_burst
+name: GCP BigQuery export / extraction burst
+description: Detects sudden bursts of BigQuery export, extract, ReadRows, or bulk query jobs per cloud principal outside its established baseline.
+family: cloud_iam
+mode: rate_burst
+privileged: false
+default_enabled: false
+default_shadow: true
+spec:
+  match:
+    class_uids: [6003]
+    source_types: [gcp_audit]
+    where:
+      - field: api.service.name
+        op: contains
+        value: bigquery
+      - field: api.operation
+        op: contains_any
+        values:
+          - export
+          - extract
+          - readrows
+          - tabledata
+          - insertjob
+          - query
+      - field: status_id
+        op: eq
+        value: "1"
+  subject:
+    fields:
+      - actor.user.name
+      - actor.user.uid
+    kind: principal
+    normalizer: cloud_principal
+  thresholds:
+    min_active_days: 3
+    surprise_floor_bits: 6.5
+    burst_multiplier: 4.0
+    burst_floor: 20.0
+    fleet_common_damping: true
+  limits:
+    max_edges_per_tenant: 50000

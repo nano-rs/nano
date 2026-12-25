@@ -3,6 +3,7 @@
 import React from 'react';
 import { Table as UITable, TableHeader, TableBody, TableRow, TableHead, TableCell } from '@/components/ui/table';
 import { InfoTip } from '@/components/ui/info-tip';
+import { StatusText, type StatusTone } from '@/components/ui/status-text';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
 import { ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, BookOpen, ArrowUp, ArrowDown, ArrowUpDown, Copy, Check, Table, Download } from 'lucide-react';
 import { IpIdentityPopover } from './IpIdentityPopover';
@@ -206,34 +207,69 @@ const FIELD_TO_ENTITY_TYPE: Record<string, string> = {
   url: 'url', http_referrer: 'url',
 };
 
-/** Map ai_verdict + ai_confidence to left-border severity styling */
-function getAiVerdictRowClass(fields: Record<string, unknown>): string {
-  const verdict = typeof fields.ai_verdict === 'string' ? fields.ai_verdict.toUpperCase() : null;
-  if (!verdict) return '';
+interface AiVerdictDisplay {
+  raw: string;
+  tone: StatusTone;
+  dot: boolean;
+  highConfidence: boolean;
+  confidence: number | null;
+  rowBgClass: string;
+}
 
-  const confidence = typeof fields.ai_confidence === 'number' ? fields.ai_confidence : 0;
+/** Map ai_verdict + ai_confidence to calm text-verdict semantics (no left-border accents). */
+function resolveAiVerdict(fields: Record<string, unknown>): AiVerdictDisplay | null {
+  const raw = typeof fields.ai_verdict === 'string' ? fields.ai_verdict.trim() : '';
+  if (!raw) return null;
 
-  // Red: confirmed bad verdicts
+  const verdict = raw.toUpperCase();
+  const confidence = typeof fields.ai_confidence === 'number' ? fields.ai_confidence : null;
+  const highConfidence = confidence !== null && confidence >= 0.7;
+
+  // Confirmed bad verdicts
   if (['TP', 'MALICIOUS', 'EXFILTRATION', 'CRITICAL', 'HIGH'].includes(verdict)) {
-    return confidence >= 0.7
-      ? 'border-l-2 border-l-red-500 bg-red-500/5 rounded-l-sm'
-      : 'border-l-2 border-l-red-400/60 rounded-l-sm';
+    return {
+      raw,
+      tone: 'danger',
+      dot: true,
+      highConfidence,
+      confidence,
+      rowBgClass: highConfidence ? 'bg-destructive/5' : '',
+    };
   }
 
-  // Amber: suspicious / needs attention
+  // Suspicious / needs attention
   if (['SUSPICIOUS', 'ANOMALOUS', 'MEDIUM'].includes(verdict)) {
-    return confidence >= 0.7
-      ? 'border-l-2 border-l-amber-500 bg-amber-500/5 rounded-l-sm'
-      : 'border-l-2 border-l-amber-400/60 rounded-l-sm';
+    return {
+      raw,
+      tone: 'warning',
+      dot: true,
+      highConfidence,
+      confidence,
+      rowBgClass: highConfidence ? 'bg-warning/5' : '',
+    };
   }
 
-  // Error states: muted warning
+  // Error states
   if (['ERROR', 'PARSE_ERROR', 'MISMATCH_ERROR', 'INSUFFICIENT_DATA'].includes(verdict)) {
-    return 'border-l-2 border-l-muted-foreground/40 rounded-l-sm';
+    return {
+      raw,
+      tone: 'neutral',
+      dot: true,
+      highConfidence: false,
+      confidence,
+      rowBgClass: '',
+    };
   }
 
-  // Benign / FP / NORMAL / SKIPPED: no highlight
-  return '';
+  // Benign / FP / NORMAL / SKIPPED: plain neutral text, no dot or tint
+  return {
+    raw,
+    tone: 'neutral',
+    dot: false,
+    highConfidence: false,
+    confidence,
+    rowBgClass: '',
+  };
 }
 
 function isUdmColumn(k: string): boolean {
@@ -629,14 +665,14 @@ export function PaginatedTable({
   return (
     <TooltipProvider>
       <div className="w-full min-w-0">
-        <div className="overflow-hidden rounded-lg border border-border bg-card flex flex-col">
-          <div className="py-2 px-3 border-b border-border flex items-center gap-1.5 font-mono text-[10.5px] tracking-[0.12em] uppercase text-foreground/70 font-semibold">
-            <span className="mr-1 inline-flex items-center gap-1.5">
-              <Table className="w-[12px] h-[12px] text-primary"/>
+        <div className="overflow-hidden rounded-md border border-border bg-card flex flex-col">
+          <div className="py-2 px-3 border-b border-border flex items-center gap-1.5 text-[11px] font-medium text-muted-foreground">
+            <span className="mr-1 inline-flex items-center gap-1.5 text-foreground/85">
+              <Table className="w-3 h-3 text-primary" strokeWidth={1.5} />
               Table
             </span>
             <span className="flex-1"/>
-            <span className="text-foreground/70 text-[11px] font-medium tracking-wide normal-case">
+            <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
               {startRow.toLocaleString()}–{endRow.toLocaleString()} of {effectiveTotal.toLocaleString()}
             </span>
             {onDownload && (
@@ -646,7 +682,7 @@ export function PaginatedTable({
                 title="Download results"
                 className="ml-1 p-1 rounded text-muted-foreground hover:text-primary hover:bg-primary/10 transition-colors"
               >
-                <Download className="w-[12px] h-[12px]"/>
+                <Download className="w-3 h-3" strokeWidth={1.5} />
               </button>
             )}
           </div>
@@ -673,7 +709,7 @@ export function PaginatedTable({
                       ref={(node) => {
                         headerRefs.current[key] = node;
                       }}
-                      className="group relative px-3 py-2 text-[10.5px] font-mono uppercase tracking-[0.12em] text-muted-foreground/80 cursor-pointer hover:text-foreground select-none"
+                      className="group relative px-3 py-2 text-[11px] font-medium text-muted-foreground cursor-pointer hover:text-foreground select-none"
                       title={sortsPageOnly ? 'Sorting current page' : undefined}
                       onClick={() => {
                         if (suppressSortRef.current) return;
@@ -715,9 +751,11 @@ export function PaginatedTable({
               </TableRow>
             </TableHeader>
             <TableBody>
-              {pageRows.map((result, idx) => (
-                <TableRow key={result.id} className={`group border-b border-border/50 transition-colors hover:bg-foreground/[0.03] ${idx % 2 === 0 ? '' : ''} ${result.fields ? getAiVerdictRowClass(result.fields) : ''}`}>
-                  {result.fields && columns.map(key => {
+              {pageRows.map((result) => {
+                const aiVerdict = result.fields ? resolveAiVerdict(result.fields) : null;
+                return (
+                <TableRow key={result.id} className={cn('group border-b border-border/50 transition-colors hover:bg-foreground/[0.03]', aiVerdict?.rowBgClass)}>
+                  {result.fields && columns.map((key) => {
                     const value = result.fields[key];
                     const isAggregate = aggregateColumns.has(key);
                     // Only make string grouping fields clickable
@@ -733,6 +771,37 @@ export function PaginatedTable({
                     const shownValue = isExpanded || !isLongValue
                       ? displayValue
                       : displayValue.substring(0, truncateAt);
+
+                    // AI verdict cell: clear semantic text indicator instead of colored left-border bars
+                    if (key === 'ai_verdict' && aiVerdict) {
+                      const confidenceTip =
+                        aiVerdict.confidence !== null
+                          ? `Confidence ${Math.round(aiVerdict.confidence * 100)}%`
+                          : undefined;
+                      return (
+                        <TableCell
+                          key={key}
+                          className={cn(
+                            'group/cell px-3 py-1.5 align-top',
+                            isClickable && 'cursor-pointer hover:bg-primary/15',
+                          )}
+                          onClick={isClickable ? () => handleCellClick(key, value) : undefined}
+                          title={isClickable ? 'Click to see matching events' : confidenceTip}
+                        >
+                          <div className="flex items-center gap-1.5">
+                            <StatusText
+                              tone={aiVerdict.tone}
+                              dot={aiVerdict.dot}
+                              className={cn(aiVerdict.highConfidence && 'font-semibold')}
+                              title={confidenceTip}
+                            >
+                              {aiVerdict.raw}
+                            </StatusText>
+                            <CopyCellButton value={displayValue} />
+                          </div>
+                        </TableCell>
+                      );
+                    }
 
                     // Sparkline: render inline bar chart instead of raw array
                     const isTime = isTimeColumn(key);
@@ -850,10 +919,10 @@ export function PaginatedTable({
                                       e.stopPropagation();
                                       onAddToNotebook(cellEntityType, value);
                                     }}
-                                    className="ml-1 text-amber-500 hover:text-amber-400 shrink-0 opacity-0 group-hover:opacity-100 transition-opacity"
+                                    className="ml-1 text-warning hover:text-warning/80 shrink-0 opacity-0 group-hover:opacity-100 focus-visible:opacity-100 transition-opacity"
                                     title={`Add ${cellEntityType} to notebook`}
                                   >
-                                    <BookOpen className="w-3.5 h-3.5" />
+                                    <BookOpen className="w-3.5 h-3.5" strokeWidth={1.5} />
                                   </button>
                                 </TooltipTrigger>
                                 <TooltipContent side="top" className="bg-card border-border text-xs">
@@ -869,20 +938,21 @@ export function PaginatedTable({
                     );
                   })}
                 </TableRow>
-              ))}
+                );
+              })}
             </TableBody>
           </UITable>
           </div>
 
-          {/* Pagination controls — mockup: Rows select left, Page X of Y + « ‹ › » right. */}
-          <div className="border-t border-border px-3 py-2 flex items-center gap-3 font-mono text-[10.5px] text-muted-foreground tracking-wide">
+          {/* Pagination controls — Rows select left, Page X of Y + « ‹ › » right. */}
+          <div className="border-t border-border px-3 py-2 flex items-center gap-3 text-[11px] text-muted-foreground">
             {onPageSizeChange && (
               <span className="flex items-center gap-2">
-                <span className="uppercase tracking-[0.12em] text-[9.5px] font-semibold">Rows</span>
+                <span className="text-[11px] font-medium text-muted-foreground">Rows</span>
                 <select
                   value={pageSize}
                   onChange={(e) => onPageSizeChange(Number(e.target.value))}
-                  className="bg-background border border-border rounded px-1.5 py-0.5 text-foreground text-[11px] outline-none hover:border-border/80 cursor-pointer"
+                  className="bg-background border border-border rounded-sm px-1.5 py-0.5 font-mono tabular-nums text-foreground text-[11px] outline-none hover:border-border/80 cursor-pointer"
                 >
                   {PAGE_SIZE_OPTIONS.map((n) => (
                     <option key={n} value={n}>
@@ -893,7 +963,7 @@ export function PaginatedTable({
               </span>
             )}
             <span className="flex-1"/>
-            <span className="text-foreground/90 text-[11px] normal-case tracking-normal font-medium">
+            <span className="text-foreground/90 text-[11px] font-medium tabular-nums">
               Page {displayPage + 1} of {totalPages}
             </span>
             <div className="flex items-center gap-0.5">

@@ -33,11 +33,11 @@ export const CopyButton = forwardRef<
     >
       {state === 'copied' ? (
         <>
-          <Check className="w-3 h-3 text-emerald-500" strokeWidth={1.5} /> Copied
+          <Check className="w-3 h-3 text-success" strokeWidth={1.5} /> Copied
         </>
       ) : state === 'failed' ? (
         <>
-          <Copy className="w-3 h-3 text-amber-500" strokeWidth={1.5} /> Select and copy
+          <Copy className="w-3 h-3 text-warning" strokeWidth={1.5} /> Select and copy
         </>
       ) : (
         <>

@@ -99,6 +99,9 @@ mod direct_ocsf;
 pub const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum HTTP request body size on `/internal/*` control-plane routes (2 MiB; P0-2).
 pub const MAX_INTERNAL_CONTROL_BODY_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum HTTP request body size on `PUT /internal/baseline/definitions` (16 MiB so multi-tenant
+/// dynamic baseline definition pushes never hit the 2 MiB default internal JSON cap; P1-20).
+pub const MAX_INTERNAL_BASELINE_DEFINITIONS_BODY_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum HTTP request body size on `POST /internal/wal/ingest-batch` (20 MiB to accept up to
 /// 16 MiB base64-encoded Durable Object WAL flush envelopes).
 pub const MAX_INTERNAL_WAL_INGEST_BODY_BYTES: usize = 20 * 1024 * 1024;
@@ -162,6 +165,8 @@ pub const CONTROL_STATE_SUBDIR: &str = "control_state";
 pub const DYNAMIC_TOKENS_STATE_FILE: &str = "dynamic_tokens.json";
 /// Persisted Tier-0 real-time detection rule specs filename.
 pub const TIER0_RULES_STATE_FILE: &str = "tier0_rules.json";
+/// Persisted dynamic baseline definitions & built-in relation toggles filename.
+pub const BASELINE_DEFINITIONS_STATE_FILE: &str = "baseline_definitions.json";
 /// Admin-scope token env var and header (Wave 6B, R3-a3-10).
 pub const INTERNAL_ADMIN_TOKEN_ENV: &str = "NANO_INTERNAL_ADMIN_TOKEN";
 pub const INTERNAL_ADMIN_TOKEN_HEADER: &str = "X-Nano-Internal-Admin-Token";
@@ -1178,6 +1183,49 @@ pub fn load_persisted_tier0_rules(
     Ok(Some(report))
 }
 
+/// Atomically persist dynamic baseline definitions & built-in toggles to
+/// `<control_state_dir>/baseline_definitions.json` so restarts never lose custom definitions.
+pub fn persist_baseline_definitions_atomic(
+    control_state_dir: &Path,
+    payload: &crate::storage::behavior_definitions::SpoolBaselineDefinitionsPayload,
+) -> anyhow::Result<PathBuf> {
+    let path = control_state_dir.join(BASELINE_DEFINITIONS_STATE_FILE);
+    let bytes = serde_json::to_vec_pretty(payload)?;
+    if std::fs::read(&path).is_ok_and(|cur| cur == bytes) {
+        return Ok(path);
+    }
+    write_control_state_atomic(&path, &bytes, false)?;
+    Ok(path)
+}
+
+/// Reload persisted dynamic baseline definitions from
+/// `<control_state_dir>/baseline_definitions.json` into `ledger` on startup before binding
+/// listeners. Returns `Ok(None)` when no persisted file exists.
+pub fn load_persisted_baseline_definitions(
+    control_state_dir: &Path,
+    ledger: &crate::storage::behavior_ledger::BehaviorLedgerHandle,
+) -> anyhow::Result<Option<crate::storage::behavior_definitions::BaselineDefinitionsSyncResponse>> {
+    let path = control_state_dir.join(BASELINE_DEFINITIONS_STATE_FILE);
+    let raw = match std::fs::read(&path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let parsed: serde_json::Value = serde_json::from_slice(&raw)?;
+    let (compiled, report) =
+        crate::storage::behavior_definitions::CompiledBaselineDefinitions::compile_lenient_from_json_value(
+            parsed,
+        )
+        .map_err(|err| {
+            anyhow::anyhow!(
+                "invalid persisted baseline definitions in {}: {err}",
+                path.display()
+            )
+        })?;
+    let report = ledger.replace_baseline_definitions_compiled(compiled, report);
+    Ok(Some(report))
+}
+
 /// Atomically persist the pushed source-type -> zone map to
 /// `<control_state_dir>/source_timezones.json` (round 3 a6-16), so a restart applies the zones
 /// before the API's next push instead of reading device-local times as UTC until then.
@@ -1252,6 +1300,8 @@ pub struct IngestServerConfig {
     /// Optional CrowdStrike FDR lookup (`aidmaster` / `managedassets` / `userinfo`) ingestion
     /// callback mounted at `POST /internal/entity-directory/fdr-lookups`.
     pub fdr_lookups_handler: Option<FdrLookupsIngestHandler>,
+    /// Optional Continuous Behavior Ledger handle mounted at `/internal/baseline/{entity,routes,learn-only}`.
+    pub behavior_ledger: Option<Arc<crate::storage::behavior_ledger::BehaviorLedgerHandle>>,
     /// Optional directory for persisting & reloading auto-forged `*/parser.yaml` files across
     /// restarts (defaults to `NANO_OCSF_AUTO_PARSERS_DIR` or `<NANO_OCSF_DATA_DIR>/auto_parsers`).
     pub auto_parsers_dir: Option<PathBuf>,
@@ -1451,6 +1501,7 @@ impl std::fmt::Debug for IngestServerConfig {
                 &self.enrichment_reload_handler.is_some(),
             )
             .field("has_fdr_lookups_handler", &self.fdr_lookups_handler.is_some())
+            .field("has_behavior_ledger", &self.behavior_ledger.is_some())
             .field("auto_parsers_dir", &self.auto_parsers_dir)
             .field("control_state_dir", &self.control_state_dir)
             .field("has_forge", &self.forge.is_some())
@@ -1694,6 +1745,7 @@ impl Default for IngestServerConfig {
             enrichment_grant: EnrichmentGrant::all_enabled(),
             enrichment_reload_handler: None,
             fdr_lookups_handler: None,
+            behavior_ledger: None,
             auto_parsers_dir: default_auto_parsers_dir_from_env(),
             control_state_dir: default_control_state_dir_from_env(),
             forge: None,
@@ -2079,6 +2131,11 @@ pub struct ForgePromoteRequest {
     /// and CAS compensation). Additive and default-false for N-1 compatibility.
     #[serde(default)]
     pub replace_fingerprints: bool,
+    /// Privileged raw-VRL opt-in allowing hand-written VRL without declarative `ir:` when
+    /// authorized by an unrestricted platform-global admin at the API boundary (or hydrated from
+    /// a Postgres row persisted with `allow_raw_vrl = true`). Defaults to `false`.
+    #[serde(default)]
+    pub allow_raw_vrl: bool,
 }
 
 /// Response body for `GET /internal/parsers/forge/status`.
@@ -3566,6 +3623,8 @@ pub(crate) struct ServerState {
     enrichment_grant: EnrichmentGrant,
     enrichment_reload_handler: Option<EnrichmentReloadHandler>,
     fdr_lookups_handler: Option<FdrLookupsIngestHandler>,
+    behavior_ledger: Arc<crate::storage::behavior_ledger::BehaviorLedgerHandle>,
+    behavior_ledger_configured: bool,
     forge: Arc<ForgeAutoSynthesizer>,
     pub(crate) auto_parsers_dir: Option<PathBuf>,
     /// FABLE wave 1 (scenario A): Postgres revisions + delete tombstones per forged parser,
@@ -5372,9 +5431,18 @@ fn build_router_with_config_inner(
     let pause_gate = config
         .pause_gate
         .unwrap_or_else(|| Arc::new(IngestPauseGate::new()));
+    let behavior_ledger_configured = config.behavior_ledger.is_some();
+    let behavior_ledger = config.behavior_ledger.unwrap_or_else(|| {
+        Arc::new(
+            crate::storage::behavior_ledger::BehaviorLedgerHandle::new_in_memory(
+                crate::storage::behavior_ledger::BehaviorLedgerConfig::default(),
+            ),
+        )
+    });
 
-    // A4.4: Reload persisted dynamic ingest token hashes and Tier-0 detection rules BEFORE
-    // returning the router / binding listeners so restarts never open a blind window or 401 outage.
+    // A4.4: Reload persisted dynamic ingest token hashes, Tier-0 detection rules, source timezones,
+    // and dynamic baseline definitions BEFORE returning the router / binding listeners so restarts
+    // never open a blind window or 401 outage.
     if let Some(ref cs_dir) = control_state_dir {
         if dynamic_tokens.list_tokens().is_empty() {
             match load_persisted_dynamic_tokens(cs_dir, &dynamic_tokens) {
@@ -5428,6 +5496,24 @@ fn build_router_with_config_inner(
                     dir = %cs_dir.display(),
                     error = %err,
                     "Failed to reload persisted source timezones on startup"
+                ),
+            }
+        }
+        if behavior_ledger.baseline_definitions_snapshot().is_empty() {
+            match load_persisted_baseline_definitions(cs_dir, &behavior_ledger) {
+                Ok(Some(rep)) => tracing::info!(
+                    dir = %cs_dir.display(),
+                    revision = rep.revision,
+                    tenants = rep.tenants,
+                    builtin_overrides = rep.builtin_overrides,
+                    active_definitions = rep.active_definitions,
+                    "Reloaded persisted dynamic baseline definitions on startup"
+                ),
+                Ok(None) => {}
+                Err(err) => tracing::warn!(
+                    dir = %cs_dir.display(),
+                    error = %err,
+                    "Failed to reload persisted dynamic baseline definitions on startup"
                 ),
             }
         }
@@ -5508,6 +5594,8 @@ fn build_router_with_config_inner(
         enrichment_grant: config.enrichment_grant,
         enrichment_reload_handler: config.enrichment_reload_handler,
         fdr_lookups_handler: config.fdr_lookups_handler,
+        behavior_ledger,
+        behavior_ledger_configured,
         forge,
         forge_control: config.forge_control.unwrap_or_else(|| {
             Arc::new(
@@ -5697,11 +5785,44 @@ fn build_router_with_config_inner(
             "/internal/enrichment/lookup",
             post(handle_internal_enrichment_lookup_batch),
         )
+        .route(
+            "/internal/baseline/entity",
+            get(handle_internal_baseline_entity),
+        )
+        .route(
+            "/internal/baseline/routes",
+            get(handle_internal_baseline_routes),
+        )
+        .route(
+            "/internal/baseline/learn-only",
+            post(handle_internal_baseline_learn_only),
+        )
+        .route(
+            "/internal/baselines/status",
+            get(handle_internal_baselines_status),
+        )
         .route_layer(axum::middleware::from_fn_with_state(
             state.clone(),
             require_internal_control_auth,
         ))
         .layer(DefaultBodyLimit::max(max_internal_body));
+
+    // Dedicated 16 MiB body cap for `/internal/baseline/definitions` so multi-tenant dynamic
+    // baseline snapshots never hit the 2 MiB default `/internal/*` JSON cap (P1-20), while
+    // keeping identical fail-closed internal control auth!
+    let baseline_definitions_internal_router = Router::new()
+        .route(
+            "/internal/baseline/definitions",
+            put(handle_internal_baseline_put_definitions)
+                .get(handle_internal_baseline_get_definitions),
+        )
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            require_internal_control_auth,
+        ))
+        .layer(DefaultBodyLimit::max(
+            MAX_INTERNAL_BASELINE_DEFINITIONS_BODY_BYTES,
+        ));
 
     // Vector native mTLS control plane accepts either the internal control token OR admin token,
     // failing closed before JSON extraction under the same 2 MiB internal body cap.
@@ -5754,6 +5875,7 @@ fn build_router_with_config_inner(
     ingest_router
         .merge(probe_router)
         .merge(internal_router)
+        .merge(baseline_definitions_internal_router)
         .merge(fdr_lookups_internal_router)
         .merge(wal_ingest_internal_router)
         .merge(vector_native_internal_router)
@@ -8257,6 +8379,7 @@ async fn handle_forge_promote(
         req.allow_global_builtin_override && explicit_tenant.is_none();
     let is_repair = req.is_repair;
     let replace_fingerprints = req.replace_fingerprints;
+    let allow_raw_vrl = req.allow_raw_vrl;
     let primary_fp = req
         .fingerprint
         .as_deref()
@@ -8369,7 +8492,7 @@ async fn handle_forge_promote(
                 }
             }
         }
-        let outcome = forge.promote_parser_yaml_with_replace_mode(
+        let outcome = forge.promote_parser_yaml_with_replace_mode_and_raw_vrl(
             &registry,
             &parser_yaml,
             explicit_tenant.as_deref(),
@@ -8382,6 +8505,7 @@ async fn handle_forge_promote(
             allow_global_builtin_override,
             is_repair,
             replace_fingerprints,
+            allow_raw_vrl,
         )?;
         if outcome.promoted {
             if let Some(name) = ledger_name.as_deref() {
@@ -11563,6 +11687,490 @@ async fn handle_internal_enrichment_reload(
             "generation": generation,
         })),
     )
+}
+
+#[derive(Debug, Deserialize)]
+struct BaselineEntityQuery {
+    #[serde(default)]
+    tenant: Option<String>,
+    subject: String,
+    #[serde(default)]
+    denied_sources: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BaselineRoutesQuery {
+    #[serde(default)]
+    tenant: Option<String>,
+    host: String,
+    #[serde(default)]
+    denied_sources: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BaselineLearnOnlyRequest {
+    #[serde(default)]
+    tenant_id: Option<String>,
+    #[serde(default)]
+    source_type: Option<String>,
+    #[serde(default)]
+    parser_version: Option<String>,
+    #[serde(default)]
+    batch_id: Option<String>,
+    records: Vec<JsonValue>,
+}
+
+fn parse_denied_sources_param(raw: Option<&str>) -> std::collections::HashSet<String> {
+    raw.unwrap_or("")
+        .split(',')
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// `GET /internal/baseline/entity?tenant=...&subject=...&denied_sources=...`
+/// Returns `"Normal for this entity"` + baseline coverage directly from the behavior ledger,
+/// skipping any `denied_sources` for zero denied-source leakage.
+async fn handle_internal_baseline_entity(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Query(params): Query<BaselineEntityQuery>,
+) -> (StatusCode, Json<JsonValue>) {
+    if !state.authorize_internal(&headers) {
+        return internal_unauthorized_response();
+    }
+    let subject = params.subject.trim();
+    if subject.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "subject query parameter is required" })),
+        );
+    }
+    let tenant = params
+        .tenant
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_TENANT_ID)
+        .to_string();
+    let subject = subject.to_string();
+    let denied = parse_denied_sources_param(params.denied_sources.as_deref());
+    let limit = params.limit.unwrap_or(50).clamp(1, 500);
+    let ledger = Arc::clone(&state.behavior_ledger);
+    let summary = match tokio::task::spawn_blocking(move || {
+        ledger.query_entity(&tenant, &subject, &denied, limit)
+    })
+    .await
+    {
+        Ok(s) => s,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": format!("entity baseline worker join failed: {e}") })),
+            );
+        }
+    };
+    match serde_json::to_value(&summary) {
+        Ok(val) => (StatusCode::OK, Json(val)),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("serialize entity baseline: {e}") })),
+        ),
+    }
+}
+
+/// `GET /internal/baseline/routes?tenant=...&host=...&denied_sources=...`
+/// Returns victim-side route baselines + discarded URL-ID HLL stats + SPA catch-all fingerprint,
+/// skipping any `denied_sources` for zero denied-source leakage.
+async fn handle_internal_baseline_routes(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Query(params): Query<BaselineRoutesQuery>,
+) -> (StatusCode, Json<JsonValue>) {
+    if !state.authorize_internal(&headers) {
+        return internal_unauthorized_response();
+    }
+    let host = params.host.trim();
+    if host.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "host query parameter is required" })),
+        );
+    }
+    let tenant = params
+        .tenant
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_TENANT_ID)
+        .to_string();
+    let host = host.to_string();
+    let denied = parse_denied_sources_param(params.denied_sources.as_deref());
+    let ledger = Arc::clone(&state.behavior_ledger);
+    let summary = match tokio::task::spawn_blocking(move || {
+        ledger.query_routes(&tenant, &host, &denied)
+    })
+    .await
+    {
+        Ok(s) => s,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": format!("host routes worker join failed: {e}") })),
+            );
+        }
+    };
+    match serde_json::to_value(&summary) {
+        Ok(val) => (StatusCode::OK, Json(val)),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("serialize host route baselines: {e}") })),
+        ),
+    }
+}
+
+/// `POST /internal/baseline/learn-only` — learning-only ingest path for 14-day trial connector
+/// warm-up: parses/extracts behavioral deltas into the ledger and discards raw `OcsfRecord`s
+/// (0 `.seg` storage cost, 0 historical deviations/alerts!).
+async fn handle_internal_baseline_learn_only(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(req): Json<BaselineLearnOnlyRequest>,
+) -> (StatusCode, Json<JsonValue>) {
+    if !state.authorize_internal(&headers) {
+        return internal_unauthorized_response();
+    }
+    if req.records.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "records array must not be empty" })),
+        );
+    }
+    if req.records.len() > state.max_records_per_request {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(serde_json::json!({
+                "error": format!(
+                    "records count {} exceeds max_records_per_request {}",
+                    req.records.len(),
+                    state.max_records_per_request
+                )
+            })),
+        );
+    }
+    let tenant = req
+        .tenant_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_TENANT_ID)
+        .to_string();
+    let default_src = req
+        .source_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("learn_only")
+        .to_string();
+    let parser_version = req
+        .parser_version
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let batch_id = req
+        .batch_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("learn-only-{now_ms}-{}", req.records.len()));
+
+    let mut ocsf_records = Vec::with_capacity(req.records.len());
+    for (idx, mut val) in req.records.into_iter().enumerate() {
+        if !val.is_object() {
+            continue;
+        }
+        let class_uid = val
+            .get("class_uid")
+            .and_then(|v| v.as_u64())
+            .and_then(|u| u32::try_from(u).ok())
+            .unwrap_or(0);
+        if crate::storage::writer::is_prevalence_excluded_class(class_uid) {
+            continue;
+        }
+        let ev_ts = val
+            .get("time")
+            .and_then(|v| v.as_i64())
+            .or_else(|| val.get("event_time_ms").and_then(|v| v.as_i64()))
+            .unwrap_or(now_ms);
+        let src = val
+            .pointer("/metadata/log_source")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| default_src.clone());
+        if let Some(ref pv) = parser_version {
+            if let Some(obj) = val.as_object_mut() {
+                let meta = obj
+                    .entry("metadata".to_string())
+                    .or_insert_with(|| serde_json::json!({}));
+                if let Some(m) = meta.as_object_mut() {
+                    m.entry("parser_version".to_string())
+                        .or_insert_with(|| JsonValue::String(pv.clone()));
+                }
+            }
+        }
+        let wire_bytes = serde_json::to_vec(&val).map(|b| b.len()).unwrap_or(256);
+        let id = crate::types::mint_uuidv8(ev_ts, class_uid, state.shard_id, (idx as u64) + 1);
+        ocsf_records.push(OcsfRecord {
+            id,
+            event_time_ms: ev_ts,
+            ingest_time_ms: now_ms,
+            class_uid,
+            ocsf_version: crate::types::OcsfVersion::V1_10,
+            source_type_id: crate::ingest::registry::deterministic_source_type_id(&src),
+            source_type: src,
+            payload: val,
+            wire_bytes,
+            matched_rule_ids: Vec::new(),
+        });
+    }
+
+    // Fold directly into behavior ledger and discard `ocsf_records` (0 `.seg` storage!).
+    let ledger = Arc::clone(&state.behavior_ledger);
+    let res = tokio::task::spawn_blocking(move || {
+        ledger.ingest_learn_only(&tenant, &ocsf_records, &batch_id)
+    })
+    .await;
+    match res {
+        Ok(Ok(resp)) => match serde_json::to_value(&resp) {
+            Ok(v) => (StatusCode::OK, Json(v)),
+            Err(e) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": format!("serialize learn-only response: {e}") })),
+            ),
+        },
+        Ok(Err(e)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("learn-only ingest failed: {e}") })),
+        ),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("learn-only worker join failed: {e}") })),
+        ),
+    }
+}
+
+/// `PUT /internal/baseline/definitions` — strictly validate, compile, atomically `ArcSwap`, and
+/// persist dynamic baseline definitions & built-in relation toggles to
+/// `<control_state_dir>/baseline_definitions.json`.
+async fn handle_internal_baseline_put_definitions(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(payload): Json<crate::storage::behavior_definitions::SpoolBaselineDefinitionsPayload>,
+) -> (StatusCode, Json<JsonValue>) {
+    if !state.authorize_internal(&headers) {
+        return internal_unauthorized_response();
+    }
+    let ledger = Arc::clone(&state.behavior_ledger);
+    let control_state_dir = state.control_state_dir.clone();
+    let persist_lock = Arc::clone(&state.control_state_lock);
+    let res = tokio::task::spawn_blocking(move || {
+        let _guard = persist_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let report = ledger.replace_baseline_definitions(payload)?;
+        if !report.stale_ignored {
+            if let Some(dir) = control_state_dir.as_deref() {
+                let current = ledger.current_baseline_definitions_payload();
+                if let Err(err) = persist_baseline_definitions_atomic(dir, &current) {
+                    tracing::error!(
+                        dir = %dir.display(),
+                        revision = report.revision,
+                        error = %err,
+                        "Failed to persist dynamic baseline definitions atomically to control_state"
+                    );
+                }
+            }
+        }
+        Ok::<
+            crate::storage::behavior_definitions::BaselineDefinitionsSyncResponse,
+            crate::storage::behavior_definitions::BaselineDefinitionsValidationError,
+        >(report)
+    })
+    .await;
+    match res {
+        Ok(Ok(report)) => (
+            StatusCode::OK,
+            Json(
+                serde_json::to_value(report)
+                    .unwrap_or_else(|e| serde_json::json!({ "error": e.to_string() })),
+            ),
+        ),
+        Ok(Err(err)) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": err.to_string(),
+                "rejected_definitions": err.rejected,
+            })),
+        ),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({
+                "error": format!("baseline definitions compile worker failed: {err}")
+            })),
+        ),
+    }
+}
+
+/// `GET /internal/baseline/definitions` — return the current compiled
+/// `SpoolBaselineDefinitionsPayload` snapshot.
+async fn handle_internal_baseline_get_definitions(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+) -> (StatusCode, Json<JsonValue>) {
+    if !state.authorize_internal(&headers) {
+        return internal_unauthorized_response();
+    }
+    let payload = state.behavior_ledger.current_baseline_definitions_payload();
+    match serde_json::to_value(payload) {
+        Ok(v) => (StatusCode::OK, Json(v)),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("serialize baseline definitions: {e}") })),
+        ),
+    }
+}
+
+/// Tenant-safe aggregate status payload returned by `GET /internal/baselines/status`.
+///
+/// **Privacy Invariant:** Exposes operational aggregates ONLY — never customer
+/// entity names, tenant IDs, behavior edges, or route templates.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InternalBaselinesStatusResponse {
+    pub ledger_enabled: bool,
+    pub checkpoint_age_secs: Option<u64>,
+    pub bhr_run_count: usize,
+    pub bhd_delta_count: usize,
+    pub applied_definitions_revision: Option<u64>,
+    pub quota_suppressed_total: Option<u64>,
+    pub capacity_evictions_total: Option<u64>,
+}
+
+fn count_files_with_extension(dir: &Path, ext: &str) -> usize {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    rd.flatten()
+        .filter(|entry| {
+            let p = entry.path();
+            p.is_file() && p.extension().and_then(|e| e.to_str()) == Some(ext)
+        })
+        .count()
+}
+
+fn file_age_secs(path: &Path) -> Option<u64> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let modified = meta.modified().ok()?;
+    Some(
+        std::time::SystemTime::now()
+            .duration_since(modified)
+            .unwrap_or_default()
+            .as_secs(),
+    )
+}
+
+fn collect_internal_baselines_status(
+    ledger: &crate::storage::behavior_ledger::BehaviorLedgerHandle,
+    configured: bool,
+) -> InternalBaselinesStatusResponse {
+    use crate::storage::behavior_ledger::{
+        BEHAVIOR_DELTAS_SUBDIR, BEHAVIOR_LEDGER_CHECKPOINT_FILE_NAME, BEHAVIOR_LEDGER_FILE_NAME,
+    };
+
+    let data_dir = ledger.data_dir();
+    let disk_index = ledger.disk_index();
+    let defs_snap = ledger.baseline_definitions_snapshot();
+
+    let ledger_enabled = configured || data_dir.is_some() || disk_index.is_some();
+
+    let mut checkpoint_age_secs = data_dir.and_then(|dir| {
+        file_age_secs(&dir.join(BEHAVIOR_LEDGER_CHECKPOINT_FILE_NAME))
+            .or_else(|| file_age_secs(&dir.join(BEHAVIOR_LEDGER_FILE_NAME)))
+    });
+    if checkpoint_age_secs.is_none() {
+        if let Some(ref idx) = disk_index {
+            let built_ms = idx.header().built_at_ms;
+            if built_ms > 0 {
+                let now_ms = chrono::Utc::now().timestamp_millis();
+                checkpoint_age_secs = Some(u64::try_from((now_ms - built_ms).max(0)).unwrap_or(0) / 1000);
+            }
+        }
+    }
+
+    let bhr_run_count = data_dir
+        .map(|dir| count_files_with_extension(&dir.join("behavior_spill"), "bhr"))
+        .unwrap_or(0);
+    let bhd_delta_count = data_dir
+        .map(|dir| count_files_with_extension(&dir.join(BEHAVIOR_DELTAS_SUBDIR), "bhd"))
+        .unwrap_or(0);
+
+    let applied_definitions_revision = if defs_snap.is_loaded() || defs_snap.revision() > 0 {
+        Some(defs_snap.revision())
+    } else {
+        None
+    };
+
+    let (quota_suppressed_total, capacity_evictions_total) = ledger.health_counters();
+
+    InternalBaselinesStatusResponse {
+        ledger_enabled,
+        checkpoint_age_secs,
+        bhr_run_count,
+        bhd_delta_count,
+        applied_definitions_revision,
+        quota_suppressed_total: Some(quota_suppressed_total),
+        capacity_evictions_total: Some(capacity_evictions_total),
+    }
+}
+
+/// `GET /internal/baselines/status` — internal-auth-guarded tenant-safe aggregate
+/// metrics for SIEM Health continuous-baseline monitoring (Opus P0-7).
+async fn handle_internal_baselines_status(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+) -> (StatusCode, Json<JsonValue>) {
+    if !state.authorize_internal(&headers) {
+        return internal_unauthorized_response();
+    }
+    let ledger = Arc::clone(&state.behavior_ledger);
+    let configured = state.behavior_ledger_configured;
+    let status = match tokio::task::spawn_blocking(move || {
+        collect_internal_baselines_status(&ledger, configured)
+    })
+    .await
+    {
+        Ok(s) => s,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": format!("baselines status worker join failed: {e}") })),
+            );
+        }
+    };
+    match serde_json::to_value(&status) {
+        Ok(v) => (StatusCode::OK, Json(v)),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("serialize baselines status: {e}") })),
+        ),
+    }
 }
 
 /// `GET /internal/enrichment/lookup/{ip}` — O(1) live in-memory MMDB + IOC lookup from
@@ -22690,5 +23298,428 @@ mod wal_ingest_batch_tests {
         );
 
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn test_internal_baseline_definitions_auth_validation_persist_and_reload() {
+        let tmp = tempfile::tempdir().unwrap();
+        let control_dir = tmp.path().join("control_state");
+        let ledger1 = Arc::new(
+            crate::storage::behavior_ledger::BehaviorLedgerHandle::new_in_memory(
+                crate::storage::behavior_ledger::BehaviorLedgerConfig::default(),
+            ),
+        );
+        let h1 = serve_with_config(
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::new(ParserRegistry::new()),
+            None,
+            IngestServerConfig {
+                internal_control_token: Some("dyn-ctrl-secret".to_string()),
+                control_state_dir: Some(control_dir.clone()),
+                behavior_ledger: Some(Arc::clone(&ledger1)),
+                ..IngestServerConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+        let client = reqwest::Client::new();
+        let url = format!("{}/internal/baseline/definitions", h1.base_url());
+
+        // 1. Missing internal token -> 401 Unauthorized on BOTH GET and PUT!
+        let r_get_unauth = client.get(&url).send().await.unwrap();
+        assert_eq!(r_get_unauth.status(), StatusCode::UNAUTHORIZED);
+        let r_put_unauth = client
+            .put(&url)
+            .json(&serde_json::json!({ "revision": 1, "tenants": [] }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_put_unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // 2. Invalid class_uid 2099 / 2004 -> 400 Bad Request!
+        for bad_cuid in [2099u32, 2004u32] {
+            let r_bad = client
+                .put(&url)
+                .header("X-Nano-Internal-Token", "dyn-ctrl-secret")
+                .json(&serde_json::json!({
+                    "revision": 1,
+                    "tenants": [{
+                        "tenant_id": "default",
+                        "definitions": [{
+                            "slug": "bad_loop_rule",
+                            "version": 1,
+                            "family": "custom",
+                            "mode": "rate_burst",
+                            "spec": {
+                                "match": { "class_uids": [bad_cuid] },
+                                "subject": { "fields": ["actor.user.name"] }
+                            }
+                        }]
+                    }]
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                r_bad.status(),
+                StatusCode::BAD_REQUEST,
+                "class_uid={bad_cuid} must be rejected with 400 Bad Request"
+            );
+        }
+
+        // 3. Valid payload -> 200 OK + exact response shape + persisted atomically to disk!
+        let valid_payload = serde_json::json!({
+            "revision": 4,
+            "tenants": [{
+                "tenant_id": "default",
+                "builtin_overrides": [
+                    { "relation": "network.host_destination", "enabled": true, "shadow": false }
+                ],
+                "definitions": [{
+                    "slug": "snowflake_schema_fanout",
+                    "version": 1,
+                    "name": "Snowflake schema fan-out",
+                    "family": "cloud_iam",
+                    "mode": "cardinality",
+                    "privileged": false,
+                    "enabled": true,
+                    "shadow": false,
+                    "spec": {
+                        "match": {
+                            "class_uids": [6003],
+                            "source_types": ["snowflake"],
+                            "where": [
+                                { "field": "api.operation", "op": "in", "values": ["SELECT", "COPY"], "case_sensitive": false }
+                            ]
+                        },
+                        "subject": { "fields": ["actor.user.name", "user.name"], "kind": "user", "normalizer": "lower" },
+                        "object": { "fields": ["resources.0.name|database.name"], "join": null, "normalizer": "lower" },
+                        "thresholds": {
+                            "min_active_days": 3,
+                            "surprise_floor_bits": 4.0,
+                            "fanout_threshold": 8,
+                            "burst_multiplier": 4.0,
+                            "burst_floor": 10.0,
+                            "fleet_common_damping": true
+                        },
+                        "limits": { "max_edges_per_tenant": 50000 }
+                    }
+                }]
+            }]
+        });
+        let r_ok = client
+            .put(&url)
+            .header("X-Nano-Internal-Token", "dyn-ctrl-secret")
+            .json(&valid_payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_ok.status(), StatusCode::OK);
+        let body: serde_json::Value = r_ok.json().await.unwrap();
+        assert_eq!(body["revision"], serde_json::json!(4));
+        assert_eq!(body["tenants"], serde_json::json!(1));
+        assert_eq!(body["builtin_overrides"], serde_json::json!(1));
+        assert_eq!(body["active_definitions"], serde_json::json!(1));
+        assert_eq!(body["rejected_definitions"], serde_json::json!([]));
+
+        let state_file = control_dir.join(BASELINE_DEFINITIONS_STATE_FILE);
+        assert!(state_file.is_file(), "baseline_definitions.json must be persisted atomically");
+
+        // GET returns current payload
+        let r_get = client
+            .get(&url)
+            .header("X-Nano-Internal-Token", "dyn-ctrl-secret")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_get.status(), StatusCode::OK);
+        let got: serde_json::Value = r_get.json().await.unwrap();
+        assert_eq!(got["revision"], serde_json::json!(4));
+        assert_eq!(
+            got["tenants"][0]["definitions"][0]["slug"],
+            serde_json::json!("snowflake_schema_fanout")
+        );
+
+        h1.shutdown().await;
+
+        // 4. Restart fresh server pointing at same `control_state_dir` -> reloads automatically!
+        let ledger2 = Arc::new(
+            crate::storage::behavior_ledger::BehaviorLedgerHandle::new_in_memory(
+                crate::storage::behavior_ledger::BehaviorLedgerConfig::default(),
+            ),
+        );
+        let h2 = serve_with_config(
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::new(ParserRegistry::new()),
+            None,
+            IngestServerConfig {
+                internal_control_token: Some("dyn-ctrl-secret".to_string()),
+                control_state_dir: Some(control_dir),
+                behavior_ledger: Some(Arc::clone(&ledger2)),
+                ..IngestServerConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+        let snap2 = ledger2.baseline_definitions_snapshot();
+        assert_eq!(snap2.revision(), 4);
+        assert_eq!(snap2.active_definition_count(), 1);
+        assert_eq!(
+            snap2.builtin_shadow_override(
+                "default",
+                crate::storage::behavior_ledger::BehaviorRelation::NetHostDestination
+            ),
+            Some(false)
+        );
+        let r_get2 = client
+            .get(format!("{}/internal/baseline/definitions", h2.base_url()))
+            .header("X-Nano-Internal-Token", "dyn-ctrl-secret")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_get2.status(), StatusCode::OK);
+        let got2: serde_json::Value = r_get2.json().await.unwrap();
+        assert_eq!(got2["revision"], serde_json::json!(4));
+
+        // 5. Verify `POST /internal/baseline/learn-only` honors reloaded custom definitions!
+        let r_lo = client
+            .post(format!("{}/internal/baseline/learn-only", h2.base_url()))
+            .header("X-Nano-Internal-Token", "dyn-ctrl-secret")
+            .json(&serde_json::json!({
+                "tenant_id": "default",
+                "source_type": "snowflake",
+                "records": [{
+                    "class_uid": 6003,
+                    "time": 1_780_000_000_000i64,
+                    "actor": { "user": { "name": "alice@corp.com" } },
+                    "api": { "operation": "SELECT" },
+                    "database": { "name": "analytics" }
+                }]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_lo.status(), StatusCode::OK);
+        let lo_body: serde_json::Value = r_lo.json().await.unwrap();
+        assert!(lo_body["learned_edges"].as_u64().unwrap_or(0) >= 1);
+        assert_eq!(lo_body["deviations_emitted"], serde_json::json!(0));
+
+        h2.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn fable_p1_19_and_p1_20_baseline_definitions_16mib_limit_and_monotonic_revisions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let control_dir = tmp.path().join("control_state");
+        let ledger = Arc::new(
+            crate::storage::behavior_ledger::BehaviorLedgerHandle::new_in_memory(
+                crate::storage::behavior_ledger::BehaviorLedgerConfig::default(),
+            ),
+        );
+        let h = serve_with_config(
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::new(ParserRegistry::new()),
+            None,
+            IngestServerConfig {
+                internal_control_token: Some("ctrl-16m-secret".to_string()),
+                control_state_dir: Some(control_dir),
+                behavior_ledger: Some(Arc::clone(&ledger)),
+                ..IngestServerConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+        let client = reqwest::Client::new();
+        let url = format!("{}/internal/baseline/definitions", h.base_url());
+
+        // 1. P1-20: Build a >2.5 MiB multi-tenant definitions payload (exceeding the 2 MiB default
+        //    `/internal/*` body limit) -> MUST be accepted with 200 OK under the dedicated 16 MiB cap!
+        let mut tenants = Vec::new();
+        for t in 0..80usize {
+            let mut defs = Vec::new();
+            for d in 0..40usize {
+                defs.push(serde_json::json!({
+                    "slug": format!("tenant_{t:03}_def_{d:02}"),
+                    "version": 1,
+                    "name": format!("Tenant {t} Baseline Definition {d} — {}", "x".repeat(400)),
+                    "family": "custom",
+                    "mode": "rate_burst",
+                    "enabled": true,
+                    "shadow": false,
+                    "spec": {
+                        "match": { "class_uids": [6003], "source_types": ["saas"] },
+                        "subject": { "fields": ["actor.user.name"] }
+                    }
+                }));
+            }
+            tenants.push(serde_json::json!({
+                "tenant_id": format!("tenant-{t:03}"),
+                "builtin_overrides": [],
+                "definitions": defs
+            }));
+        }
+        let big_payload = serde_json::json!({
+            "revision": 10,
+            "tenants": tenants
+        });
+        let big_bytes = serde_json::to_vec(&big_payload).unwrap();
+        assert!(
+            big_bytes.len() > MAX_INTERNAL_CONTROL_BODY_BYTES,
+            "test payload ({} bytes) must exceed 2 MiB default internal limit",
+            big_bytes.len()
+        );
+        let r_big = client
+            .put(&url)
+            .header("X-Nano-Internal-Token", "ctrl-16m-secret")
+            .header("Content-Type", "application/json")
+            .body(big_bytes)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            r_big.status(),
+            StatusCode::OK,
+            "PUT /internal/baseline/definitions >2 MiB payload must succeed under 16 MiB cap"
+        );
+        let body_big: serde_json::Value = r_big.json().await.unwrap();
+        assert_eq!(body_big["revision"], serde_json::json!(10));
+        assert_eq!(body_big["stale_ignored"], serde_json::json!(false));
+
+        // 2. P1-19: Stale older revision push (revision 5 < 10) MUST be ignored cleanly and keep rev 10!
+        let r_stale = client
+            .put(&url)
+            .header("X-Nano-Internal-Token", "ctrl-16m-secret")
+            .json(&serde_json::json!({
+                "revision": 5,
+                "tenants": []
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_stale.status(), StatusCode::OK);
+        let stale_body: serde_json::Value = r_stale.json().await.unwrap();
+        assert_eq!(stale_body["stale_ignored"], serde_json::json!(true));
+        assert_eq!(stale_body["revision"], serde_json::json!(10));
+        assert_eq!(ledger.baseline_definitions_snapshot().revision(), 10);
+
+        h.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn test_internal_baselines_status_auth_and_tenant_safe_aggregates() {
+        use crate::storage::behavior_ledger::{
+            BehaviorLedgerConfig, BehaviorLedgerHandle, BEHAVIOR_DELTAS_SUBDIR,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ledger_dir = tmp.path().join("ledger");
+        let ledger = Arc::new(
+            BehaviorLedgerHandle::open_or_create(&ledger_dir, BehaviorLedgerConfig::default())
+                .unwrap(),
+        );
+
+        // Learn an entity edge so customer data exists in the ledger, then publish checkpoint.
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let secret_subject = "ceo-laptop-secret-entity-991";
+        let _ = ledger
+            .ingest_learn_only(
+                "acme",
+                &[OcsfRecord {
+                    id: crate::types::mint_uuidv8(now_ms, 1007, 1, 1),
+                    event_time_ms: now_ms,
+                    ingest_time_ms: now_ms,
+                    class_uid: 1007,
+                    ocsf_version: crate::types::OcsfVersion::V1_10,
+                    source_type_id: crate::ingest::registry::deterministic_source_type_id("edr"),
+                    source_type: "edr".to_string(),
+                    payload: serde_json::json!({
+                        "class_uid": 1007,
+                        "time": now_ms,
+                        "device": { "hostname": secret_subject },
+                        "process": { "name": "git.exe" }
+                    }),
+                    wire_bytes: 128,
+                    matched_rule_ids: Vec::new(),
+                }],
+                "batch-status-1",
+            )
+            .unwrap();
+        ledger.publish_local_checkpoint(now_ms).unwrap();
+
+        // Plant deterministic `.bhr` and `.bhd` files to verify directory counts.
+        let spill_dir = ledger_dir.join("behavior_spill");
+        std::fs::create_dir_all(&spill_dir).unwrap();
+        std::fs::write(spill_dir.join("run1.bhr"), b"dummy").unwrap();
+        std::fs::write(spill_dir.join("run2.bhr"), b"dummy").unwrap();
+        std::fs::write(spill_dir.join("ignored.tmp"), b"dummy").unwrap();
+
+        let deltas_dir = ledger_dir.join(BEHAVIOR_DELTAS_SUBDIR);
+        std::fs::create_dir_all(&deltas_dir).unwrap();
+        std::fs::write(deltas_dir.join("seg_a.bhd"), b"dummy").unwrap();
+        std::fs::write(deltas_dir.join("seg_b.bhd"), b"dummy").unwrap();
+        std::fs::write(deltas_dir.join("seg_c.bhd"), b"dummy").unwrap();
+
+        let h = serve_with_config(
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::new(ParserRegistry::new()),
+            None,
+            IngestServerConfig {
+                internal_control_token: Some("status-ctrl-secret".to_string()),
+                behavior_ledger: Some(Arc::clone(&ledger)),
+                ..IngestServerConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let client = reqwest::Client::new();
+        let status_url = format!("{}/internal/baselines/status", h.base_url());
+
+        // 1. Missing or wrong internal token MUST fail closed with 401.
+        let r_unauth = client.get(&status_url).send().await.unwrap();
+        assert_eq!(r_unauth.status(), StatusCode::UNAUTHORIZED);
+        let r_wrong = client
+            .get(&status_url)
+            .header("X-Nano-Internal-Token", "wrong-token")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_wrong.status(), StatusCode::UNAUTHORIZED);
+
+        // 2. Push baseline definitions revision 4 so applied_definitions_revision is populated.
+        let defs_url = format!("{}/internal/baseline/definitions", h.base_url());
+        let r_defs = client
+            .put(&defs_url)
+            .header("X-Nano-Internal-Token", "status-ctrl-secret")
+            .json(&serde_json::json!({ "revision": 4, "tenants": [] }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_defs.status(), StatusCode::OK);
+
+        // 3. Authenticated status request returns accurate tenant-safe aggregates and zero entity names.
+        let r_ok = client
+            .get(&status_url)
+            .header("X-Nano-Internal-Token", "status-ctrl-secret")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_ok.status(), StatusCode::OK);
+        let raw_text = r_ok.text().await.unwrap();
+        assert!(
+            !raw_text.contains(secret_subject),
+            "status payload must NEVER leak customer entity names: {raw_text}"
+        );
+        let parsed: InternalBaselinesStatusResponse = serde_json::from_str(&raw_text).unwrap();
+        assert!(parsed.ledger_enabled);
+        assert!(parsed.checkpoint_age_secs.is_some());
+        assert!(parsed.checkpoint_age_secs.unwrap() <= 60);
+        assert_eq!(parsed.bhr_run_count, 2);
+        assert_eq!(parsed.bhd_delta_count, 3);
+        assert_eq!(parsed.applied_definitions_revision, Some(4));
+        assert_eq!(parsed.quota_suppressed_total, Some(0));
+        assert_eq!(parsed.capacity_evictions_total, Some(0));
+
+        h.shutdown().await;
     }
 }

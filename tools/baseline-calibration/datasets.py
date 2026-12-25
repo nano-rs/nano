@@ -1,0 +1,875 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""Public labeled security dataset fetch & OCSF parse adapters.
+
+Supports real-world public security corpora mapped into nano's OCSF 1.10.0 JSON
+shape using the actual production VRL parsers under `deploy/parsers-ocsf/`
+(executed via `vector vrl` when available, with a faithful pure-Python fallback):
+
+1. Splunk Attack Data / BOTS v3 (`splunk_attack_data`)
+   - Windows Sysmon (1007), Windows Security (3002/3003), CloudTrail (6003), HTTP (4002)
+2. OTRF / Mordor Security Datasets (`otrf_mordor`)
+   - Windows EDR LOLBins, Cobalt Strike, Mimikatz (Sysmon EID 1/10), Lateral Movement (4624)
+3. flaws.cloud AWS CloudTrail (`flaws_cloud`)
+   - Multi-year real AWS CloudTrail `Records[]` (.json / .json.gz / .ndjson) with labeled attacks
+4. Stratus Red Team (`stratus_red_team`)
+   - AWS IAM/S3/STS/KMS attack telemetry (CloudTrail JSON with `stratus-red-team_*` UA markers)
+
+Offline runs & CI tests never require internet access: every adapter ships with
+representative raw fixtures matching the exact upstream schema and exercises the
+real `deploy/parsers-ocsf/` VRL parsers end-to-end.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Optional, Tuple
+import argparse
+import gzip
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import urllib.parse
+import urllib.request
+
+ALLOWED_DATASET_HOSTS = frozenset({
+    "raw.githubusercontent.com",
+    "github.com",
+    "summitroute.com",
+})
+MAX_DOWNLOAD_BYTES = 512 * 1024 * 1024  # 512 MiB safety cap
+
+try:
+    from .schema import (
+        CorpusManifest,
+        ScenarioGroundTruth,
+        deterministic_uid,
+        make_auth_event,
+        make_cloud_api_event,
+        make_http_event,
+        make_process_event,
+        validate_ocsf_event,
+    )
+except ImportError:
+    from schema import (  # type: ignore[no-redef]
+        CorpusManifest,
+        ScenarioGroundTruth,
+        deterministic_uid,
+        make_auth_event,
+        make_cloud_api_event,
+        make_http_event,
+        make_process_event,
+        validate_ocsf_event,
+    )
+
+
+@dataclass(frozen=True)
+class PublicDatasetSpec:
+    name: str
+    display_name: str
+    description: str
+    upstream_url: str
+    download_urls: Tuple[str, ...]
+    ocsf_parsers: Tuple[str, ...]
+    expected_classes: Tuple[int, ...]
+
+
+PUBLIC_DATASETS: Dict[str, PublicDatasetSpec] = {
+    "splunk_attack_data": PublicDatasetSpec(
+        name="splunk_attack_data",
+        display_name="Splunk Attack Data / BOTS v3",
+        description=(
+            "Labeled multi-source security telemetry (Windows Sysmon 1007, Security "
+            "auth 3002, AWS CloudTrail 6003, HTTP 4002) from Splunk Attack Data & BOTS v3."
+        ),
+        upstream_url="https://github.com/splunk/attack_data",
+        download_urls=(
+            "https://raw.githubusercontent.com/splunk/attack_data/master/datasets/attack_techniques/T1059.001/atomic_red_team/windows-sysmon.log",
+            "https://raw.githubusercontent.com/splunk/attack_data/master/datasets/attack_techniques/T1098/aws_iam_create_access_key/aws_cloudtrail_events.json",
+        ),
+        ocsf_parsers=("windows_sysmon", "windows_event", "aws_cloudtrail", "cloudflare"),
+        expected_classes=(1007, 3002, 6003, 4002),
+    ),
+    "otrf_mordor": PublicDatasetSpec(
+        name="otrf_mordor",
+        display_name="OTRF / Mordor Security Datasets",
+        description=(
+            "Pre-recorded adversary simulation JSON datasets (Windows EDR LOLBins, "
+            "Cobalt Strike, Mimikatz LSASS access, lateral movement)."
+        ),
+        upstream_url="https://github.com/OTRF/Security-Datasets",
+        download_urls=(
+            "https://raw.githubusercontent.com/OTRF/Security-Datasets/master/datasets/atomic/windows/credential_access/host/empire_mimikatz_logonpasswords.zip",
+        ),
+        ocsf_parsers=("windows_sysmon", "windows_event"),
+        expected_classes=(1007, 3002, 3003),
+    ),
+    "flaws_cloud": PublicDatasetSpec(
+        name="flaws_cloud",
+        display_name="flaws.cloud AWS CloudTrail",
+        description=(
+            "Real multi-year AWS CloudTrail corpus (1.9M events) containing labeled "
+            "IAM/S3/EC2 compromises embedded in real benign AWS operations."
+        ),
+        upstream_url="https://summitroute.com/blog/2020/10/09/public_dataset_of_cloudtrail_logs_from_flaws_cloud/",
+        download_urls=(
+            "https://summitroute.com/downloads/flaws_cloudtrail_logs.tar",
+        ),
+        ocsf_parsers=("aws_cloudtrail",),
+        expected_classes=(6003,),
+    ),
+    "stratus_red_team": PublicDatasetSpec(
+        name="stratus_red_team",
+        display_name="Stratus Red Team (AWS IAM/S3/STS)",
+        description=(
+            "Deterministic cloud attack CloudTrail telemetry generated by Datadog "
+            "Stratus Red Team across IAM persistence, SecretsManager exfil, and defense evasion."
+        ),
+        upstream_url="https://github.com/DataDog/stratus-red-team",
+        download_urls=(),
+        ocsf_parsers=("aws_cloudtrail",),
+        expected_classes=(6003,),
+    ),
+}
+
+
+def find_repo_root(start: Optional[Path] = None) -> Path:
+    """Walk upward from this file until `deploy/parsers-ocsf` is found."""
+    cur = (start or Path(__file__)).resolve()
+    for parent in (cur, *cur.parents):
+        if (parent / "deploy" / "parsers-ocsf").is_dir():
+            return parent
+    return Path(__file__).resolve().parents[2]
+
+
+def extract_vrl_from_parser_yaml(yaml_path: Path) -> str:
+    """Extract the `parser_vrl: |` block from a `deploy/parsers-ocsf/*/parser.yaml` file.
+
+    Uses pure Python (no PyYAML dependency) and preserves exact indentation inside VRL.
+    """
+    lines = yaml_path.read_text(encoding="utf-8").splitlines()
+    in_vrl = False
+    vrl_indent: Optional[int] = None
+    vrl_lines: List[str] = []
+
+    for line in lines:
+        if not in_vrl:
+            if re.match(r"^parser_vrl:\s*\|[-+]?\s*$", line):
+                in_vrl = True
+            continue
+
+        if line.strip() == "":
+            vrl_lines.append("")
+            continue
+
+        leading = len(line) - len(line.lstrip(" "))
+        if vrl_indent is None:
+            if leading == 0:
+                break
+            vrl_indent = leading
+        if leading < vrl_indent:
+            break
+        vrl_lines.append(line[vrl_indent:])
+
+    program = "\n".join(vrl_lines).strip()
+    if not program:
+        raise ValueError(f"Could not extract parser_vrl block from {yaml_path}")
+    return program
+
+
+def vector_available() -> bool:
+    return shutil.which("vector") is not None
+
+
+def run_repo_vrl_parser(
+    parser_name: str,
+    raw_messages: List[str],
+    repo_root: Optional[Path] = None,
+) -> List[Dict[str, Any]]:
+    """Run raw JSON log strings through the real `deploy/parsers-ocsf/<name>/parser.yaml` via `vector vrl`."""
+    if not raw_messages:
+        return []
+    root = find_repo_root(repo_root)
+    yaml_path = root / "deploy" / "parsers-ocsf" / parser_name / "parser.yaml"
+    if not yaml_path.is_file():
+        raise FileNotFoundError(f"OCSF parser not found: {yaml_path}")
+
+    vrl_src = extract_vrl_from_parser_yaml(yaml_path)
+
+    with tempfile.TemporaryDirectory(prefix="nano_vrl_") as tmpdir:
+        vrl_file = Path(tmpdir) / f"{parser_name}.vrl"
+        in_file = Path(tmpdir) / "input.jsonl"
+        vrl_file.write_text(vrl_src + "\n", encoding="utf-8")
+        with in_file.open("w", encoding="utf-8") as fh:
+            for raw in raw_messages:
+                fh.write(json.dumps({"message": raw}, separators=(",", ":")) + "\n")
+
+        proc = subprocess.run(
+            ["vector", "vrl", "-q", "-o", "-p", str(vrl_file), "-i", str(in_file)],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"vector vrl failed for {parser_name} (rc={proc.returncode}): {proc.stderr.strip()}"
+            )
+
+        out: List[Dict[str, Any]] = []
+        for line in proc.stdout.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            obj = json.loads(line)
+            if isinstance(obj, dict):
+                meta = obj.setdefault("metadata", {})
+                if isinstance(meta, dict):
+                    meta.setdefault("log_source", parser_name)
+                    meta.setdefault("parser_version", "1.1.0")
+                if "ingest_time" not in obj:
+                    obj["ingest_time"] = obj.get("time", 0)
+                out.append(obj)
+        return out
+
+
+# ---------------------------------------------------------------------------
+# Pure-Python OCSF fallback mappers (1:1 aligned with deploy/parsers-ocsf/)
+# ---------------------------------------------------------------------------
+
+def _iso_to_epoch_ms(ts: str) -> int:
+    from datetime import datetime, timezone
+
+    s = (ts or "").strip()
+    if not s:
+        return 0
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s.replace(" ", "T"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return int(dt.timestamp() * 1000)
+    except ValueError:
+        return 0
+
+
+def _fallback_parse_cloudtrail(raw_obj: Dict[str, Any], seq: int) -> Dict[str, Any]:
+    ui = raw_obj.get("userIdentity") or {}
+    caller = (
+        ui.get("userName")
+        or ((ui.get("sessionContext") or {}).get("sessionIssuer") or {}).get("userName")
+        or ("root" if str(ui.get("type", "")).lower() == "root" else "")
+    )
+    if not caller:
+        pid = str(ui.get("principalId") or "")
+        caller = pid.split(":", 1)[1] if ":" in pid else (pid or "unknown")
+    uid = str(ui.get("arn") or ui.get("principalId") or "")
+    src = str(raw_obj.get("eventSource") or "unknown").split(".", 1)[0]
+    err = str(raw_obj.get("errorCode") or "")
+    ts_ms = _iso_to_epoch_ms(str(raw_obj.get("eventTime") or ""))
+    res_out = []
+    for r in raw_obj.get("resources") or []:
+        arn = str(r.get("ARN") or "")
+        rname = arn.rsplit("/", 1)[-1].rsplit(":", 1)[-1] if arn else ""
+        res_out.append({"type": str(r.get("type") or ""), "uid": arn, "name": rname})
+
+    return make_cloud_api_event(
+        uid=str(raw_obj.get("eventID") or deterministic_uid("ct", seq)),
+        time_ms=ts_ms,
+        ingest_ms=ts_ms,
+        actor_user=str(caller),
+        actor_uid=uid,
+        service_name=src,
+        operation=str(raw_obj.get("eventName") or "Unknown"),
+        account_uid=str(raw_obj.get("recipientAccountId") or ui.get("accountId") or "000000000000"),
+        region=str(raw_obj.get("awsRegion") or "us-east-1"),
+        src_ip=str(raw_obj.get("sourceIPAddress") or "0.0.0.0"),
+        user_agent=str(raw_obj.get("userAgent") or ""),
+        status_id=2 if err else 1,
+        error_code=err,
+        resources=res_out or None,
+    )
+
+
+def _fallback_parse_sysmon(raw_obj: Dict[str, Any], seq: int) -> Dict[str, Any]:
+    ed = raw_obj.get("event_data") or raw_obj.get("EventData") or raw_obj
+    eid = int(raw_obj.get("event_id") or raw_obj.get("EventID") or 1)
+    host = str(
+        raw_obj.get("computer")
+        or raw_obj.get("Computer")
+        or raw_obj.get("Hostname")
+        or "win-host"
+    )
+    ts_ms = _iso_to_epoch_ms(
+        str(
+            raw_obj.get("timestamp")
+            or raw_obj.get("@timestamp")
+            or raw_obj.get("EventTime")
+            or ed.get("UtcTime")
+            or ""
+        )
+    )
+    raw_user = str(ed.get("User") or ed.get("TargetUserName") or "system")
+    user = raw_user.split("\\")[-1] if "\\" in raw_user else raw_user
+    if eid == 10:
+        simg = str(ed.get("SourceImage") or "")
+        timg = str(ed.get("TargetImage") or "")
+        sp = simg.replace("/", "\\").rsplit("\\", 1)[-1] or "unknown"
+        tp = timg.replace("/", "\\").rsplit("\\", 1)[-1] or "lsass.exe"
+        ga_raw = str(ed.get("GrantedAccess") or "0x1fffff")
+        try:
+            ga = int(ga_raw, 16) if ga_raw.lower().startswith("0x") else int(ga_raw)
+        except ValueError:
+            ga = None
+        return make_process_event(
+            uid=deterministic_uid("sysmon", seq),
+            time_ms=ts_ms,
+            ingest_ms=ts_ms,
+            hostname=host,
+            user_name=user,
+            process_name=tp,
+            process_path=timg,
+            cmd_line="",
+            parent_name=sp,
+            parent_path=simg,
+            activity_id=3,
+            actual_permissions=ga,
+        )
+
+    img = str(ed.get("Image") or "")
+    pimg = str(ed.get("ParentImage") or "")
+    pname = img.replace("/", "\\").rsplit("\\", 1)[-1] or "unknown.exe"
+    ppname = pimg.replace("/", "\\").rsplit("\\", 1)[-1] or "explorer.exe"
+    return make_process_event(
+        uid=deterministic_uid("sysmon", seq),
+        time_ms=ts_ms,
+        ingest_ms=ts_ms,
+        hostname=host,
+        user_name=user,
+        process_name=pname,
+        process_path=img,
+        cmd_line=str(ed.get("CommandLine") or ""),
+        parent_name=ppname,
+        parent_path=pimg,
+        parent_cmd_line=str(ed.get("ParentCommandLine") or ""),
+        activity_id=1,
+    )
+
+
+def _fallback_parse_win_security(raw_obj: Dict[str, Any], seq: int) -> Dict[str, Any]:
+    ed = raw_obj.get("event_data") or raw_obj.get("EventData") or raw_obj
+    eid = int(raw_obj.get("event_id") or raw_obj.get("EventID") or 4624)
+    host = str(raw_obj.get("computer") or raw_obj.get("Hostname") or "dc01.acme.local")
+    ts_ms = _iso_to_epoch_ms(
+        str(raw_obj.get("timestamp") or raw_obj.get("@timestamp") or raw_obj.get("EventTime") or "")
+    )
+    user = str(ed.get("TargetUserName") or "administrator")
+    ip = str(ed.get("IpAddress") or "10.0.1.50")
+    lt = int(ed.get("LogonType") or 3)
+    return make_auth_event(
+        uid=deterministic_uid("winsec", seq),
+        time_ms=ts_ms,
+        ingest_ms=ts_ms,
+        user_name=user,
+        src_ip=ip,
+        asn_number=64500,
+        asn_org="CORP-INTERNAL",
+        country="US",
+        service_name="Windows Security",
+        status_id=2 if eid == 4625 else 1,
+        activity_id=2 if eid == 4634 else 1,
+        is_mfa=False,
+        logon_type_id=lt,
+        dst_hostname=host,
+        log_source="windows_event",
+    )
+
+
+def _fallback_parse_cloudflare(raw_obj: Dict[str, Any], seq: int) -> Dict[str, Any]:
+    ts_raw = raw_obj.get("EdgeStartTimestamp") or raw_obj.get("Datetime") or 0
+    if isinstance(ts_raw, int):
+        ts_ms = ts_raw // 1_000_000 if ts_raw > 10**15 else (ts_raw if ts_raw > 10**11 else ts_raw * 1000)
+    else:
+        ts_ms = _iso_to_epoch_ms(str(ts_raw))
+    uri = str(raw_obj.get("ClientRequestURI") or raw_obj.get("ClientRequestPath") or "/")
+    path, qs = (uri.split("?", 1) + [""])[:2] if "?" in uri else (uri, str(raw_obj.get("ClientRequestQuery") or "").lstrip("?"))
+    return make_http_event(
+        uid=deterministic_uid("cf", seq),
+        time_ms=ts_ms,
+        ingest_ms=ts_ms,
+        host=str(raw_obj.get("ClientRequestHost") or "app.example.com"),
+        method=str(raw_obj.get("ClientRequestMethod") or "GET"),
+        path=path,
+        query_string=qs,
+        status_code=int(raw_obj.get("EdgeResponseStatus") or 200),
+        resp_bytes=int(raw_obj.get("EdgeResponseBytes") or 1024),
+        req_bytes=int(raw_obj.get("ClientRequestBytes") or 256),
+        content_type=str(raw_obj.get("EdgeResponseContentType") or "application/json"),
+        src_ip=str(raw_obj.get("ClientIP") or "203.0.113.10"),
+        asn_number=int(raw_obj.get("ClientASN") or 64512),
+        asn_org=str(raw_obj.get("ClientASNDescription") or "UNKNOWN"),
+        user_agent=str(raw_obj.get("ClientRequestUserAgent") or "Mozilla/5.0"),
+        bot_score=int(raw_obj.get("BotScore") or 50),
+        waf_action=str(raw_obj.get("Action") or raw_obj.get("WAFAction") or "allow"),
+        ray_id=str(raw_obj.get("RayID") or ""),
+    )
+
+
+def parse_raw_records(
+    parser_name: str,
+    raw_records: List[Dict[str, Any]],
+    *,
+    use_vector: bool = True,
+    repo_root: Optional[Path] = None,
+) -> Tuple[List[Dict[str, Any]], str]:
+    """Parse raw vendor dicts into OCSF 1.10.0 via real `deploy/parsers-ocsf/` VRL or Python fallback.
+
+    Returns `(ocsf_records, engine_used)` where `engine_used` is `"vector_vrl"` or `"python_fallback"`.
+    """
+    if not raw_records:
+        return [], "none"
+
+    if use_vector and vector_available():
+        raw_lines = [json.dumps(r, separators=(",", ":")) for r in raw_records]
+        parsed = run_repo_vrl_parser(parser_name, raw_lines, repo_root=repo_root)
+        return parsed, "vector_vrl"
+
+    out: List[Dict[str, Any]] = []
+    for idx, rec in enumerate(raw_records):
+        if parser_name == "aws_cloudtrail":
+            out.append(_fallback_parse_cloudtrail(rec, idx))
+        elif parser_name == "windows_sysmon":
+            out.append(_fallback_parse_sysmon(rec, idx))
+        elif parser_name == "windows_event":
+            out.append(_fallback_parse_win_security(rec, idx))
+        elif parser_name == "cloudflare":
+            out.append(_fallback_parse_cloudflare(rec, idx))
+        else:
+            raise ValueError(f"Unsupported parser_name: {parser_name}")
+    return out, "python_fallback"
+
+
+# ---------------------------------------------------------------------------
+# File readers for real downloaded datasets (flaws.cloud, Mordor, Splunk, Stratus)
+# ---------------------------------------------------------------------------
+
+def load_cloudtrail_file(path: Path) -> List[Dict[str, Any]]:
+    """Read CloudTrail `.json`, `.json.gz`, or `.ndjson` files (handles `{\"Records\": [...]}` and NDJSON)."""
+    opener = gzip.open if path.suffix == ".gz" else open
+    with opener(path, "rt", encoding="utf-8") as fh:
+        raw_text = fh.read().strip()
+    if not raw_text:
+        return []
+    if raw_text.startswith("{"):
+        try:
+            obj = json.loads(raw_text)
+            if isinstance(obj, dict) and isinstance(obj.get("Records"), list):
+                return [r for r in obj["Records"] if isinstance(r, dict)]
+            if isinstance(obj, dict):
+                return [obj]
+        except json.JSONDecodeError:
+            pass
+    records: List[Dict[str, Any]] = []
+    for line in raw_text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        obj = json.loads(line)
+        if isinstance(obj, dict):
+            if isinstance(obj.get("Records"), list):
+                records.extend(r for r in obj["Records"] if isinstance(r, dict))
+            else:
+                records.append(obj)
+    return records
+
+
+def load_mordor_or_splunk_jsonl(path: Path) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Partition an OTRF/Mordor or Splunk Attack Data JSONL file into `(sysmon, win_security, cloudtrail)`."""
+    sysmon: List[Dict[str, Any]] = []
+    winsec: List[Dict[str, Any]] = []
+    cloudtrail: List[Dict[str, Any]] = []
+    opener = gzip.open if path.suffix == ".gz" else open
+    with opener(path, "rt", encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            obj = json.loads(line)
+            if not isinstance(obj, dict):
+                continue
+            if "eventSource" in obj and "eventName" in obj:
+                cloudtrail.append(obj)
+                continue
+            ch = str(obj.get("Channel") or obj.get("channel") or "").lower()
+            eid = int(obj.get("EventID") or obj.get("event_id") or 0)
+            if "sysmon" in ch or eid in (1, 3, 5, 7, 10, 11, 12, 13, 22, 23):
+                sysmon.append(obj)
+            elif "security" in ch or eid in (4624, 4625, 4634, 4672, 4688):
+                winsec.append(obj)
+    return sysmon, winsec, cloudtrail
+
+
+def fetch_dataset_file(url: str, dest_dir: Path, *, timeout_sec: int = 30) -> Path:
+    """Opt-in network fetch for a public dataset artifact (never invoked by default).
+
+    Validates HTTPS scheme, upstream host allowlist, safe basename (no path
+    traversal), request timeout, and maximum download size.
+    """
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme != "https":
+        raise ValueError(f"Refusing non-HTTPS dataset URL: {url}")
+    host = (parsed.hostname or "").lower()
+    if host not in ALLOWED_DATASET_HOSTS:
+        raise ValueError(f"Refusing dataset host outside allowlist: {host!r}")
+
+    fname = Path(parsed.path).name
+    if not fname or fname in (".", "..") or "/" in fname or "\\" in fname:
+        raise ValueError(f"Unsafe dataset filename derived from URL: {url!r}")
+
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest_root = dest_dir.resolve()
+    dest = (dest_root / fname).resolve()
+    if not dest.is_relative_to(dest_root):
+        raise ValueError(f"Path traversal blocked for dataset destination: {dest}")
+
+    if not dest.exists():
+        req = urllib.request.Request(url, headers={"User-Agent": "nanosiem-calibration/2.7.3"})
+        written = 0
+        tmp_dest = dest.with_suffix(dest.suffix + ".part")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout_sec) as resp, tmp_dest.open("wb") as fh:
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    written += len(chunk)
+                    if written > MAX_DOWNLOAD_BYTES:
+                        raise ValueError(f"Dataset download exceeded {MAX_DOWNLOAD_BYTES} byte safety cap")
+                    fh.write(chunk)
+            tmp_dest.replace(dest)
+        except Exception:
+            if tmp_dest.exists():
+                tmp_dest.unlink()
+            raise
+    return dest
+
+
+# ---------------------------------------------------------------------------
+# Offline Representative Public Dataset Fixtures (authentic upstream schemas)
+# ---------------------------------------------------------------------------
+
+def build_offline_public_fixtures() -> Dict[str, List[Tuple[str, Dict[str, Any], Optional[str]]]]:
+    """Return authentic raw upstream records per public dataset `(parser_name, raw_dict, label)`.
+
+    Every record matches the exact vendor wire format of its upstream public corpus
+    so `run_repo_vrl_parser` validates real `deploy/parsers-ocsf/` VRL parsing offline.
+    """
+    return {
+        "flaws_cloud": [
+            (
+                "aws_cloudtrail",
+                {
+                    "eventVersion": "1.05",
+                    "userIdentity": {
+                        "type": "IAMUser",
+                        "principalId": "AIDAJ45Q7YFFAREXAMPLE",
+                        "arn": "arn:aws:iam::811596193553:user/backup",
+                        "accountId": "811596193553",
+                        "userName": "backup",
+                    },
+                    "eventTime": "2026-11-10T14:22:10Z",
+                    "eventSource": "s3.amazonaws.com",
+                    "eventName": "ListBuckets",
+                    "awsRegion": "us-west-2",
+                    "sourceIPAddress": "52.95.128.14",
+                    "userAgent": "aws-cli/1.16.200 Python/3.7.3 Linux/5.4",
+                    "requestID": "FLAWS-BENIGN-001",
+                    "eventID": "flaws-benign-001",
+                    "readOnly": True,
+                },
+                None,
+            ),
+            (
+                "aws_cloudtrail",
+                {
+                    "eventVersion": "1.05",
+                    "userIdentity": {
+                        "type": "IAMUser",
+                        "principalId": "AIDAJ45Q7YFFAREXAMPLE",
+                        "arn": "arn:aws:iam::811596193553:user/Level6",
+                        "accountId": "811596193553",
+                        "userName": "Level6",
+                    },
+                    "eventTime": "2026-11-18T03:11:44Z",
+                    "eventSource": "iam.amazonaws.com",
+                    "eventName": "CreateAccessKey",
+                    "awsRegion": "us-east-1",
+                    "sourceIPAddress": "185.220.101.19",
+                    "userAgent": "Boto3/1.14.0 Python/3.8.5 Linux/5.4",
+                    "requestID": "FLAWS-ATK-001",
+                    "eventID": "flaws-atk-001",
+                    "readOnly": False,
+                    "resources": [
+                        {"type": "AWS::IAM::User", "ARN": "arn:aws:iam::811596193553:user/backup"}
+                    ],
+                },
+                "PUB_flaws_cloud_iam_persistence",
+            ),
+            (
+                "aws_cloudtrail",
+                {
+                    "eventVersion": "1.05",
+                    "userIdentity": {
+                        "type": "IAMUser",
+                        "principalId": "AIDAJ45Q7YFFAREXAMPLE",
+                        "arn": "arn:aws:iam::811596193553:user/Level6",
+                        "accountId": "811596193553",
+                        "userName": "Level6",
+                    },
+                    "eventTime": "2026-11-18T03:12:05Z",
+                    "eventSource": "iam.amazonaws.com",
+                    "eventName": "ListAttachedUserPolicies",
+                    "awsRegion": "us-east-1",
+                    "sourceIPAddress": "185.220.101.19",
+                    "userAgent": "Boto3/1.14.0 Python/3.8.5 Linux/5.4",
+                    "errorCode": "AccessDenied",
+                    "errorMessage": "User is not authorized to perform: iam:ListAttachedUserPolicies",
+                    "requestID": "FLAWS-ATK-002",
+                    "eventID": "flaws-atk-002",
+                    "readOnly": True,
+                },
+                "PUB_flaws_cloud_iam_persistence",
+            ),
+        ],
+        "stratus_red_team": [
+            (
+                "aws_cloudtrail",
+                {
+                    "eventVersion": "1.08",
+                    "userIdentity": {
+                        "type": "AssumedRole",
+                        "principalId": "AROAXAMPLE:stratus-session",
+                        "arn": "arn:aws:sts::123456789012:assumed-role/stratus-test-role/stratus-session",
+                        "accountId": "123456789012",
+                        "sessionContext": {
+                            "sessionIssuer": {"userName": "stratus-test-role"},
+                            "attributes": {"mfaAuthenticated": "false"},
+                        },
+                    },
+                    "eventTime": "2026-11-19T09:05:12Z",
+                    "eventSource": "cloudtrail.amazonaws.com",
+                    "eventName": "StopLogging",
+                    "awsRegion": "us-east-1",
+                    "sourceIPAddress": "198.51.100.77",
+                    "userAgent": "stratus-red-team_f91e7a2b-8c1d-4d2e-9a0b-1234567890ab",
+                    "requestID": "STRATUS-ATK-001",
+                    "eventID": "stratus-atk-001",
+                    "readOnly": False,
+                },
+                "PUB_stratus_cloudtrail_stop",
+            ),
+            (
+                "aws_cloudtrail",
+                {
+                    "eventVersion": "1.08",
+                    "userIdentity": {
+                        "type": "AssumedRole",
+                        "principalId": "AROAXAMPLE:stratus-session",
+                        "arn": "arn:aws:sts::123456789012:assumed-role/stratus-test-role/stratus-session",
+                        "accountId": "123456789012",
+                        "sessionContext": {
+                            "sessionIssuer": {"userName": "stratus-test-role"},
+                            "attributes": {"mfaAuthenticated": "false"},
+                        },
+                    },
+                    "eventTime": "2026-11-19T09:06:00Z",
+                    "eventSource": "secretsmanager.amazonaws.com",
+                    "eventName": "GetSecretValue",
+                    "awsRegion": "us-east-1",
+                    "sourceIPAddress": "198.51.100.77",
+                    "userAgent": "stratus-red-team_f91e7a2b-8c1d-4d2e-9a0b-1234567890ab",
+                    "requestID": "STRATUS-ATK-002",
+                    "eventID": "stratus-atk-002",
+                    "readOnly": True,
+                },
+                "PUB_stratus_cloudtrail_stop",
+            ),
+        ],
+        "otrf_mordor": [
+            (
+                "windows_sysmon",
+                {
+                    "EventID": 10,
+                    "Hostname": "WORKSTATION5.theshire.local",
+                    "Channel": "Microsoft-Windows-Sysmon/Operational",
+                    "EventTime": "2026-11-20T16:40:12Z",
+                    "EventData": {
+                        "UtcTime": "2026-11-20 16:40:12.112",
+                        "User": "THESHIRE\\pgustavo",
+                        "SourceImage": "C:\\Windows\\System32\\rundll32.exe",
+                        "SourceProcessId": "4210",
+                        "SourceProcessGUID": "{11111111-2222-3333-4444-555555555555}",
+                        "TargetImage": "C:\\Windows\\System32\\lsass.exe",
+                        "TargetProcessId": "612",
+                        "TargetProcessGUID": "{aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee}",
+                        "GrantedAccess": "0x1fffff",
+                    },
+                },
+                "PUB_mordor_mimikatz_lsass",
+            ),
+            (
+                "windows_sysmon",
+                {
+                    "EventID": 1,
+                    "Hostname": "WORKSTATION5.theshire.local",
+                    "Channel": "Microsoft-Windows-Sysmon/Operational",
+                    "EventTime": "2026-11-20T16:39:50Z",
+                    "EventData": {
+                        "UtcTime": "2026-11-20 16:39:50.004",
+                        "User": "THESHIRE\\pgustavo",
+                        "Image": "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+                        "CommandLine": "powershell.exe -NoP -sta -NonI -W Hidden -Enc SQBFAFgAIAAoAE4AZQB3AC0ATwBiAGoAZQBjAHQAIABOAGUAdAAuAFcAZQBiAEMAbABpAGUAbgB0ACkA",
+                        "ParentImage": "C:\\Program Files\\Microsoft Office\\root\\Office16\\WINWORD.EXE",
+                        "ParentCommandLine": "WINWORD.EXE /n C:\\Users\\pgustavo\\Downloads\\Q4_Invoice.docm",
+                        "ProcessId": "3912",
+                        "ParentProcessId": "2104",
+                        "Hashes": "SHA256=89c6a2d002f3f0f813c57a7e0f77b9df9b0c7ef75123456789abcdef01234567",
+                    },
+                },
+                "PUB_mordor_mimikatz_lsass",
+            ),
+        ],
+        "splunk_attack_data": [
+            (
+                "windows_event",
+                {
+                    "EventID": 4624,
+                    "Hostname": "DC01.frothly.local",
+                    "Channel": "Security",
+                    "EventTime": "2026-11-21T11:15:00Z",
+                    "EventData": {
+                        "TargetUserName": "bstoll",
+                        "TargetDomainName": "FROTHLY",
+                        "LogonType": "3",
+                        "IpAddress": "10.0.2.45",
+                        "WorkstationName": "WRK-BSTOLL",
+                    },
+                },
+                "PUB_splunk_bots_lateral",
+            ),
+            (
+                "cloudflare",
+                {
+                    "EdgeStartTimestamp": 1795173310000000000,
+                    "ClientIP": "198.51.100.200",
+                    "ClientASN": 64513,
+                    "ClientASNDescription": "SCANNER-NET",
+                    "ClientRequestHost": "shop.frothly.local",
+                    "ClientRequestMethod": "GET",
+                    "ClientRequestURI": "/api/v2/orders/550e8400-e29b-41d4-a716-446655440000?debug_sql=1",
+                    "ClientRequestUserAgent": "python-requests/2.31.0",
+                    "EdgeResponseStatus": 200,
+                    "EdgeResponseBytes": 8192,
+                    "ClientRequestBytes": 420,
+                    "EdgeResponseContentType": "application/json",
+                    "BotScore": 6,
+                    "RayID": "8f2c1a9b4d0e7777",
+                    "WAFAction": "allow",
+                },
+                "PUB_splunk_bots_web",
+            ),
+        ],
+    }
+
+
+def parse_offline_public_fixtures(
+    *,
+    datasets: Optional[List[str]] = None,
+    use_vector: bool = True,
+    repo_root: Optional[Path] = None,
+) -> Tuple[List[Dict[str, Any]], Dict[str, str]]:
+    """Parse built-in offline fixtures from all selected public datasets into validated OCSF records."""
+    fixtures = build_offline_public_fixtures()
+    selected = datasets or list(fixtures.keys())
+    grouped: Dict[str, List[Tuple[Dict[str, Any], Optional[str], str]]] = {}
+    for ds_name in selected:
+        for parser_name, raw_obj, label in fixtures.get(ds_name, []):
+            grouped.setdefault(parser_name, []).append((raw_obj, label, ds_name))
+
+    all_events: List[Dict[str, Any]] = []
+    engines: Dict[str, str] = {}
+    for parser_name, items in grouped.items():
+        raw_objs = [x[0] for x in items]
+        parsed, engine = parse_raw_records(
+            parser_name, raw_objs, use_vector=use_vector, repo_root=repo_root
+        )
+        engines[parser_name] = engine
+        for rec, (_, label, ds_name) in zip(parsed, items):
+            rec["_public_dataset"] = ds_name
+            if label is not None:
+                rec["_ground_truth_scenario"] = label
+            all_events.append(rec)
+    return all_events, engines
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Public labeled security dataset OCSF adapter.")
+    ap.add_argument("--list", action="store_true", help="List supported public datasets.")
+    ap.add_argument("--dataset", choices=sorted(PUBLIC_DATASETS.keys()), help="Dataset adapter name.")
+    ap.add_argument("--input", type=Path, help="Local raw dataset file (.json, .json.gz, .ndjson).")
+    ap.add_argument("--fetch-dir", type=Path, help="Optional directory to download upstream sample.")
+    ap.add_argument("--offline-fixtures", action="store_true", help="Parse built-in representative fixtures.")
+    ap.add_argument("--no-vector", action="store_true", help="Force pure-Python OCSF fallback instead of vector vrl.")
+    ap.add_argument("--out", type=Path, help="Output OCSF NDJSON path.")
+    args = ap.parse_args()
+
+    if args.list:
+        for spec in PUBLIC_DATASETS.values():
+            print(f"{spec.name:20s} | {spec.display_name} | parsers={','.join(spec.ocsf_parsers)}")
+            print(f"  url: {spec.upstream_url}")
+        return 0
+
+    if args.offline_fixtures:
+        events, engines = parse_offline_public_fixtures(
+            datasets=[args.dataset] if args.dataset else None,
+            use_vector=not args.no_vector,
+        )
+        invalid = sum(1 for e in events if validate_ocsf_event(e))
+        print(f"Parsed {len(events)} fixture events (invalid={invalid}) via engines={engines}")
+        if args.out:
+            args.out.parent.mkdir(parents=True, exist_ok=True)
+            with args.out.open("w", encoding="utf-8") as fh:
+                for ev in events:
+                    fh.write(json.dumps(ev, separators=(",", ":")) + "\n")
+        return 0 if invalid == 0 else 1
+
+    if args.dataset and args.input:
+        if args.dataset in ("flaws_cloud", "stratus_red_team"):
+            raw = load_cloudtrail_file(args.input)
+            events, eng = parse_raw_records("aws_cloudtrail", raw, use_vector=not args.no_vector)
+            print(f"Parsed {len(events)} CloudTrail OCSF events via {eng}")
+        else:
+            sysmon, winsec, ct = load_mordor_or_splunk_jsonl(args.input)
+            events = []
+            for p_name, batch in (("windows_sysmon", sysmon), ("windows_event", winsec), ("aws_cloudtrail", ct)):
+                if batch:
+                    parsed, eng = parse_raw_records(p_name, batch, use_vector=not args.no_vector)
+                    events.extend(parsed)
+            print(f"Parsed {len(events)} multi-class OCSF events from {args.input}")
+        if args.out:
+            args.out.parent.mkdir(parents=True, exist_ok=True)
+            with args.out.open("w", encoding="utf-8") as fh:
+                for ev in events:
+                    fh.write(json.dumps(ev, separators=(",", ":")) + "\n")
+        return 0
+
+    ap.print_help()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -245,6 +245,8 @@ STORAGE_ENGINE="${NANO_STORAGE_ENGINE:-}"
 STORAGE_CUTOVER_ACTION=""
 SKIP_CUTOVER_PREFLIGHT_FLAG=0
 NO_BACKFILL_FLAG=0
+DECOMMISSION_FORCE_FLAG=0
+DECOMMISSION_REMOVE_VOLUMES_FLAG=""
 COMPOSE_FILE="docker-compose.opensource.yml"
 ROLE_ARG=""
 INVENTORY_ARG=""
@@ -296,8 +298,10 @@ while [[ $# -gt 0 ]]; do
             RECORD_PG_HA_IDENTITY_ONLY=1; shift ;;
         # Never read the terminal: env vars and defaults answer every
         # question, and a missing required value fails before any change.
-        --non-interactive|--yes)
+        --non-interactive)
             NANO_NONINTERACTIVE=1; shift ;;
+        --yes)
+            NANO_NONINTERACTIVE=1; export NANO_DECOMMISSION_YES=1; shift ;;
         # NAN-5445 (enterprise): storage tiering, single host. Each flag sets
         # the matching NANO_TIERING* key (kept in .env). Secrets are never
         # flags: pass NANO_TIERING_ACCESS_KEY_ID / _SECRET_ACCESS_KEY (or
@@ -348,11 +352,11 @@ while [[ $# -gt 0 ]]; do
             shift 2 ;;
         --cutover-preflight)
             [[ -z "$STORAGE_CUTOVER_ACTION" || "$STORAGE_CUTOVER_ACTION" == "preflight" ]] \
-                || { printf '%s\n' "--cutover-preflight cannot be combined with --cutover-to-nanostore or --rollback-to-clickhouse" >&2; exit 2; }
+                || { printf '%s\n' "--cutover-preflight cannot be combined with --cutover-to-nanostore, --rollback-to-clickhouse, or --decommission-clickhouse" >&2; exit 2; }
             STORAGE_CUTOVER_ACTION="preflight"; shift ;;
         --cutover-to-nanostore)
             [[ -z "$STORAGE_CUTOVER_ACTION" || "$STORAGE_CUTOVER_ACTION" == "cutover" ]] \
-                || { printf '%s\n' "--cutover-to-nanostore cannot be combined with --rollback-to-clickhouse or --cutover-preflight" >&2; exit 2; }
+                || { printf '%s\n' "--cutover-to-nanostore cannot be combined with --rollback-to-clickhouse, --cutover-preflight, or --decommission-clickhouse" >&2; exit 2; }
             STORAGE_CUTOVER_ACTION="cutover"; shift ;;
         --skip-cutover-preflight|--force-cutover)
             export NANO_SKIP_CUTOVER_PREFLIGHT=1
@@ -364,8 +368,28 @@ while [[ $# -gt 0 ]]; do
             shift ;;
         --rollback-to-clickhouse)
             [[ -z "$STORAGE_CUTOVER_ACTION" || "$STORAGE_CUTOVER_ACTION" == "rollback" ]] \
-                || { printf '%s\n' "--rollback-to-clickhouse cannot be combined with --cutover-to-nanostore or --cutover-preflight" >&2; exit 2; }
+                || { printf '%s\n' "--rollback-to-clickhouse cannot be combined with --cutover-to-nanostore, --cutover-preflight, or --decommission-clickhouse" >&2; exit 2; }
             STORAGE_CUTOVER_ACTION="rollback"; shift ;;
+        --decommission-clickhouse)
+            [[ -z "$STORAGE_CUTOVER_ACTION" || "$STORAGE_CUTOVER_ACTION" == "decommission" ]] \
+                || { printf '%s\n' "--decommission-clickhouse cannot be combined with --cutover-to-nanostore, --cutover-preflight, or --rollback-to-clickhouse" >&2; exit 2; }
+            STORAGE_CUTOVER_ACTION="decommission"; shift ;;
+        --force)
+            export NANO_DECOMMISSION_FORCE=1
+            DECOMMISSION_FORCE_FLAG=1
+            shift ;;
+        --remove-volumes)
+            [[ "$DECOMMISSION_REMOVE_VOLUMES_FLAG" != "0" ]] \
+                || { printf '%s\n' "--remove-volumes cannot be combined with --keep-volumes" >&2; exit 2; }
+            export NANO_DECOMMISSION_REMOVE_VOLUMES=1
+            DECOMMISSION_REMOVE_VOLUMES_FLAG=1
+            shift ;;
+        --keep-volumes)
+            [[ "$DECOMMISSION_REMOVE_VOLUMES_FLAG" != "1" ]] \
+                || { printf '%s\n' "--keep-volumes cannot be combined with --remove-volumes" >&2; exit 2; }
+            export NANO_DECOMMISSION_REMOVE_VOLUMES=0
+            DECOMMISSION_REMOVE_VOLUMES_FLAG=0
+            shift ;;
         -h|--help)
             cat <<'EOF'
 Usage: install.sh [--non-interactive | --yes]
@@ -382,6 +406,7 @@ Usage: install.sh [--non-interactive | --yes]
        install.sh --cutover-preflight
        install.sh --cutover-to-nanostore [--skip-cutover-preflight | --force-cutover] [--no-backfill]
        install.sh --rollback-to-clickhouse
+       install.sh --decommission-clickhouse [--yes] [--force] [--remove-volumes | --keep-volumes]
        install.sh --record-pg-ha-identity
 
 Without role/inventory arguments, installs the unchanged single-node stack.
@@ -406,6 +431,13 @@ historical backfill. Pass
 Progress is kept in .cutover-state.json, so an interrupted run resumes on the next ./install.sh.
 --rollback-to-clickhouse brings ClickHouse and Vector back from the same journal and
 keeps the nanostore_data volume.
+--decommission-clickhouse permanently stops and removes retired ClickHouse-era
+containers (clickhouse, clickhouse-netns, clickhouse-preflight, clickhouse-migrate,
+vector, vector-tap, agentlane-gate) and removes the project's ClickHouse data volume
+(nano-clickhouse-data) after a committed in-place cutover to nano/spool. Requires
+decommission_verified=true in PostgreSQL storage_migration_jobs (or --force) and
+explicit --yes or interactive confirmation. Pass --keep-volumes to keep
+nano-clickhouse-data; never touches PostgreSQL, Dragonfly, or nanostore_data.
 Enterprise bundles may select one or more roles from a shared host inventory.
 The migration acknowledgement is valid only for a role-split install after its
 data-movement runbook has completed; the exact recorded identity is required.
@@ -520,19 +552,27 @@ if [[ "$STORAGE_ENGINE" == "nanostore" && ( -n "$ROLE_ARG" || -n "$INVENTORY_ARG
     exit 2
 fi
 if [[ -n "$STORAGE_CUTOVER_ACTION" && ( "$RECORD_PG_HA_IDENTITY_ONLY" == "1" || -n "$ROLE_ARG" || -n "$INVENTORY_ARG" || -n "$TOPOLOGY_MIGRATION_SHA" ) ]]; then
-    printf '%s\n' "--cutover-preflight, --cutover-to-nanostore and --rollback-to-clickhouse cannot be combined with --role, --inventory, --accept-topology-migration, or --record-pg-ha-identity" >&2
+    printf '%s\n' "--cutover-preflight, --cutover-to-nanostore, --rollback-to-clickhouse, and --decommission-clickhouse cannot be combined with --role, --inventory, --accept-topology-migration, or --record-pg-ha-identity" >&2
     exit 2
 fi
-if [[ "${SKIP_CUTOVER_PREFLIGHT_FLAG:-0}" == "1" && ( "$STORAGE_CUTOVER_ACTION" == "preflight" || "$STORAGE_CUTOVER_ACTION" == "rollback" ) ]]; then
-    printf '%s\n' "--skip-cutover-preflight / --force-cutover cannot be combined with --cutover-preflight or --rollback-to-clickhouse" >&2
+if [[ "${SKIP_CUTOVER_PREFLIGHT_FLAG:-0}" == "1" && ( "$STORAGE_CUTOVER_ACTION" == "preflight" || "$STORAGE_CUTOVER_ACTION" == "rollback" || "$STORAGE_CUTOVER_ACTION" == "decommission" ) ]]; then
+    printf '%s\n' "--skip-cutover-preflight / --force-cutover cannot be combined with --cutover-preflight, --rollback-to-clickhouse, or --decommission-clickhouse" >&2
     exit 2
 fi
-if [[ "${NO_BACKFILL_FLAG:-0}" == "1" && ( "$STORAGE_CUTOVER_ACTION" == "preflight" || "$STORAGE_CUTOVER_ACTION" == "rollback" ) ]]; then
-    printf '%s\n' "--no-backfill cannot be combined with --cutover-preflight or --rollback-to-clickhouse" >&2
+if [[ "${NO_BACKFILL_FLAG:-0}" == "1" && ( "$STORAGE_CUTOVER_ACTION" == "preflight" || "$STORAGE_CUTOVER_ACTION" == "rollback" || "$STORAGE_CUTOVER_ACTION" == "decommission" ) ]]; then
+    printf '%s\n' "--no-backfill cannot be combined with --cutover-preflight, --rollback-to-clickhouse, or --decommission-clickhouse" >&2
     exit 2
 fi
-if [[ ( "$STORAGE_CUTOVER_ACTION" == "cutover" || "$STORAGE_CUTOVER_ACTION" == "preflight" ) && -n "$STORAGE_ENGINE_ARG" && "$STORAGE_ENGINE_ARG" != "nanostore" ]]; then
-    printf '%s\n' "--cutover-to-nanostore / --cutover-preflight cannot be combined with --engine $STORAGE_ENGINE_ARG" >&2
+if [[ "${DECOMMISSION_FORCE_FLAG:-0}" == "1" && "$STORAGE_CUTOVER_ACTION" != "decommission" ]]; then
+    printf '%s\n' "--force is valid only with --decommission-clickhouse" >&2
+    exit 2
+fi
+if [[ -n "${DECOMMISSION_REMOVE_VOLUMES_FLAG:-}" && "$STORAGE_CUTOVER_ACTION" != "decommission" ]]; then
+    printf '%s\n' "--remove-volumes / --keep-volumes are valid only with --decommission-clickhouse" >&2
+    exit 2
+fi
+if [[ ( "$STORAGE_CUTOVER_ACTION" == "cutover" || "$STORAGE_CUTOVER_ACTION" == "preflight" || "$STORAGE_CUTOVER_ACTION" == "decommission" ) && -n "$STORAGE_ENGINE_ARG" && "$STORAGE_ENGINE_ARG" != "nanostore" ]]; then
+    printf '%s\n' "--cutover-to-nanostore / --cutover-preflight / --decommission-clickhouse cannot be combined with --engine $STORAGE_ENGINE_ARG" >&2
     exit 2
 fi
 if [[ "$STORAGE_CUTOVER_ACTION" == "rollback" && -n "$STORAGE_ENGINE_ARG" && "$STORAGE_ENGINE_ARG" != "clickhouse" ]]; then
@@ -1397,6 +1437,9 @@ HAS_WITNESS_ARG=0
 HAS_PG_ARG=0
 HAS_JSON=0
 IS_CRON_RUN=0
+CLI_INCREMENTAL=0
+NO_INCREMENTAL=0
+CLI_LINK_DEST=""
 TOP_ARGS=()
 EXTRA_ARGS=()
 while [[ $# -gt 0 ]]; do
@@ -1408,6 +1451,30 @@ while [[ $# -gt 0 ]]; do
             ;;
         --cron)
             IS_CRON_RUN=1
+            shift
+            ;;
+        --incremental)
+            CLI_INCREMENTAL=1
+            shift
+            ;;
+        --no-incremental)
+            NO_INCREMENTAL=1
+            shift
+            ;;
+        --link-dest)
+            if [[ $# -lt 2 || -z "$2" ]]; then
+                echo "nanostore backup: --link-dest requires a directory argument" >&2
+                exit 1
+            fi
+            CLI_LINK_DEST="$2"
+            shift 2
+            ;;
+        --link-dest=*)
+            CLI_LINK_DEST="${1#--link-dest=}"
+            if [[ -z "$CLI_LINK_DEST" ]]; then
+                echo "nanostore backup: --link-dest requires a directory argument" >&2
+                exit 1
+            fi
             shift
             ;;
         --dest)
@@ -1473,6 +1540,24 @@ fi
 if (( ! IS_CRON_RUN )); then
     case "$(printf '%s' "${NANO_BACKUP_CRON:-}" | tr '[:upper:]' '[:lower:]')" in
         1|true) IS_CRON_RUN=1 ;;
+    esac
+fi
+
+USE_INCREMENTAL=0
+if (( INCLUDE_EVENTS && ! NO_INCREMENTAL )) && [[ -z "$CLI_LINK_DEST" ]]; then
+    INC_RAW="$(printf '%s' "${NANO_BACKUP_INCREMENTAL:-$(env_get NANO_BACKUP_INCREMENTAL)}" | tr '[:upper:]' '[:lower:]')"
+    case "$INC_RAW" in
+        false|0|no|off)
+            USE_INCREMENTAL=0
+            ;;
+        true|1|yes|on)
+            USE_INCREMENTAL=1
+            ;;
+        *)
+            if (( CLI_INCREMENTAL || IS_CRON_RUN )) || [[ -z "$CUSTOM_DEST" ]]; then
+                USE_INCREMENTAL=1
+            fi
+            ;;
     esac
 fi
 
@@ -1870,6 +1955,17 @@ if [[ ( -z "$RESOLVED_DATA_DIR" && -n "$DOCKER_VOL" ) || ( -z "$RESOLVED_WITNESS
     fi
     if (( INCLUDE_EVENTS )); then
         SCRIPT_ARGS+=(--include-events)
+        if [[ -n "$CLI_LINK_DEST" ]]; then
+            RESOLVED_LINK_DEST="$(cd "$CLI_LINK_DEST" 2>/dev/null && pwd -P || true)"
+            if [[ -n "$RESOLVED_LINK_DEST" && "$RESOLVED_LINK_DEST" == "${MOUNT_BACKUP_ROOT}/"* ]]; then
+                SCRIPT_ARGS+=(--link-dest "/backups/${RESOLVED_LINK_DEST#${MOUNT_BACKUP_ROOT}/}")
+            else
+                echo "nanostore backup: --link-dest (${CLI_LINK_DEST}) must reside under ${MOUNT_BACKUP_ROOT} in containerized backup mode" >&2
+                exit 1
+            fi
+        elif (( USE_INCREMENTAL )); then
+            SCRIPT_ARGS+=(--incremental)
+        fi
     fi
     if [[ -n "$PG_PASS" ]]; then
         export PGPASSWORD="$PG_PASS"
@@ -1912,6 +2008,11 @@ elif [[ -n "$PG_URL" && -n "$PG_PASS" && "$HAS_PG_ARG" -eq 0 ]] && command -v pg
 fi
 if (( INCLUDE_EVENTS )); then
     ARGS+=(--include-events)
+    if [[ -n "$CLI_LINK_DEST" ]]; then
+        ARGS+=(--link-dest "$CLI_LINK_DEST")
+    elif (( USE_INCREMENTAL )); then
+        ARGS+=(--incremental)
+    fi
 fi
 if (( ${#EXTRA_ARGS[@]} > 0 )); then
     ARGS+=("${EXTRA_ARGS[@]}")
@@ -5451,6 +5552,9 @@ elif [[ "$STORAGE_CUTOVER_ACTION" == "cutover" ]]; then
     exit 0
 elif [[ "$STORAGE_CUTOVER_ACTION" == "rollback" ]]; then
     nano_storage_rollback
+    exit 0
+elif [[ "$STORAGE_CUTOVER_ACTION" == "decommission" ]]; then
+    nano_storage_decommission_clickhouse
     exit 0
 fi
 

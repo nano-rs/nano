@@ -41,6 +41,7 @@ import {
 import { Snippet } from '@/components/add-data/CopySnippet';
 import { LoadingIcon } from '@/components/icons/LoadingIcon';
 import { Button } from '@/components/ui/button';
+import { Checkbox } from '@/components/ui/checkbox';
 import {
   Collapsible,
   CollapsibleContent,
@@ -93,11 +94,11 @@ function errorText(error: unknown): string {
 function StateBadge({ state }: { state: string }) {
   const tone =
     state === 'active' || state === 'enabled'
-      ? 'text-emerald-600 dark:text-emerald-400 border-emerald-500/40'
+      ? 'text-success border-success/40'
       : state === 'public refused'
-        ? 'text-red-600 dark:text-red-400 border-red-500/40'
+        ? 'text-destructive border-destructive/40'
         : state === 'disabled' || state === 'unbound' || state === 'legacy multiplex'
-          ? 'text-amber-600 dark:text-amber-400 border-amber-500/40'
+          ? 'text-warning border-warning/40'
           : 'text-muted-foreground border-border';
   return <span className={cn('inline-flex items-center h-4 px-1.5 rounded-sm border font-mono text-[10px]', tone)}>{state}</span>;
 }
@@ -107,7 +108,7 @@ function IngestModeBadge({ mode }: { mode?: IngestMode }) {
   return (
     <span
       data-testid="ingest-mode-badge"
-      className="inline-flex items-center h-4 px-1.5 rounded-sm border border-sky-500/40 bg-sky-500/[0.08] font-mono text-[10px] text-sky-700 dark:text-sky-400"
+      className="inline-flex items-center h-4 px-1.5 rounded-sm border border-primary/40 bg-primary/[0.08] font-mono text-[10px] text-primary"
       title="Direct OCSF token: accepts pre-normalized OCSF events on POST /v1/direct-ocsf"
     >
       direct ocsf
@@ -117,7 +118,7 @@ function IngestModeBadge({ mode }: { mode?: IngestMode }) {
 
 /** Source column: route key in mono, source name muted. */
 function SourceCell({ name, routeKey }: { name?: string | null; routeKey?: string | null }) {
-  if (!routeKey) return <span className="font-mono text-[10.5px] text-amber-500">no source</span>;
+  if (!routeKey) return <span className="font-mono text-[10.5px] text-warning">no source</span>;
   return (
     <span className="inline-flex items-baseline gap-1.5 min-w-0">
       <span className="font-mono text-[10.5px] text-foreground">{routeKey}</span>
@@ -152,7 +153,7 @@ function SourcePicker({
           <SelectItem key={source.source_id} value={source.source_id} className="text-[12px]">
             <span className="font-mono text-[11px]">{source.route_key}</span>
             <span className="ml-2 text-muted-foreground">{source.name}</span>
-            {!source.enabled && <span className="ml-2 font-mono text-[10px] text-amber-500">disabled</span>}
+            {!source.enabled && <span className="ml-2 font-mono text-[10px] text-warning">disabled</span>}
             {source.deployed === false && (
               <span className="ml-2 font-mono text-[10px] text-muted-foreground">no parser yet</span>
             )}
@@ -274,12 +275,13 @@ function IssueTokenDialog({
         <div className="px-5 py-4 space-y-2">
           {issued ? (
             <>
-              <div className="flex items-center flex-wrap gap-1.5 text-[11px] text-muted-foreground">
-                <span className="font-mono text-foreground">{issued.credential.name}</span>
-                <span>→</span>
-                <span className="font-mono text-foreground">{issued.credential.route_key}</span>
+              <div className="flex items-center flex-wrap gap-2 text-[11px] text-muted-foreground">
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="font-mono text-foreground">{issued.credential.name}</span>
+                  <span>→</span>
+                  <span className="font-mono text-foreground">{issued.credential.route_key}</span>
+                </span>
                 <IngestModeBadge mode={issued.credential.ingest_mode} />
-                <span>·</span>
                 <span className="font-mono">{issued.credential.credential_id}</span>
               </div>
               <div className="flex items-center gap-1.5">
@@ -373,25 +375,23 @@ function IssueTokenDialog({
               {ingestMode === 'direct_ocsf' && (
                 <div className="rounded-sm border border-border bg-muted/20 px-2.5 py-2 space-y-1.5 text-[11px]">
                   <label className="flex items-center gap-2 cursor-pointer">
-                    <input
-                      type="checkbox"
+                    <Checkbox
                       checked={skipEnrichment}
-                      onChange={(e) => setSkipEnrichment(e.target.checked)}
+                      onCheckedChange={(checked) => setSkipEnrichment(Boolean(checked))}
                     />
                     <span>Skip enrichments (keep sender-supplied enrichments)</span>
                   </label>
                   <label className="flex items-center gap-2 cursor-pointer">
-                    <input
-                      type="checkbox"
+                    <Checkbox
                       checked={skipPipelines}
-                      onChange={(e) => setSkipPipelines(e.target.checked)}
+                      onCheckedChange={(checked) => setSkipPipelines(Boolean(checked))}
                     />
                     <span>Skip source pipelines</span>
                   </label>
                 </div>
               )}
               {create.error && (
-                <div className="text-[11px] text-red-600 dark:text-red-400" role="alert">
+                <div className="text-[11px] text-destructive" role="alert">
                   {errorText(create.error)}
                 </div>
               )}
@@ -547,7 +547,7 @@ function BindDialog({
         <div className="px-5 py-4 space-y-2">
           <SourcePicker id="bind-token-source" label="Source" sources={sources} value={sourceId} onChange={setSourceId} />
           {bind.error && (
-            <div className="text-[11px] text-red-500" role="alert">
+            <div className="text-[11px] text-destructive" role="alert">
               {errorText(bind.error)}
             </div>
           )}
@@ -650,17 +650,17 @@ function SendDataSheet({
               </div>
               <div className="space-y-2.5">
                 <Snippet
-                  title={`HEC · ${endpoints.hecEventUrl} · $${tokenEnvVar(source)}`}
+                  title={`HEC — ${endpoints.hecEventUrl} ($${tokenEnvVar(source)})`}
                   body={hecCurl(endpoints, source)}
                   testId="snippet-hec"
                 />
                 <Snippet
-                  title={`HTTP · ${endpoints.httpIngestUrl} · $${tokenEnvVar(source)}`}
+                  title={`HTTP — ${endpoints.httpIngestUrl} ($${tokenEnvVar(source)})`}
                   body={httpCurl(endpoints, source)}
                   testId="snippet-http"
                 />
                 <Snippet
-                  title={`Direct OCSF${hasDirectOcsfToken ? '' : ' (requires direct_ocsf token)'} · ${endpoints.directOcsfUrl} · $${tokenEnvVar(source)}`}
+                  title={`Direct OCSF${hasDirectOcsfToken ? '' : ' (requires direct_ocsf token)'} — ${endpoints.directOcsfUrl} ($${tokenEnvVar(source)})`}
                   body={directOcsfCurl(endpoints, source)}
                   testId="snippet-direct-ocsf"
                 />
@@ -685,7 +685,7 @@ function SendDataSheet({
                 </CollapsibleTrigger>
                 <CollapsibleContent className="mt-2.5">
                   <Snippet
-                    title="External HEC forwarder · one output per log type"
+                    title="External HEC forwarder — one output per log type"
                     body={vectorAggregator(endpoints, aggregatorSources)}
                     testId="snippet-vector-aggregator"
                   />
@@ -829,7 +829,7 @@ export function IngestTokensPanel() {
   }
   if (list.error || !list.data) {
     return (
-      <div className="text-[12px] text-red-500" role="alert">
+      <div className="text-[12px] text-destructive" role="alert">
         {errorText(list.error)}
       </div>
     );
@@ -860,7 +860,7 @@ export function IngestTokensPanel() {
     <div className="space-y-3" data-testid="ingest-tokens-panel">
       {undelivered && (
         <div
-          className="flex items-start gap-2 rounded-md border border-amber-500/40 bg-amber-500/[0.06] px-3 py-2 text-[11.5px] text-amber-500"
+          className="flex items-start gap-2 rounded-md border border-warning/40 bg-warning/[0.06] px-3 py-2 text-[11.5px] text-warning"
           role="alert"
           data-testid="token-delivery-alert"
         >
@@ -874,7 +874,7 @@ export function IngestTokensPanel() {
 
       {installPublic && (
         <div
-          className="flex items-start gap-2 rounded-md border border-red-500/40 bg-red-500/[0.06] px-3 py-2 text-[11.5px] text-red-500"
+          className="flex items-start gap-2 rounded-md border border-destructive/40 bg-destructive/[0.06] px-3 py-2 text-[11.5px] text-destructive"
           role="alert"
           data-testid="public-install-token-alert"
         >
@@ -889,7 +889,7 @@ export function IngestTokensPanel() {
 
       {installLegacy && (
         <div
-          className="flex items-start gap-2 rounded-md border border-amber-500/40 bg-amber-500/[0.06] px-3 py-2 text-[11.5px] text-amber-500"
+          className="flex items-start gap-2 rounded-md border border-warning/40 bg-warning/[0.06] px-3 py-2 text-[11.5px] text-warning"
           role="alert"
           data-testid="legacy-multiplex-alert"
         >
@@ -926,7 +926,7 @@ export function IngestTokensPanel() {
 
       {(unbound > 0 || installUnbound) && (
         <div
-          className="flex items-start gap-2 rounded-md border border-amber-500/40 bg-amber-500/[0.06] px-3 py-2 text-[11.5px] text-amber-500"
+          className="flex items-start gap-2 rounded-md border border-warning/40 bg-warning/[0.06] px-3 py-2 text-[11.5px] text-warning"
           role="alert"
           data-testid="unbound-tokens-alert"
         >
@@ -1009,14 +1009,14 @@ export function IngestTokensPanel() {
         >
           <table className="w-full text-[12px]">
             <thead className="sticky top-0 bg-card">
-              <tr className="h-7 border-b border-border text-left text-[10.5px] font-mono uppercase tracking-[0.12em] text-muted-foreground">
-                <th scope="col" className="px-3 font-normal">Name</th>
-                <th scope="col" className="px-3 font-normal">Source</th>
-                <th scope="col" className="px-3 font-normal">Prefix</th>
-                <th scope="col" className="px-3 font-normal">State</th>
-                <th scope="col" className="px-3 font-normal text-right">Requests</th>
-                <th scope="col" className="px-3 font-normal">Last used (UTC)</th>
-                <th scope="col" className="px-3 font-normal">Created (UTC)</th>
+              <tr className="h-7 border-b border-border text-left text-[11px] font-medium text-muted-foreground">
+                <th scope="col" className="px-3 font-medium">Name</th>
+                <th scope="col" className="px-3 font-medium">Source</th>
+                <th scope="col" className="px-3 font-medium">Prefix</th>
+                <th scope="col" className="px-3 font-medium">State</th>
+                <th scope="col" className="px-3 font-medium text-right">Requests</th>
+                <th scope="col" className="px-3 font-medium">Last used (UTC)</th>
+                <th scope="col" className="px-3 font-medium">Created (UTC)</th>
                 <th scope="col" className="px-3 w-36" aria-label="Actions" />
               </tr>
             </thead>
@@ -1026,7 +1026,7 @@ export function IngestTokensPanel() {
                   <td className="px-3 text-foreground">{installToken.name}</td>
                   <td className="px-3">
                     {installLegacy ? (
-                      <span className="font-mono text-[10.5px] text-amber-500">X-Source-Type (multiplex)</span>
+                      <span className="font-mono text-[10.5px] text-warning">X-Source-Type (multiplex)</span>
                     ) : (
                       <SourceCell name={installToken.source_name} routeKey={installToken.route_key} />
                     )}
@@ -1043,7 +1043,7 @@ export function IngestTokensPanel() {
                       <Button
                         variant="ghost"
                         size="sm"
-                        className="h-6 px-2 text-[11px] text-amber-500"
+                        className="h-6 px-2 text-[11px] text-warning"
                         onClick={() => setBindTarget({ kind: 'install' })}
                       >
                         Bind
@@ -1094,7 +1094,7 @@ export function IngestTokensPanel() {
                       <Button
                         variant="ghost"
                         size="sm"
-                        className="h-6 px-2 text-[11px] text-amber-500"
+                        className="h-6 px-2 text-[11px] text-warning"
                         onClick={() => setBindTarget({ kind: 'token', token })}
                       >
                         Bind
@@ -1115,7 +1115,7 @@ export function IngestTokensPanel() {
                       <Button
                         variant="ghost"
                         size="sm"
-                        className="h-6 px-2 text-[11px] text-red-500 hover:text-red-600"
+                        className="h-6 px-2 text-[11px] text-destructive hover:text-destructive"
                         onClick={() => setRevokeTarget(token)}
                       >
                         Revoke
@@ -1258,7 +1258,7 @@ export function IngestTokensPanel() {
           if (!open) setRotateTarget(null);
         }}
         title="Rotate ingest token"
-        icon={<RotateCcw className="w-4 h-4 text-amber-500" strokeWidth={1.5} />}
+        icon={<RotateCcw className="w-4 h-4 text-warning" strokeWidth={1.5} />}
         description={
           rotateTarget ? (
             <>
@@ -1284,7 +1284,7 @@ export function IngestTokensPanel() {
         open={strictConfirm}
         onOpenChange={setStrictConfirm}
         title="Stop sharing the install token"
-        icon={<AlertTriangle className="w-4 h-4 text-amber-500" strokeWidth={1.5} />}
+        icon={<AlertTriangle className="w-4 h-4 text-warning" strokeWidth={1.5} />}
         description={
           <>
             Within a few seconds, nano refuses every sender that uses{' '}
@@ -1308,7 +1308,7 @@ export function IngestTokensPanel() {
           if (!open) setRevokeTarget(null);
         }}
         title="Revoke ingest token"
-        icon={<ShieldOff className="w-4 h-4 text-red-500" strokeWidth={1.5} />}
+        icon={<ShieldOff className="w-4 h-4 text-destructive" strokeWidth={1.5} />}
         description={
           revokeTarget ? (
             <>
@@ -1332,7 +1332,7 @@ export function IngestTokensPanel() {
           if (!open) setInstallConfirm(null);
         }}
         title={installConfirm ? 'Enable the install token' : 'Disable the install token'}
-        icon={<AlertTriangle className="w-4 h-4 text-amber-500" strokeWidth={1.5} />}
+        icon={<AlertTriangle className="w-4 h-4 text-warning" strokeWidth={1.5} />}
         description={
           installConfirm ? (
             installToken.mode === 'legacy_multiplex' ? (

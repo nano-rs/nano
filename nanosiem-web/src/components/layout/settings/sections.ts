@@ -48,12 +48,13 @@ import {
   Crosshair,
   ScrollText,
   Flag,
+  Workflow,
   type LucideIcon,
 } from 'lucide-react';
 
 export type SectionStatus = 'ok' | 'attention' | 'warn' | 'danger' | null;
 
-export type SettingsGroupId = 'workspace' | 'detection' | 'admin';
+export type SettingsGroupId = 'admin' | 'workspace' | 'detection';
 
 export interface SettingsSectionChild {
   id: string;
@@ -159,259 +160,12 @@ export function settingsHomeHref(canOpenLanding: boolean, firstVisibleHref: stri
 }
 
 export const SETTINGS_GROUPS: Array<{ id: SettingsGroupId; label: string; desc: string }> = [
+  { id: 'admin', label: 'Administration', desc: 'Who can do what, and what the system records.' },
   { id: 'workspace', label: 'Workspace', desc: 'Product surfaces and how work flows through them.' },
   { id: 'detection', label: 'Detection & Search', desc: 'Tune how rules, scoring, and queries behave.' },
-  { id: 'admin', label: 'Administration', desc: 'Who can do what, and what the system records.' },
 ];
 
 export const SETTINGS_SECTIONS: SettingsSection[] = [
-  // ------- Workspace -------
-  {
-    id: 'case-mgmt',
-    label: 'Case Management',
-    group: 'workspace',
-    icon: Briefcase,
-    desc: 'Case statuses, SLA, auto-assign rules, templates.',
-    href: '/settings/cases',
-    permissions: 'settings:system',
-    capability: 'cases',
-    status: 'ok',
-    children: [
-      {
-        id: 'case-mgmt-general',
-        label: 'General',
-        href: '/settings/cases?tab=general',
-        icon: ToggleLeft,
-        permissions: 'settings:system',
-      },
-      {
-        id: 'case-mgmt-grouping',
-        label: 'Grouping Rules',
-        href: '/settings/cases?tab=grouping',
-        icon: Layers,
-        permissions: 'settings:system',
-      },
-      {
-        id: 'case-mgmt-sla',
-        label: 'SLA',
-        href: '/settings/cases?tab=sla',
-        icon: Timer,
-        permissions: 'settings:system',
-      },
-    ],
-  },
-  {
-    id: 'queues',
-    label: 'Queues & Routing',
-    group: 'workspace',
-    icon: Inbox,
-    desc: 'Triage queues and auto-routing rules for incoming cases.',
-    href: '/settings/cases/queues',
-    permissions: 'settings:system',
-    capability: 'cases',
-    status: 'ok',
-    children: [
-      {
-        id: 'queues-list',
-        label: 'Queues',
-        href: '/settings/cases/queues?tab=queues',
-        icon: Inbox,
-        permissions: 'settings:system',
-      },
-      {
-        id: 'queues-routing',
-        label: 'Routing Rules',
-        href: '/settings/cases/queues?tab=routing',
-        icon: Route,
-        permissions: 'settings:system',
-      },
-    ],
-  },
-  // Notification channels (NAN-1790): the unified outbound surface. Absorbs the
-  // legacy generic webhooks — Slack / Teams / PagerDuty / generic all live here.
-  {
-    id: 'notifications',
-    label: 'Notifications',
-    group: 'workspace',
-    icon: Bell,
-    desc: 'Slack, Teams, PagerDuty and webhook channels, plus routing.',
-    href: '/settings/notifications',
-    permissions: 'settings:webhooks',
-    status: 'ok',
-  },
-  // The standalone Webhooks rail item is retired in favor of the unified
-  // Notifications surface (generic webhooks are a channel type there). The
-  // /settings/webhooks route stays live in App.tsx for existing deep links.
-  // {
-  //   id: 'webhooks',
-  //   label: 'Webhooks',
-  //   group: 'workspace',
-  //   icon: Webhook,
-  //   desc: 'Outbound webhooks for cases, alerts, rule changes.',
-  //   href: '/settings/webhooks',
-  //   permissions: 'settings:webhooks',
-  //   status: 'ok',
-  // },
-
-  // ------- Detection & Search -------
-  {
-    id: 'ai',
-    label: 'AI & pivt',
-    group: 'detection',
-    icon: Bot,
-    desc: 'Model selection, guardrails, allowed capabilities, cost caps.',
-    href: '/settings/ai',
-    permissions: ['settings:ai', 'settings:ai_providers', 'settings:agent_models'],
-    capability: 'melod',
-    // Demo users hold `settings:ai` only for the meloD-availability probe; the
-    // section is otherwise demo-restricted by demo_guard, so hide it (NAN-1198).
-    demoHidden: true,
-    status: 'ok',
-    children: [
-      {
-        id: 'ai-providers',
-        label: 'Providers',
-        href: '/settings/ai?tab=providers',
-        icon: Cloud,
-        permissions: ['settings:ai_providers', 'settings:system'],
-      },
-      {
-        id: 'ai-models',
-        label: 'Models',
-        href: '/settings/ai?tab=models',
-        icon: Boxes,
-        permissions: ['settings:agent_models', 'settings:ai'],
-      },
-      {
-        id: 'ai-agents',
-        label: 'Agent Models',
-        href: '/settings/ai?tab=agents',
-        icon: Cpu,
-        permissions: 'settings:agent_models',
-      },
-      {
-        id: 'ai-guidance',
-        label: 'Guidance',
-        href: '/settings/ai?tab=guidance',
-        icon: MessageSquare,
-        permissions: 'settings:ai',
-      },
-      {
-        id: 'ai-usage',
-        label: 'Usage',
-        href: '/settings/ai?tab=usage',
-        icon: Activity,
-        permissions: 'settings:ai',
-      },
-    ],
-  },
-  {
-    id: 'rarity',
-    label: 'Rarity Thresholds',
-    group: 'detection',
-    icon: Activity,
-    desc: 'Global thresholds for rarity scoring across entity types.',
-    href: '/settings/prevalence',
-    permissions: 'prevalence:configure',
-    status: 'ok',
-  },
-  // SOAR & AI Case Triage settings moved under Automation → Settings
-  // (`/automation/settings`). `/settings/soar` redirects there in App.tsx.
-  // NAN-5850: hunt runners, install defaults and the default charter (were
-  // under the Hunts "Hunt settings" entry; /hunts/runners redirects here).
-  {
-    id: 'hunting',
-    label: 'Hunting',
-    group: 'workspace',
-    icon: Crosshair,
-    desc: 'Hunt runners, install defaults, the default hunt charter and actor settings.',
-    href: '/settings/hunts',
-    matchPrefixes: ['/settings/hunts'],
-    permissions: 'hunts:view',
-    capability: 'hunts',
-    status: 'ok',
-    children: [
-      {
-        id: 'hunting-runners',
-        label: 'Runners',
-        href: '/settings/hunts',
-        icon: Cpu,
-        permissions: 'hunts:view',
-        capability: 'hunts',
-      },
-      {
-        id: 'hunting-charter',
-        label: 'Charter & defaults',
-        href: '/settings/hunts/charter',
-        icon: ScrollText,
-        permissions: 'hunts:view',
-        capability: 'hunts',
-      },
-      // NAN-5859: actor naming, retention and how agent attributions apply.
-      {
-        id: 'hunting-actors',
-        label: 'Actors',
-        href: '/settings/hunts/actors',
-        icon: Flag,
-        permissions: 'hunts:view',
-        capability: 'hunts',
-      },
-    ],
-  },
-  {
-    id: 'risk',
-    label: 'Risk Scoring',
-    group: 'detection',
-    icon: TrendingUp,
-    desc: 'Risk model weights, decay, tier boundaries.',
-    href: '/settings/risk',
-    permissions: 'risk:configure',
-    capability: 'risk',
-    status: 'ok',
-  },
-  {
-    id: 'search',
-    label: 'Search',
-    group: 'detection',
-    icon: Gauge,
-    desc: 'Default lookback, concurrency, query timeout.',
-    href: '/settings/search',
-    permissions: 'settings:system',
-    status: 'ok',
-  },
-  {
-    id: 'etch',
-    label: 'nano/etch Auto-Heal',
-    group: 'detection',
-    icon: Zap,
-    desc: 'Automatic parser synthesis and drift self-healing.',
-    href: '/settings/etch',
-    permissions: ['settings:view', 'settings:system', 'parsers:view'],
-    status: 'ok',
-  },
-  {
-    // NAN-5443: hosts `inputlookup url=` may fetch from (admin list merged
-    // with INPUTLOOKUP_ALLOWED_DOMAINS).
-    id: 'lookup-urls',
-    label: 'Lookup URLs',
-    group: 'detection',
-    icon: Link2,
-    desc: 'Hosts that inputlookup url= may fetch from.',
-    href: '/settings/lookup-urls',
-    permissions: ['settings:view', 'settings:system'],
-    status: 'ok',
-  },
-  {
-    id: 'storage',
-    label: 'Storage & Retention',
-    group: 'detection',
-    icon: Database,
-    desc: 'Hot/warm/cold tiers, retention policies, cost caps.',
-    href: '/settings/storage',
-    permissions: 'settings:retention',
-    status: 'ok',
-  },
-
   // ------- Administration -------
   {
     id: 'access',
@@ -524,7 +278,7 @@ export const SETTINGS_SECTIONS: SettingsSection[] = [
     label: 'GDPR & Compliance',
     group: 'admin',
     icon: ShieldCheck,
-    desc: 'Data subject requests, retention overrides, legal hold.',
+    desc: 'Data subject requests and record anonymization.',
     href: '/settings/gdpr',
     permissions: 'gdpr:anonymize',
     status: 'ok',
@@ -556,6 +310,254 @@ export const SETTINGS_SECTIONS: SettingsSection[] = [
     // NAN-5310: the license page is how an unlicensed enterprise install gets
     // licensed, so it can't hide behind air-gap mode or a license capability.
     enterpriseOnly: true,
+    status: 'ok',
+  },
+
+  // ------- Workspace -------
+  {
+    id: 'case-mgmt',
+    label: 'Case Management',
+    group: 'workspace',
+    icon: Briefcase,
+    desc: 'Case statuses, SLA, queues, auto-routing and grouping rules.',
+    href: '/settings/cases',
+    matchPrefixes: ['/settings/cases/queues'],
+    permissions: 'settings:system',
+    capability: 'cases',
+    status: 'ok',
+    children: [
+      {
+        id: 'case-mgmt-general',
+        label: 'General',
+        href: '/settings/cases?tab=general',
+        icon: ToggleLeft,
+        permissions: 'settings:system',
+      },
+      {
+        id: 'case-mgmt-grouping',
+        label: 'Grouping Rules',
+        href: '/settings/cases?tab=grouping',
+        icon: Layers,
+        permissions: 'settings:system',
+      },
+      {
+        id: 'case-mgmt-sla',
+        label: 'SLA',
+        href: '/settings/cases?tab=sla',
+        icon: Timer,
+        permissions: 'settings:system',
+      },
+      {
+        id: 'case-mgmt-queues',
+        label: 'Queues',
+        href: '/settings/cases?tab=queues',
+        matchPrefixes: ['/settings/cases/queues?tab=queues', '/settings/cases/queues'],
+        icon: Inbox,
+        permissions: 'settings:system',
+      },
+      {
+        id: 'case-mgmt-routing',
+        label: 'Routing Rules',
+        href: '/settings/cases?tab=routing',
+        matchPrefixes: ['/settings/cases/queues?tab=routing'],
+        icon: Route,
+        permissions: 'settings:system',
+      },
+    ],
+  },
+  {
+    id: 'soar',
+    label: 'Automation',
+    group: 'workspace',
+    icon: Workflow,
+    desc: 'SOAR switch, AI case triage, email, webhooks, pack updates and allowlist.',
+    href: '/settings/soar',
+    matchPrefixes: ['/settings/soar', '/automation/settings'],
+    permissions: ['settings:system', 'soar:view'],
+    capability: 'soar',
+    demoHidden: true,
+    status: 'ok',
+  },
+  // Notification channels (NAN-1790): the unified outbound surface. Absorbs the
+  // legacy generic webhooks — Slack / Teams / PagerDuty / generic all live here.
+  {
+    id: 'notifications',
+    label: 'Notifications',
+    group: 'workspace',
+    icon: Bell,
+    desc: 'Slack, Teams, PagerDuty and webhook channels, plus routing.',
+    href: '/settings/notifications',
+    permissions: 'settings:webhooks',
+    status: 'ok',
+  },
+  // The standalone Webhooks rail item is retired in favor of the unified
+  // Notifications surface (generic webhooks are a channel type there). The
+  // /settings/webhooks route stays live in App.tsx for existing deep links.
+  // {
+  //   id: 'webhooks',
+  //   label: 'Webhooks',
+  //   group: 'workspace',
+  //   icon: Webhook,
+  //   desc: 'Outbound webhooks for cases, alerts, rule changes.',
+  //   href: '/settings/webhooks',
+  //   permissions: 'settings:webhooks',
+  //   status: 'ok',
+  // },
+
+  // ------- Detection & Search -------
+  {
+    id: 'ai',
+    label: 'AI & pivt',
+    group: 'detection',
+    icon: Bot,
+    desc: 'Model selection, guardrails, allowed capabilities, cost caps.',
+    href: '/settings/ai',
+    permissions: ['settings:ai', 'settings:ai_providers', 'settings:agent_models'],
+    capability: 'melod',
+    // Demo users hold `settings:ai` only for the meloD-availability probe; the
+    // section is otherwise demo-restricted by demo_guard, so hide it (NAN-1198).
+    demoHidden: true,
+    status: 'ok',
+    children: [
+      {
+        id: 'ai-providers',
+        label: 'Providers',
+        href: '/settings/ai?tab=providers',
+        icon: Cloud,
+        permissions: ['settings:ai_providers', 'settings:system'],
+      },
+      {
+        id: 'ai-models',
+        label: 'Models',
+        href: '/settings/ai?tab=models',
+        icon: Boxes,
+        permissions: ['settings:agent_models', 'settings:ai'],
+      },
+      {
+        id: 'ai-agents',
+        label: 'Agent Models',
+        href: '/settings/ai?tab=agents',
+        icon: Cpu,
+        permissions: 'settings:agent_models',
+      },
+      {
+        id: 'ai-guidance',
+        label: 'Guidance',
+        href: '/settings/ai?tab=guidance',
+        icon: MessageSquare,
+        permissions: 'settings:ai',
+      },
+      {
+        id: 'ai-usage',
+        label: 'Usage',
+        href: '/settings/ai?tab=usage',
+        icon: Activity,
+        permissions: 'settings:ai',
+      },
+    ],
+  },
+  {
+    id: 'rarity',
+    label: 'Rarity Thresholds',
+    group: 'detection',
+    icon: Activity,
+    desc: 'Global thresholds for rarity scoring across entity types.',
+    href: '/settings/prevalence',
+    permissions: 'prevalence:configure',
+    status: 'ok',
+  },
+  // NAN-5850: hunt runners, install defaults and the default charter (were
+  // under the Hunts "Hunt settings" entry; /hunts/runners redirects here).
+  {
+    id: 'hunting',
+    label: 'Hunting',
+    group: 'workspace',
+    icon: Crosshair,
+    desc: 'Hunt runners, install defaults, the default hunt charter and actor settings.',
+    href: '/settings/hunts',
+    matchPrefixes: ['/settings/hunts'],
+    permissions: 'hunts:view',
+    capability: 'hunts',
+    status: 'ok',
+    children: [
+      {
+        id: 'hunting-runners',
+        label: 'Runners',
+        href: '/settings/hunts',
+        icon: Cpu,
+        permissions: 'hunts:view',
+        capability: 'hunts',
+      },
+      {
+        id: 'hunting-charter',
+        label: 'Charter & defaults',
+        href: '/settings/hunts/charter',
+        icon: ScrollText,
+        permissions: 'hunts:view',
+        capability: 'hunts',
+      },
+      // NAN-5859: actor naming, retention and how agent attributions apply.
+      {
+        id: 'hunting-actors',
+        label: 'Actors',
+        href: '/settings/hunts/actors',
+        icon: Flag,
+        permissions: 'hunts:view',
+        capability: 'hunts',
+      },
+    ],
+  },
+  {
+    id: 'risk',
+    label: 'Risk Scoring',
+    group: 'detection',
+    icon: TrendingUp,
+    desc: 'Risk model weights, decay, tier boundaries.',
+    href: '/settings/risk',
+    permissions: 'risk:configure',
+    capability: 'risk',
+    status: 'ok',
+  },
+  {
+    id: 'search',
+    label: 'Search',
+    group: 'detection',
+    icon: Gauge,
+    desc: 'Concurrency limits, query safety caps, and AI search commands.',
+    href: '/settings/search',
+    permissions: 'settings:system',
+    status: 'ok',
+  },
+  {
+    id: 'etch',
+    label: 'nano/etch Auto-Heal',
+    group: 'detection',
+    icon: Zap,
+    desc: 'Automatic parser synthesis and drift self-healing.',
+    href: '/settings/etch',
+    permissions: ['settings:view', 'settings:system', 'parsers:view'],
+    status: 'ok',
+  },
+  {
+    // NAN-5443: hosts `inputlookup url=` may fetch from (admin list merged
+    // with INPUTLOOKUP_ALLOWED_DOMAINS).
+    id: 'lookup-urls',
+    label: 'Lookup URLs',
+    group: 'detection',
+    icon: Link2,
+    desc: 'Hosts that inputlookup url= may fetch from.',
+    href: '/settings/lookup-urls',
+    permissions: ['settings:view', 'settings:system'],
+    status: 'ok',
+  },
+  {
+    id: 'storage',
+    label: 'Storage & Retention',
+    group: 'detection',
+    icon: Database,
+    desc: 'Hot/warm/cold tiers and retention policies.',
+    href: '/settings/storage',
+    permissions: 'settings:retention',
     status: 'ok',
   },
 ];

@@ -1,243 +1,138 @@
-# nano Design System - Color & Typography Guide
+# nano Design System — Typography, Color & Surface Guide
 
-> Source: Figma "Foundations / Colors & Typography" (Feb 2026)
-> This file is the single source of truth for frontend color and typography tokens.
-> When building or modifying UI components, use these values.
+> Single source of truth for `nanosiem-web` UI typography, semantic tokens, and restraint rules.
+> Aligned with `CLAUDE.md` ("UI conventions") and `src/index.css` (all 11 themes: 3 light, 8 dark).
+
+---
 
 ## Typography
 
 ### Font Families
 
-| Role | Family | Replaces |
-|---|---|---|
-| Sans (UI text) | **Geist** | Inter |
-| Mono (code, data) | **Geist Mono** | Roboto Mono |
-
-### Heading (Desktop)
-
-Large display text for page titles and section headers. Line height is a `1.2` multiplier.
-
-**H1 — 56px, letter-spacing: -1px**
-| Token | Weight | CSS `font-weight` |
-|---|---|---|
-| `heading/h1/bold` | Bold | 700 |
-| `heading/h1/semibold` | SemiBold | 600 |
-| `heading/h1/medium` | Medium | 500 |
-| `heading/h1/regular` | Regular | 400 |
-
-**H2 — 40px, letter-spacing: 0**
-| Token | Weight | CSS `font-weight` |
-|---|---|---|
-| `heading/h2/bold` | Bold | 700 |
-| `heading/h2/semibold` | SemiBold | 600 |
-| `heading/h2/medium` | Medium | 500 |
-| `heading/h2/regular` | Regular | 400 |
-
-**H3 — 32px, letter-spacing: 0**
-| Token | Weight | CSS `font-weight` |
-|---|---|---|
-| `heading/h3/bold` | Bold | 700 |
-| `heading/h3/semibold` | SemiBold | 600 |
-| `heading/h3/medium` | Medium | 500 |
-| `heading/h3/regular` | Regular | 400 |
-
-### Title
-
-Smaller headings for cards, dialogs, and sidebar sections. Line height: `1.2` multiplier.
-
-**Lg — 18px, letter-spacing: 0**
-| Token | Weight | CSS `font-weight` |
-|---|---|---|
-| `title/lg/bold` | Bold | 700 |
-| `title/lg/semibold` | SemiBold | 600 |
-| `title/lg/medium` | Medium | 500 |
-| `title/lg/regular` | Regular | 400 |
-
-### Body
-
-Primary readable text. Line height: `1.6` multiplier (except xl which uses fixed 30px).
-
-**Xl — 20px, line-height: 30px, letter-spacing: -0.2px**
-| Token | Weight | CSS `font-weight` |
-|---|---|---|
-| `body/xl/medium` | Medium | 500 |
-
-**Lg — 18px, line-height: 28px, letter-spacing: 0**
-| Token | Weight | CSS `font-weight` |
-|---|---|---|
-| `body/lg/medium` | Medium | 500 |
-
-**Md — 16px, line-height: 1.6 (25.6px), letter-spacing: 0**
-| Token | Weight | CSS `font-weight` |
-|---|---|---|
-| `body/md/bold` | Bold | 700 |
-| `body/md/semibold` | SemiBold | 600 |
-| `body/md/medium` | Medium | 500 |
-| `body/md/regular` | Regular | 400 |
-
-**Sm — 14px, line-height: 1.6 (22.4px), letter-spacing: 0**
-| Token | Weight | CSS `font-weight` |
-|---|---|---|
-| `body/sm/bold` | Bold | 700 |
-| `body/sm/semibold` | SemiBold | 600 |
-| `body/sm/medium` | Medium | 500 |
-| `body/sm/regular` | Regular | 400 |
-
-### Mono-Uppercase
-
-Geist Mono in uppercase — for labels, status badges, field headers. Line height: `1.6` multiplier.
-
-**Xs — 12px, letter-spacing: 6% (0.72px), text-transform: uppercase**
-| Token | Weight | CSS `font-weight` |
-|---|---|---|
-| `mono-uppercase/xs/bold` | Bold | 700 |
-| `mono-uppercase/xs/semibold` | SemiBold | 600 |
-| `mono-uppercase/xs/medium` | Medium | 500 |
-| `mono-uppercase/xs/regular` | Regular | 400 |
-
-### Mono-Lowercase
-
-Geist Mono in normal case — for code, query editors, log data, hex values. Line height: `1.2` multiplier.
-
-**Md — 15px, letter-spacing: 4% (0.6px)**
-| Token | Weight | CSS `font-weight` |
-|---|---|---|
-| `mono-lowercase/md/bold` | Bold | 700 |
-| `mono-lowercase/md/semibold` | SemiBold | 600 |
-| `mono-lowercase/md/medium` | Medium | 500 |
-| `mono-lowercase/md/regular` | Regular | 400 |
-
-**Sm — 13px, letter-spacing: 4% (0.52px)**
-| Token | Weight | CSS `font-weight` |
-|---|---|---|
-| `mono-lowercase/sm/bold` | Bold | 700 |
-| `mono-lowercase/sm/semibold` | SemiBold | 600 |
-| `mono-lowercase/sm/medium` | Medium | 500 |
-| `mono-lowercase/sm/regular` | Regular | 400 |
-
-### Typography Quick Reference
-
-| Context | Recommended Token | Example |
-|---|---|---|
-| Page title | `heading/h1/medium` | "Search", "Alerts" |
-| Section header | `heading/h2/medium` | "Detection Rules" |
-| Subsection | `heading/h3/medium` | "Rule Configuration" |
-| Card/dialog title | `title/lg/semibold` | Alert detail title |
-| Body text | `body/md/regular` | Descriptions, paragraphs |
-| Emphasized body | `body/md/semibold` | Inline emphasis, counts |
-| Small text | `body/sm/regular` | Timestamps, metadata |
-| Field labels | `mono-uppercase/xs/medium` | "SOURCE IP", "SEVERITY" |
-| Code / queries | `mono-lowercase/md/regular` | nPL editor, log lines |
-| Small code | `mono-lowercase/sm/regular` | Inline code, hashes |
-
-## Neutral Colors
-
-| Token | Hex | RGB | Usage |
+| Role | Family | CSS Token | Use |
 |---|---|---|---|
-| `neutral-black` | `#0D0D12` | `rgb(13, 13, 18)` | Dark mode app background |
-| `neutral-white` | `#FFFFFF` | `rgb(255, 255, 255)` | Text on dark, light mode background |
-| `neutral-iron-400` | `#A0A0AB` | `rgb(160, 160, 171)` | Secondary text, labels |
-| `neutral-iron-500` | `#70707B` | `rgb(112, 112, 123)` | Muted text, descriptions |
-| `neutral-iron-700` | `#3F3F46` | `rgb(63, 63, 70)` | Disabled / very muted text |
-| `neutral-gray-500` | `#667085` | `rgb(102, 112, 133)` | Subdued informational text |
-| `neutral-gray-700` | `#344054` | `rgb(52, 64, 84)` | Dark text on light surfaces |
-| `base-black` | `#000000` | `rgb(0, 0, 0)` | True black |
-| `base-white` | `#FFFFFF` | `rgb(255, 255, 255)` | True white |
+| Sans (UI text) | **Geist** | `--font-sans` | Page titles, section labels, table headers, body text, buttons, menus, descriptions, status text |
+| Mono (literal data) | **Geist Mono** | `--font-mono` | Literal machine values only: IDs, IPs, hashes, rule names, timestamps, nPL/SQL queries, code, aligned table counts |
 
-## Primary Brand Color
+**Rules:**
+- Never use `font-mono` for labels, buttons, menus, sentences, or counts inside prose.
+- Operator ligatures are disabled globally (`font-variant-ligatures: none` in `src/index.css`) so `!=`, `<=`, `>=`, `==`, `=>` always render verbatim in nPL and log data.
+- Use `tabular-nums` (`font-variant-numeric: tabular-nums`) on numeric table columns, timestamps, and counters so digits align vertically.
 
-Base hue: **`#1C9CF0`** — `rgb(28, 156, 240)`
+### Five-Step Type Scale
 
-The primary scale is alpha-based (single hue at varying opacities), designed for dark backgrounds:
+Every text element in the app maps to one of five steps:
 
-| Token | CSS Value | Opacity |
+| Step | Tailwind class | Line height | Typical weight | Context |
+|---|---|---|---|---|
+| **20px** | `text-[20px]` | `leading-tight` (1.25) | `font-semibold` (`tracking-tight`) | Page titles (`PageHeader` `h1`) |
+| **13px** | `text-[13px]` | `leading-5` | `font-semibold` / `font-medium` | Dialog titles, primary row titles, emphasized prose (`DetailSheet` uses `14px` title) |
+| **12px** | `text-[12px]` | `leading-[1.45]` | `font-normal` / `font-medium` | Standard body text, buttons, form controls, table cells, tabs |
+| **11px** | `text-[11px]` | `leading-4` | `font-medium` / `font-normal` | Section labels (`SectionLabel`), table column headers (`TableHead`, `SortHeader`), field hints, status/severity text, meta rows (`MetaRow`) |
+| **10.5px** | `text-[10.5px]` | `leading-4` | `font-normal` / `font-medium` | Compact mono literals (IDs, timestamps, counts), breadcrumbs, dense metadata |
+
+### Sentence-Case Labels
+
+All UI labels, section headings, table headers, tabs, and status indicators use **sentence-case Geist sans** (`text-[11px] font-medium text-muted-foreground` for headings/headers).
+
+- **Do not** use `uppercase` with wide letter-spacing (`tracking-[0.12em]`) for section headers, field labels, or table columns.
+- **Do not** add eyebrow labels above page titles or group headings.
+- **Do not** join metadata facts with middle dots (`·`) or pipes (`|`) — space items with `MetaRow` (`gap-x-4 gap-y-1`).
+
+---
+
+## Color Tokens
+
+`src/index.css` defines 11 themes (`:root` light, `.paper`, `.catppuccin-latte`, `.dark`, `.matte`, `.mono`, `.dark-pink`, `.dark-violet`, `.dark-emerald`, `.dark-amber`, `.catppuccin-mocha`) tested for token parity and WCAG AA contrast (`npm run test:theme-parity`, `npm run test:theme-tokens`).
+
+Always use semantic tokens — **never** hardcode hex values or raw Tailwind palette colors (`bg-emerald-500`, `text-amber-700`, `border-red-500`) in UI components.
+
+### Surface & Text Tokens
+
+| Token | Tailwind utility | Usage |
 |---|---|---|
-| `primary-50` | `rgba(28, 156, 240, 0.05)` | 5% |
-| `primary-100` | `rgba(28, 156, 240, 0.10)` | 10% |
-| `primary-200` | `rgba(28, 156, 240, 0.20)` | 20% |
-| `primary-300` | `rgba(28, 156, 240, 0.30)` | 30% |
-| `primary-400` | `rgba(28, 156, 240, 0.40)` | 40% |
-| `primary-500` | `rgba(28, 156, 240, 0.50)` | 50% |
-| `primary-600` | `rgba(28, 156, 240, 0.60)` | 60% |
-| `primary-700` | `rgba(28, 156, 240, 0.70)` | 70% |
-| `primary-800` | `rgba(28, 156, 240, 0.80)` | 80% |
-| `primary-900` | `rgba(28, 156, 240, 0.90)` | 90% |
-| `primary-1000` | `#1C9CF0` | 100% |
+| `--background` | `bg-background` | Page canvas |
+| `--card` / `--panel` | `bg-card`, `bg-panel` | Content surfaces and panels |
+| `--popover` | `bg-popover` | Overlays (dialogs, sheets, popovers, dropdowns, toasts) |
+| `--muted` / `--accent` | `bg-muted`, `bg-accent` | Subtle fills, hover/selected backgrounds (**surface tokens only — never use as `text-*`**) |
+| `--foreground` | `text-foreground` | Primary readable text |
+| `--fg-2` | `text-fg-2` | Secondary emphasis text (e.g. medium severity, active metadata) |
+| `--muted-foreground` | `text-muted-foreground` | Labels, hints, breadcrumbs, table headers, secondary metadata |
+| `--border` / `--border-2` | `border-border`, `border-border-2` | Single `1px` hairlines and emphasized dividers |
+| `--primary` / `--primary-foreground` | `bg-primary`, `text-primary`, `text-primary-foreground` | Primary button (one per view), active tab indicator, links, informational highlights |
 
-### Usage guidance
-- **50–100**: Subtle hover backgrounds, tinted surfaces
-- **200–300**: Active/selected backgrounds, badges
-- **400–500**: Secondary buttons, progress bars
-- **600–700**: Prominent UI elements, links
-- **800–900**: High-emphasis buttons, focus rings
-- **1000**: Full-strength brand accent, primary buttons
+### Semantic Status Tokens
 
-## Accent Colors
-
-Supporting colors for badges, labels, status indicators, and chart series:
-
-| Token | Hex | RGB | Typical Use |
+| Meaning | Token | Tailwind utilities | Usage |
 |---|---|---|---|
-| `accent-purple` | `#C084FC` | `rgb(192, 132, 252)` | AI/meloD features, detection rules |
-| `accent-green` | `#4ADE80` | `rgb(74, 222, 128)` | Success, resolved alerts, healthy status |
-| `accent-blue` | `#60A5FA` | `rgb(96, 165, 250)` | Informational, links, secondary emphasis |
-| `accent-orange` | `#FDBA74` | `rgb(253, 186, 116)` | Warnings, medium-severity alerts |
-| `accent-cyan` | `#22D3EE` | `rgb(34, 211, 238)` | Highlights, network-related indicators |
-| `accent-yellow` | `#FACC15` | `rgb(250, 204, 21)` | Caution, attention, low-severity alerts |
-| `accent-light-blue` | `#93C5FD` | `rgb(147, 197, 253)` | Secondary info, supplementary data |
+| Neutral / default | `--muted-foreground` | `text-muted-foreground` | Default/normal states (plain text, no badge box) |
+| Healthy / success | `--success` (`--good`) | `text-success`, `bg-success` | Resolved, healthy, passing checks (`StatusText tone="success"`) |
+| Warning / attention | `--warning` (`--warn`) | `text-warning`, `bg-warning` | Degraded, pending, high severity (`StatusText tone="warning"`) — verified ≥ 4.5:1 across all 11 themes |
+| Danger / critical | `--destructive` (`--danger`) | `text-destructive`, `bg-destructive` | Failures, errors, critical severity (`StatusText tone="danger"`) |
+| Info / active | `--primary` | `text-primary`, `bg-primary` | Active/in-progress state (`StatusText tone="info"`) |
+| AI / pivt | `--ai`, `--ai-muted` | `text-ai`, `border-ai-border`, `bg-ai-bg-subtle` | Ambient AI assistant (pivt) controls and editors |
 
-## Border Colors
+---
 
-Dark-mode border colors with a blue tint (not pure gray):
+## Surfaces, Borders, Density & Motion
 
-| Token | Hex | RGB | Usage |
-|---|---|---|---|
-| `border-primary` | `#0F1B28` | `rgb(15, 27, 40)` | Primary dividers, card borders |
-| `border-secondary` | `#182029` | `rgb(24, 32, 41)` | Subtle separators, nested borders |
+- **Row density**: `24–28px` compact rows in tables and lists.
+- **Borders**: single `1px solid var(--border)`. Never nest bordered boxes inside bordered boxes. Never use a colored left border as a decorative or status accent.
+- **Radius**: `rounded-md` (`5px`) for cards/inputs/buttons, `rounded-sm` (`3px`) for small badges/chips. Avoid `rounded-xl+` or `rounded-full` tab pills.
+- **Shadows**: none on page surfaces, cards, buttons, badges, or tabs. Shadows are reserved exclusively for overlays (`Dialog`, `DetailSheet`, `Popover`, `DropdownMenu`, `Tooltip`, `Toast`).
+- **Icons**: stroke-only (`24×24` viewBox, `strokeWidth={1.5}`). Never add decorative icons or sparkle icons.
+- **Badges & color restraint**: show a badge or semantic color only for an exception the user needs to notice — never for normal/default states or plain metadata. Never repeat the same count in both KPI tiles and filter controls.
+- **Motion**: no pulsing status dots (`animate-ping` / decorative `animate-pulse`), no scanlines, no decorative glows or gradients.
+  - **Allowed exceptions**: skeleton shimmer (`Skeleton`), loading spinners (`LoadingIcon`), tree and reply indent lines, SOAR run-state hatch patterns, and editor lint markers.
 
-## Alpha (White) Scale
+---
 
-White at varying opacity levels for layering depth on dark backgrounds:
+## Shared UI Primitives
 
-| Token | CSS Value | Opacity | Usage |
-|---|---|---|---|
-| `alpha-white-50` | `rgba(255, 255, 255, 0.05)` | 5% | Subtle surface elevation |
-| `alpha-white-100` | `rgba(255, 255, 255, 0.10)` | 10% | Card/panel backgrounds, borders |
-| `alpha-white-200` | `rgba(255, 255, 255, 0.20)` | 20% | Hover states, active borders |
-| `alpha-white-300` | `rgba(255, 255, 255, 0.30)` | 30% | Emphasized borders, dividers |
-| `alpha-white-400` | `rgba(255, 255, 255, 0.40)` | 40% | Strong separation |
-| `alpha-white-500` | `rgba(255, 255, 255, 0.50)` | 50% | Muted foreground text |
-| `alpha-white-600` | `rgba(255, 255, 255, 0.60)` | 60% | Secondary foreground text |
-| `alpha-white-700` | `rgba(255, 255, 255, 0.70)` | 70% | Body text on dark backgrounds |
-| `alpha-white-800` | `rgba(255, 255, 255, 0.80)` | 80% | Emphasized text |
-| `alpha-white-900` | `rgba(255, 255, 255, 0.90)` | 90% | High-contrast text, headings |
+Build new views from these canonical primitives in `src/components/ui/`:
 
-## Syntax Highlighting (nPL Query Language)
-
-Map accent colors to syntax roles for dark mode:
-
-| Role | Color | Accent Token |
+| Primitive | File | Purpose |
 |---|---|---|
-| Keywords | `#C084FC` | `accent-purple` |
-| Functions | `#4ADE80` | `accent-green` |
-| Strings | `#FDBA74` | `accent-orange` |
-| Fields (UDM) | `#3B82F6` | — (between `accent-blue` and `accent-light-blue`) |
-| Fields (general) | `#60A5FA` | `accent-blue` |
-| Operators | `#22D3EE` | `accent-cyan` |
-| Pipe chars | `#FACC15` | `accent-yellow` |
-| Numbers | `#93C5FD` | `accent-light-blue` |
-| Comments | `#6B7280` | — (neutral gray, no accent mapping) |
-| Regex | `#F97316` | — (deeper orange than `accent-orange`) |
+| `PageHeader`, `MetaRow` | `page-header.tsx` | Page `breadcrumb → title → optional gap-spaced meta → actions` |
+| `SectionLabel` | `section-label.tsx` | Sentence-case `11px` medium muted section heading (`h2`/`h3`/`div`/`label`) |
+| `StatusText` | `status-text.tsx` | Plain text + optional subtle static dot, using semantic tokens |
+| `SeverityBadge` | `status-text.tsx` | Calm severity indicator: muted for `info`/`low`, subtle for `medium`, semantic `--warning`/`--destructive` only for `high`/`critical` |
+| `SortHeader` | `sort-header.tsx` | Accessible sortable `<th>` (`aria-sort`, button, sentence-case, zero layout shift) |
+| `Tabs` (`TabsList`, `TabsTrigger`) | `tabs.tsx` | Flat underlined active-indicator tabs (no pill boxes or shadows) |
+| `Table` (`TableHead`, `TableCell`) | `table.tsx` | Compact SIEM table with sentence-case `11px` column heads |
+| `DetailSheet`, `FormSheet` | `detail-sheet.tsx` | Canonical right-side flyouts (`sm`/`md`/`lg`/`xl` = `420`/`560`/`760`/`960`) |
+| `ConfirmDialog` | `confirm-dialog.tsx` | Centered confirmation and destructive-action dialog |
+| `InfoTip`, `Term`, `FieldName` | `info-tip.tsx`, `term.tsx`, `field-label.tsx` | Tooltips, glossary terms, and OCSF / `unmapped.*` field labels |
+| `Skeleton` | `skeleton.tsx` | Neutral `bg-muted/60` loading placeholder |
+
+---
+
+## Syntax Highlighting (nPL & OCSF)
+
+Syntax colors are defined per theme in `src/index.css` (`--syntax-*`) for OCSF field paths (`src_endpoint.ip`, `actor.user.name`, `class_uid`, `process.cmd_line`) and nPL piped queries.
+
+| Role | CSS Token | Examples |
+|---|---|---|
+| Keywords | `--syntax-keyword` | `AND`, `OR`, `NOT`, `by`, `as` |
+| Commands / Functions | `--syntax-function`, `--syntax-eval-function` | `stats`, `where`, `timechart`, `cidr_match` |
+| Strings | `--syntax-string` | `"10.1.6.176"`, `"jdoe"` |
+| OCSF fields | `--syntax-field` | `src_endpoint.ip`, `actor.user.name`, `class_uid` |
+| Operators | `--syntax-operator`, `--syntax-arithmetic` | `=`, `!=`, `>`, `+` |
+| Pipe character | `--syntax-pipe` | `\|` |
+| Numbers | `--syntax-number` | `3002`, `100` |
+| Regex / Wildcard | `--syntax-regex`, `--syntax-wildcard` | `/admin.*/`, `*.exe` |
+| Comments | `--syntax-comment` | `// comment` (verified ≥ 4.5:1 contrast across all 11 themes) |
+
+---
 
 ## SIEM Severity Mapping
 
-Recommended accent-to-severity mapping for alerts and detection rules:
+Rendered through `SeverityBadge` (never all-caps, never relying on color alone):
 
-| Severity | Color Token | Hex |
+| Severity | Label | Visual treatment |
 |---|---|---|
-| Critical | `accent-purple` | `#C084FC` |
-| High | `accent-orange` | `#FDBA74` |
-| Medium | `accent-yellow` | `#FACC15` |
-| Low | `accent-cyan` | `#22D3EE` |
-| Info | `accent-blue` | `#60A5FA` |
-| Resolved | `accent-green` | `#4ADE80` |
+| `critical` | Critical | Semantic `--destructive` emphasis (`text-destructive`, static dot; optional `prominent` tinted border on headers) |
+| `high` | High | Semantic `--warning` emphasis (`text-warning`, static dot; optional `prominent` tinted border on headers) |
+| `medium` | Medium | Subtle text (`text-fg-2`), no box |
+| `low` | Low | Plain muted text (`text-muted-foreground`), no box |
+| `info` | Info | Plain muted text (`text-muted-foreground`), no box |

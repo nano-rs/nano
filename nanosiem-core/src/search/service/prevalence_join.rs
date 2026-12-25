@@ -425,14 +425,14 @@ impl SearchService {
             let histogram_start = Instant::now();
             // NAN-1428: derived companion id so cancel kills the histogram too.
             let hist_qid = request.request_id.as_ref().map(|r| CompanionQuery::Hist.query_id(r));
+            let hist_dataset = crate::query::Dataset::parse_optional(request.dataset.as_deref())
+                .map_err(|e| SearchError::SqlValidationError(e.to_string()))?;
             let histogram = self
                 .generate_histogram(
                     cleaned_query,
                     adjusted_time_range,
                     hist_qid.as_deref(),
-                    crate::query::Dataset::from_selector(
-                        request.dataset.as_deref().unwrap_or("logs"),
-                    ),
+                    hist_dataset,
                     scope.deny_set(),
                 )
                 .await?;

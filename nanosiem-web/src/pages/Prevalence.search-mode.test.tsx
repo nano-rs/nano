@@ -3,7 +3,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { MemoryRouter } from 'react-router-dom';
+import { MemoryRouter, useLocation } from 'react-router-dom';
 
 const mocks = vi.hoisted(() => ({
   useArtifactExplorer: vi.fn(),
@@ -149,5 +149,63 @@ describe('Prevalence page smart search & browse/lookup toggle', () => {
     });
     // Still in browse mode, offering one-click "Run direct lookup"
     expect(screen.getByRole('button', { name: /Run direct lookup/i })).toBeTruthy();
+  });
+});
+
+function LocationEcho() {
+  const loc = useLocation();
+  return <div data-testid="loc-search">{loc.search}</div>;
+}
+
+describe('Prevalence URL searchParams sync', () => {
+  it('hydrates filters from URL searchParams and syncs filter changes back to URL', async () => {
+    render(
+      <MemoryRouter initialEntries={['/prevalence?window=7d&type=domain&risk=rare&q=evil.example&page=2']}>
+        <Prevalence />
+        <LocationEcho />
+      </MemoryRouter>,
+    );
+
+    await waitFor(() => {
+      const lastCall = mocks.useArtifactExplorer.mock.calls.at(-1)?.[0] as
+        | { window?: string; type?: string; risk_level?: string; search?: string; offset?: number }
+        | undefined;
+      expect(lastCall?.window).toBe('7d');
+      expect(lastCall?.type).toBe('domain');
+      expect(lastCall?.risk_level).toBe('rare');
+      expect(lastCall?.search).toBe('evil.example');
+      expect(lastCall?.offset).toBe(50);
+    });
+
+    // Updating the search query resets page to 1 and updates URL params.
+    const input = screen.getByPlaceholderText(/Search hashes, domains, IPs, processes/i);
+    fireEvent.change(input, { target: { value: 'powershell.exe' } });
+
+    await waitFor(() => {
+      const search = new URLSearchParams(screen.getByTestId('loc-search').textContent ?? '');
+      expect(search.get('window')).toBe('7d');
+      expect(search.get('type')).toBe('domain');
+      expect(search.get('risk')).toBe('rare');
+      expect(search.get('q')).toBe('powershell.exe');
+      expect(search.get('page')).toBeNull();
+    });
+  });
+
+  it('does not read or mutate URL searchParams when embedded', async () => {
+    render(
+      <MemoryRouter initialEntries={['/baselines?tab=prevalence']}>
+        <Prevalence embedded />
+        <LocationEcho />
+      </MemoryRouter>,
+    );
+
+    const input = screen.getByPlaceholderText(/Search hashes, domains, IPs, processes/i);
+    fireEvent.change(input, { target: { value: 'powershell.exe' } });
+
+    await waitFor(() => {
+      const lastCall = mocks.useArtifactExplorer.mock.calls.at(-1)?.[0] as { search?: string } | undefined;
+      expect(lastCall?.search).toBe('powershell.exe');
+    });
+    expect(screen.getByTestId('loc-search').textContent).toBe('?tab=prevalence');
   });
 });

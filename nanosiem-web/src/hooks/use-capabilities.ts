@@ -84,6 +84,11 @@ export interface Capabilities {
    * APIs do not publish it; absent means off.
    */
   storageTiering?: boolean;
+  /**
+   * Continuous OCSF baselining & `deviations` dataset (`/api/baselines/*`).
+   * `true` ONLY on `nano/spool` backends; `false` / absent on legacy ClickHouse installs.
+   */
+  continuousBaselines?: boolean;
 }
 
 export interface CapabilitiesContextValue {

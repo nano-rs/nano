@@ -28,6 +28,9 @@ import { useTierContext } from '@/hooks/use-tier';
 import { api, type UserDetail, type GroupDetail } from '@/lib/api';
 import { Button } from '@/components/ui/button';
 import { ConfirmDialog } from '@/components/ui/confirm-dialog';
+import { MetaRow } from '@/components/ui/page-header';
+import { SectionLabel } from '@/components/ui/section-label';
+import { StatusText, type StatusTone } from '@/components/ui/status-text';
 import { userDrawerActions } from './user-drawer-actions';
 import { formatUTC } from '@/lib/date-utils';
 import { TierUsageBar } from '@/components/TierUsageBar';
@@ -41,18 +44,18 @@ import { EnterpriseTerm } from '@/enterprise/components/glossary/EnterpriseTerm'
 
 type UserStatus = 'active' | 'locked' | 'disabled';
 
-const STATUS_PILL: Record<UserStatus, { label: string; cls: string }> = {
-  active: { label: 'Active', cls: 'bg-emerald-500/15 text-emerald-500 border-emerald-500/30' },
-  locked: { label: 'Locked', cls: 'bg-yellow-500/12 text-yellow-500 border-yellow-500/30' },
-  disabled: { label: 'Disabled', cls: 'bg-red-500/12 text-red-500 border-red-500/30' },
+const USER_STATUS_META: Record<UserStatus, { label: string; tone: StatusTone }> = {
+  active: { label: 'Active', tone: 'success' },
+  locked: { label: 'Locked', tone: 'warning' },
+  disabled: { label: 'Disabled', tone: 'danger' },
 };
 
 function StatusPill({ status }: { status: string }) {
-  const def = STATUS_PILL[status as UserStatus] || { label: status, cls: 'bg-foreground/10 text-foreground/80 border-border' };
+  const def = USER_STATUS_META[status as UserStatus] ?? { label: status, tone: 'neutral' as StatusTone };
   return (
-    <span className={cn('inline-flex items-center h-5 px-1.5 rounded-sm border text-[10.5px] font-medium', def.cls)}>
+    <StatusText tone={def.tone} className={def.tone === 'success' ? 'font-normal text-foreground' : undefined}>
       {def.label}
-    </span>
+    </StatusText>
   );
 }
 
@@ -68,7 +71,7 @@ function Avatar({ name, isSso }: { name: string; isSso?: boolean }) {
     <div
       className={cn(
         'w-6 h-6 rounded-full flex items-center justify-center font-mono font-semibold text-[10px] shrink-0',
-        isSso ? 'bg-violet-500/15 text-violet-400' : 'bg-primary/15 text-primary',
+        isSso ? 'bg-ai/15 text-ai' : 'bg-primary/15 text-primary',
       )}
       title={isSso ? 'Provisioned via SSO' : undefined}
     >
@@ -179,17 +182,20 @@ export function UserDrawer({
 
       <div className="flex-1 overflow-y-auto scrollbar-thin px-3 py-3 flex flex-col gap-4">
         <div>
-          <div className="text-[10px] uppercase tracking-[0.12em] text-muted-foreground font-medium mb-1.5">Status</div>
-          <div className="flex items-center gap-2">
+          <SectionLabel as="div" className="mb-1.5">Status</SectionLabel>
+          <div className="flex items-center gap-3">
             <StatusPill status={user.status} />
             {user.oidc_provider && (
-              <span className="text-[10.5px] text-muted-foreground"><EnterpriseTerm id="sso">SSO</EnterpriseTerm> · {user.oidc_provider}</span>
+              <span className="inline-flex items-center gap-1.5 text-[11px] text-muted-foreground">
+                <EnterpriseTerm id="sso">SSO</EnterpriseTerm>
+                <span>{user.oidc_provider}</span>
+              </span>
             )}
           </div>
         </div>
 
         <div>
-          <div className="text-[10px] uppercase tracking-[0.12em] text-muted-foreground font-medium mb-1.5">Groups</div>
+          <SectionLabel as="div" className="mb-1.5">Groups</SectionLabel>
           {user.groups.length === 0 ? (
             <div className="text-[11.5px] text-muted-foreground italic">No groups</div>
           ) : (
@@ -204,14 +210,14 @@ export function UserDrawer({
         </div>
 
         <div>
-          <div className="text-[10px] uppercase tracking-[0.12em] text-muted-foreground font-medium mb-1.5">Last login</div>
+          <SectionLabel as="div" className="mb-1.5">Last login</SectionLabel>
           <div className="text-[12px] text-foreground font-mono">
             {user.last_login_at ? formatUTC(user.last_login_at) : '—'}
           </div>
         </div>
 
         <div>
-          <div className="text-[10px] uppercase tracking-[0.12em] text-muted-foreground font-medium mb-1.5">Created</div>
+          <SectionLabel as="div" className="mb-1.5">Created</SectionLabel>
           <div className="text-[12px] text-foreground/80 font-mono">{formatUTC(user.created_at)}</div>
         </div>
       </div>
@@ -233,7 +239,7 @@ export function UserDrawer({
           <Button
             size="sm"
             variant="ghost"
-            className="h-7 text-[11.5px] px-2.5 text-yellow-500 hover:text-yellow-500/90"
+            className="h-7 text-[11.5px] px-2.5 text-warning hover:text-warning/90"
             onClick={() => onDisable(user)}
           >
             Disable
@@ -243,7 +249,7 @@ export function UserDrawer({
           <Button
             size="sm"
             variant="ghost"
-            className="h-7 text-[11.5px] px-2.5 text-emerald-500 hover:text-emerald-500/90"
+            className="h-7 text-[11.5px] px-2.5 text-success hover:text-success/90"
             onClick={() => onEnable(user)}
           >
             Enable
@@ -253,7 +259,7 @@ export function UserDrawer({
           <Button
             size="sm"
             variant="ghost"
-            className="h-7 text-[11.5px] px-2.5 text-red-500 hover:text-red-500/90"
+            className="h-7 text-[11.5px] px-2.5 text-destructive hover:text-destructive/90"
             onClick={() => onDelete(user)}
           >
             Delete
@@ -474,7 +480,7 @@ export function UsersView() {
           </div>
 
           {/* Column header */}
-          <div className="shrink-0 grid grid-cols-[28px_minmax(180px,2fr)_minmax(180px,2fr)_92px_minmax(160px,2fr)_minmax(120px,1fr)_18px] gap-3 px-3 py-1.5 border-y border-border bg-card/50 text-[10px] uppercase tracking-[0.08em] text-muted-foreground font-medium">
+          <div className="shrink-0 grid grid-cols-[28px_minmax(180px,2fr)_minmax(180px,2fr)_92px_minmax(160px,2fr)_minmax(120px,1fr)_18px] gap-3 px-3 py-1.5 border-y border-border bg-card/50 text-[11px] text-muted-foreground font-medium">
             <span />
             <span>Name</span>
             <span>Email</span>
@@ -507,11 +513,16 @@ export function UsersView() {
           </div>
 
           {/* Footer */}
-          <div className="shrink-0 h-8 px-5 border-t border-border flex items-center font-mono text-[10.5px] text-muted-foreground tracking-wide">
+          <div className="shrink-0 h-8 px-5 border-t border-border flex items-center justify-between gap-4 text-[11px] text-muted-foreground tabular-nums">
             <span>{filtered.length} of {users.length} users</span>
-            <span className="ml-auto">
-              {counts.active || 0} active · {counts.locked || 0} locked · {counts.disabled || 0} disabled
-            </span>
+            <MetaRow
+              className="gap-x-3 text-[11px] tabular-nums"
+              items={[
+                `${counts.active || 0} active`,
+                `${counts.locked || 0} locked`,
+                `${counts.disabled || 0} disabled`,
+              ]}
+            />
           </div>
         </div>
 

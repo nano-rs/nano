@@ -44,10 +44,15 @@ import { cn } from '@/lib/utils';
 import { QueryHighlight } from '@/lib/syntax-highlight';
 
 import { AlertHero } from '@/components/alerts/AlertHero';
+import { topEntities as rankEntities } from '@/components/alerts/alertHeroModel';
 import { MonitorAlertHero } from '@/components/alerts/MonitorAlertHero';
 import { parseMonitorAlert } from '@/components/alerts/monitorAlert';
 import { AlertTriageBar } from '@/components/alerts/AlertTriageBar';
 import { AssociateCaseButton } from '@/components/alerts/AssociateCaseButton';
+import {
+  AlertBaselineContextCard,
+  type AlertBaselineEntity,
+} from '@/components/baselines/AlertBaselineContextCard';
 import { EventViewer } from '@/components/matches/EventViewer';
 import { FieldName } from '@/components/ui/field-label';
 import { isAggregateRow } from '@/components/matches/helpers';
@@ -133,6 +138,37 @@ export function AlertDetail() {
     () => apiAlert?.matched_events ?? [],
     [apiAlert?.matched_events],
   );
+
+  // Extract primary host / user / principal entities for the Continuous
+  // Baselines context card (`subject_exact=true`, nano/spool only).
+  const baselineEntities = useMemo<AlertBaselineEntity[]>(() => {
+    if (!capabilities.continuousBaselines || isMonitor) return [];
+    const seen = new Set<string>();
+    const out: AlertBaselineEntity[] = [];
+    const push = (value: string | undefined, type: string) => {
+      const trimmed = (value ?? '').trim();
+      if (!trimmed) return;
+      const key = trimmed.toLowerCase();
+      if (seen.has(key)) return;
+      seen.add(key);
+      out.push({ value: trimmed, type });
+    };
+    const ranked = rankEntities(matchedEvents, resolveEntityType, 6);
+    for (const ent of ranked) {
+      if (ent.type === 'host' || ent.type === 'user' || ent.type === 'role' || ent.type === 'service') {
+        push(ent.raw || ent.label, ent.type);
+      }
+    }
+    if (out.length === 0) {
+      for (const ent of ranked) {
+        push(ent.raw || ent.label, ent.type);
+      }
+    }
+    if (riskNotable?.entity) {
+      push(riskNotable.entity, riskNotable.entity_type || 'entity');
+    }
+    return out.slice(0, 3);
+  }, [capabilities.continuousBaselines, isMonitor, matchedEvents, resolveEntityType, riskNotable]);
 
   // Track view for recent activity once per alert id.
   useEffect(() => {
@@ -330,6 +366,11 @@ export function AlertDetail() {
               entityType={riskNotable.entity_type}
               at={alert.timestamp.toISOString()}
             />
+          </div>
+        )}
+        {capabilities.continuousBaselines && !isMonitor && baselineEntities.length > 0 && (
+          <div className="mt-3">
+            <AlertBaselineContextCard entities={baselineEntities} />
           </div>
         )}
       </div>

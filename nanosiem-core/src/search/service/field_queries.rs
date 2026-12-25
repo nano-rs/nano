@@ -518,7 +518,7 @@ impl SearchService {
     ) -> Result<Option<serde_json::Value>, SearchError> {
         use crate::query::Dataset;
         match dataset {
-            Dataset::Logs | Dataset::Risk => {
+            Dataset::Logs | Dataset::Risk | Dataset::Deviations => {
                 self.fetch_log_by_id(id, time_range, source_type, scope).await
             }
             Dataset::Metrics => Ok(None),

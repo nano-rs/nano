@@ -614,7 +614,12 @@ impl AppState {
             // never stay stuck at default 3, and poll every 60s so multi-pod API replicas stay
             // in sync when another replica updates settings.
             let initial_prev_cfg = prevalence_service_for_state.get_config().await;
-            nano_backend.set_rarity_threshold(initial_prev_cfg.rarity_threshold);
+            nano_backend.set_prevalence_settings(
+                initial_prev_cfg.rarity_threshold,
+                initial_prev_cfg.enable_hash_tracking,
+                initial_prev_cfg.enable_domain_tracking,
+                initial_prev_cfg.enable_ip_tracking,
+            );
             if !standalone_embedded_search {
                 if let Ok(initial_limits) =
                     nanosiem_core::settings::SearchQueryLimitsSettings::new(pg_pool.clone())
@@ -637,7 +642,12 @@ impl AppState {
                                 .await
                         {
                             if cfg != sync_prev.get_config().await {
-                                sync_nano.set_rarity_threshold(cfg.rarity_threshold);
+                                sync_nano.set_prevalence_settings(
+                                    cfg.rarity_threshold,
+                                    cfg.enable_hash_tracking,
+                                    cfg.enable_domain_tracking,
+                                    cfg.enable_ip_tracking,
+                                );
                                 sync_prev.update_config(cfg).await;
                             }
                         }
@@ -778,6 +788,17 @@ impl AppState {
                             cold_provider: (!cold.provider.trim().is_empty())
                                 .then_some(cold.provider),
                         }
+                    },
+                );
+                let nano_for_source_bytes = Arc::clone(nano_backend);
+                nanosiem_enterprise::evidence_pack::EvidencePackService::install_default_nanostore_source_bytes_provider(
+                    move |tenant_id, start, end, scope| {
+                        nano_for_source_bytes.per_source_wire_bytes_for_window(
+                            tenant_id,
+                            start.timestamp_millis(),
+                            end.timestamp_millis(),
+                            scope,
+                        )
                     },
                 );
             }
@@ -1243,6 +1264,9 @@ impl AppState {
             backparse_jobs: Arc::new(crate::handlers::backparse_jobs::BackparseJobRegistry::new()),
             nano_signal_processor: Arc::new(std::sync::OnceLock::new()),
             tier0_rules_sync: Arc::new(super::schedulers::Tier0RulesSyncCoordinator::default()),
+            baseline_definitions_sync: Arc::new(
+                super::schedulers::BaselineDefinitionsSyncCoordinator::default(),
+            ),
             nanostore_obs_eval_sem: Arc::new(tokio::sync::Semaphore::new(
                 nanostore_obs_eval_permits,
             )),
@@ -1450,7 +1474,7 @@ impl AppState {
             {
                 let profile = config.schema_profile();
                 let key = match profile.id() {
-                    nanosiem_core::schema::SchemaId::Ocsf => "ocsf_logs",
+                    nanosiem_core::schema::SchemaId::Ocsf | nanosiem_core::schema::SchemaId::Deviations => "ocsf_logs",
                     nanosiem_core::schema::SchemaId::Udm
                     | nanosiem_core::schema::SchemaId::Spans
                     | nanosiem_core::schema::SchemaId::Metrics
@@ -1594,6 +1618,12 @@ impl AppState {
             state.pool.clone(),
             state.token_service.revoked_jtis_handle(),
         );
+
+        // 2.7.3 GA: best-effort initial push of dynamic baseline definitions and built-in
+        // toggles to `nanostore_control_state` and live `nano-spool` ingest replicas on boot.
+        if state.nano_ocsf.is_some() {
+            state.spawn_nano_baseline_definitions_sync();
+        }
 
         Ok(state)
     }

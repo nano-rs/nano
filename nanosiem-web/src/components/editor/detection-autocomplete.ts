@@ -85,6 +85,30 @@ export function riskEntityOptions(profile: SchemaProfileId | null): YamlOption[]
   ];
 }
 
+export interface DetectionAutocompleteOptions {
+  /** True only on nano/spool deployments that expose continuous baselines & `dataset: deviations`. */
+  continuousBaselines?: boolean;
+}
+
+const DATASET_BASE_OPTIONS: YamlOption[] = [
+  { value: 'logs', label: 'Logs', description: 'OCSF events (default)' },
+  { value: 'spans', label: 'Traces', description: 'OTLP spans (scheduled-only)' },
+  { value: 'metrics', label: 'Metrics', description: 'OTLP metrics (scheduled-only)' },
+  { value: 'risk', label: 'Risk', description: 'Accumulated entity risk (scheduled-only; rules cannot add risk)' },
+];
+
+const DATASET_DEVIATIONS_OPTION: YamlOption = {
+  value: 'deviations',
+  label: 'Deviations',
+  description: 'nano/spool baseline measurements (scheduled-only; never reference deviation.rank or deviation.priority_score)',
+};
+
+export function getDatasetYamlOptions(continuousBaselines: boolean): YamlOption[] {
+  return continuousBaselines
+    ? [...DATASET_BASE_OPTIONS, DATASET_DEVIATIONS_OPTION]
+    : DATASET_BASE_OPTIONS;
+}
+
 // YAML field value options (static fields)
 export const YAML_FIELD_OPTIONS: Record<string, YamlOption[]> = {
   severity: [
@@ -105,12 +129,8 @@ export const YAML_FIELD_OPTIONS: Record<string, YamlOption[]> = {
     { value: 'scheduled', label: 'Scheduled', description: 'Cron-based execution' },
   ],
   // NAN-1561/NAN-1805: dataset the rule queries. Non-logs values are scheduled-only.
-  dataset: [
-    { value: 'logs', label: 'Logs', description: 'OCSF events (default)' },
-    { value: 'spans', label: 'Traces', description: 'OTLP spans (scheduled-only)' },
-    { value: 'metrics', label: 'Metrics', description: 'OTLP metrics (scheduled-only)' },
-    { value: 'risk', label: 'Risk', description: 'Accumulated entity risk (scheduled-only; rules cannot add risk)' },
-  ],
+  // `deviations` is appended dynamically via `getDatasetYamlOptions(continuousBaselines)`.
+  dataset: DATASET_BASE_OPTIONS,
   alert_mode: [
     { value: 'grouped', label: 'Grouped', description: 'All matches → 1 alert (default)' },
     { value: 'per_event', label: 'Per Event', description: 'Each match → its own alert (vendor pass-through)' },
@@ -146,14 +166,20 @@ export const YAML_FIELD_OPTIONS: Record<string, YamlOption[]> = {
 };
 
 /**
- * Get options for a YAML field (handles dynamic MITRE data)
+ * Get options for a YAML field (handles dynamic MITRE data and capability gates)
  */
-function getYamlFieldOptions(field: string): YamlOption[] | null {
+export function getYamlFieldOptions(
+  field: string,
+  continuousBaselines = false,
+): YamlOption[] | null {
   if (field === 'mitre_tactics') {
     return getMitreTactics();
   }
   if (field === 'mitre_techniques') {
     return getMitreTechniques();
+  }
+  if (field === 'dataset') {
+    return getDatasetYamlOptions(continuousBaselines);
   }
   return YAML_FIELD_OPTIONS[field] || null;
 }
@@ -243,39 +269,41 @@ function queryOptionsToCompletions(
 /**
  * YAML section autocomplete source
  */
-async function yamlAutocomplete(context: CompletionContext): Promise<CompletionResult | null> {
-  const doc = context.state.doc.toString();
-  const pos = context.pos;
+function createYamlAutocomplete(continuousBaselines: boolean) {
+  return async function yamlAutocomplete(context: CompletionContext): Promise<CompletionResult | null> {
+    const doc = context.state.doc.toString();
+    const pos = context.pos;
 
-  // Only provide completions in YAML section
-  if (!isInYamlSection(doc, pos)) {
-    return null;
-  }
+    // Only provide completions in YAML section
+    if (!isInYamlSection(doc, pos)) {
+      return null;
+    }
 
-  // Get the current line
-  const line = context.state.doc.lineAt(pos);
-  const lineText = line.text;
-  const lineStart = line.from;
-  const posInLine = pos - lineStart;
+    // Get the current line
+    const line = context.state.doc.lineAt(pos);
+    const lineText = line.text;
+    const lineStart = line.from;
+    const posInLine = pos - lineStart;
 
-  // Check if we're after a colon (completing a field value)
-  const colonMatch = lineText.match(/^(\w+):\s*/);
-  if (colonMatch) {
-    const fieldName = colonMatch[1];
-    const colonEnd = colonMatch[0].length;
+    // Check if we're after a colon (completing a field value)
+    const colonMatch = lineText.match(/^(\w+):\s*/);
+    if (colonMatch) {
+      const fieldName = colonMatch[1];
+      const colonEnd = colonMatch[0].length;
 
-    // Only trigger if cursor is after the colon+space
-    if (posInLine >= colonEnd) {
-      const options = getYamlFieldOptions(fieldName);
-      if (options) {
-        // Calculate from position (start of value)
-        const from = lineStart + colonEnd;
-        return yamlOptionsToCompletions(options, from, fieldName);
+      // Only trigger if cursor is after the colon+space
+      if (posInLine >= colonEnd) {
+        const options = getYamlFieldOptions(fieldName, continuousBaselines);
+        if (options) {
+          // Calculate from position (start of value)
+          const from = lineStart + colonEnd;
+          return yamlOptionsToCompletions(options, from, fieldName);
+        }
       }
     }
-  }
 
-  return null;
+    return null;
+  };
 }
 
 /**
@@ -307,23 +335,42 @@ export async function queryAutocomplete(context: CompletionContext): Promise<Com
 /**
  * YAML field name completions (for typing new fields)
  */
-const yamlFieldSnippets: Completion[] = [
-  snippetCompletion('title: ${name}', { label: 'title', info: 'Rule name (snake_case)' }),
-  snippetCompletion('description: ${description}', { label: 'description', info: 'Rule description' }),
-  snippetCompletion('author: ${author}', { label: 'author', info: 'Rule author' }),
-  snippetCompletion('severity: ${1|critical,high,medium,low,informational|}', { label: 'severity', info: 'Alert severity' }),
-  snippetCompletion('mode: ${1|staging,live,alerting,paused|}', { label: 'mode', info: 'Rule mode' }),
-  snippetCompletion('detection_mode: ${1|realtime,scheduled|}', { label: 'detection_mode', info: 'Detection mode' }),
-  snippetCompletion('dataset: ${1|logs,spans,metrics,risk|}', { label: 'dataset', info: 'Dataset the rule queries (non-logs are scheduled-only)' }),
-  snippetCompletion('alert_mode: ${1|grouped,per_event|}', { label: 'alert_mode', info: 'Alert mode (grouped or per_event)' }),
-  snippetCompletion('schedule: ${1|*/1 * * * *,*/30 * * * * *,*/5 * * * *,*/15 * * * *,0 * * * *|}', { label: 'schedule', info: 'Cron schedule (select or type custom)' }),
-  snippetCompletion('lookback: ${1|15m,1h,6h,24h,7d|}', { label: 'lookback', info: 'Lookback window' }),
-  snippetCompletion('tags: ${tags}', { label: 'tags', info: 'Comma-separated tags' }),
-  snippetCompletion('narrative: ${narrative}', { label: 'narrative', info: 'Detection narrative' }),
-  snippetCompletion('mitre_tactics: ${tactics}', { label: 'mitre_tactics', info: 'MITRE ATT&CK tactics' }),
-  snippetCompletion('mitre_techniques: ${techniques}', { label: 'mitre_techniques', info: 'MITRE ATT&CK techniques' }),
-  snippetCompletion('risk_score: ${1|auto,90,75,50,25|}', { label: 'risk_score', info: 'Risk score' }),
-];
+export function getYamlFieldSnippets(continuousBaselines = false): Completion[] {
+  const datasetSnippet = continuousBaselines
+    ? snippetCompletion('dataset: ${1|logs,spans,metrics,risk,deviations|}', {
+        label: 'dataset',
+        info: 'Dataset the rule queries (non-logs are scheduled-only)',
+      })
+    : snippetCompletion('dataset: ${1|logs,spans,metrics,risk|}', {
+        label: 'dataset',
+        info: 'Dataset the rule queries (non-logs are scheduled-only)',
+      });
+  return [
+    snippetCompletion('title: ${name}', { label: 'title', info: 'Rule name (snake_case)' }),
+    snippetCompletion('description: ${description}', { label: 'description', info: 'Rule description' }),
+    snippetCompletion('author: ${author}', { label: 'author', info: 'Rule author' }),
+    snippetCompletion('severity: ${1|critical,high,medium,low,informational|}', { label: 'severity', info: 'Alert severity' }),
+    snippetCompletion('mode: ${1|staging,live,alerting,paused|}', { label: 'mode', info: 'Rule mode' }),
+    snippetCompletion('detection_mode: ${1|realtime,scheduled|}', { label: 'detection_mode', info: 'Detection mode' }),
+    datasetSnippet,
+    ...(continuousBaselines
+      ? [
+          snippetCompletion('baseline_version: ${1:1}', {
+            label: 'baseline_version',
+            info: 'Pinned baseline semantics version for dataset: deviations rules',
+          }),
+        ]
+      : []),
+    snippetCompletion('alert_mode: ${1|grouped,per_event|}', { label: 'alert_mode', info: 'Alert mode (grouped or per_event)' }),
+    snippetCompletion('schedule: ${1|*/1 * * * *,*/30 * * * * *,*/5 * * * *,*/15 * * * *,0 * * * *|}', { label: 'schedule', info: 'Cron schedule (select or type custom)' }),
+    snippetCompletion('lookback: ${1|15m,1h,6h,24h,7d|}', { label: 'lookback', info: 'Lookback window' }),
+    snippetCompletion('tags: ${tags}', { label: 'tags', info: 'Comma-separated tags' }),
+    snippetCompletion('narrative: ${narrative}', { label: 'narrative', info: 'Detection narrative' }),
+    snippetCompletion('mitre_tactics: ${tactics}', { label: 'mitre_tactics', info: 'MITRE ATT&CK tactics' }),
+    snippetCompletion('mitre_techniques: ${techniques}', { label: 'mitre_techniques', info: 'MITRE ATT&CK techniques' }),
+    snippetCompletion('risk_score: ${1|auto,90,75,50,25|}', { label: 'risk_score', info: 'Risk score' }),
+  ];
+}
 
 function riskEntitySnippet(profile: SchemaProfileId | null): Completion {
   const choices = riskEntityOptions(profile)
@@ -336,38 +383,45 @@ function riskEntitySnippet(profile: SchemaProfileId | null): Completion {
 /**
  * YAML field name autocomplete for new lines
  */
-async function yamlFieldAutocomplete(context: CompletionContext): Promise<CompletionResult | null> {
-  const doc = context.state.doc.toString();
-  const pos = context.pos;
+function createYamlFieldAutocomplete(continuousBaselines: boolean) {
+  return async function yamlFieldAutocomplete(context: CompletionContext): Promise<CompletionResult | null> {
+    const doc = context.state.doc.toString();
+    const pos = context.pos;
 
-  // Only in YAML section
-  if (!isInYamlSection(doc, pos)) {
+    // Only in YAML section
+    if (!isInYamlSection(doc, pos)) {
+      return null;
+    }
+
+    // Check if we're at the start of a line (possibly with partial field name)
+    const line = context.state.doc.lineAt(pos);
+    const lineText = line.text.substring(0, pos - line.from);
+
+    // Only if typing a potential field name (start of line, maybe with partial word)
+    if (/^\w*$/.test(lineText)) {
+      return {
+        from: line.from,
+        options: [...getYamlFieldSnippets(continuousBaselines), riskEntitySnippet(activeSchemaProfile)],
+        validFor: /^\w*$/,
+      };
+    }
+
     return null;
-  }
-
-  // Check if we're at the start of a line (possibly with partial field name)
-  const line = context.state.doc.lineAt(pos);
-  const lineText = line.text.substring(0, pos - line.from);
-
-  // Only if typing a potential field name (start of line, maybe with partial word)
-  if (/^\w*$/.test(lineText)) {
-    return {
-      from: line.from,
-      options: [...yamlFieldSnippets, riskEntitySnippet(activeSchemaProfile)],
-      validFor: /^\w*$/,
-    };
-  }
-
-  return null;
+  };
 }
 
 /**
  * Combined autocomplete extension
  */
-export function detectionAutocomplete(): Extension {
+export function detectionAutocomplete(options: DetectionAutocompleteOptions = {}): Extension {
   primeSchemaProfile();
+  const continuousBaselines = Boolean(options.continuousBaselines);
   return autocompletion({
-    override: [yamlAutocomplete, queryAutocomplete, yamlFieldAutocomplete],
+    override: [
+      createYamlAutocomplete(continuousBaselines),
+      queryAutocomplete,
+      createYamlFieldAutocomplete(continuousBaselines),
+    ],
     activateOnTyping: true,
     maxRenderedOptions: 50,
     defaultKeymap: true,

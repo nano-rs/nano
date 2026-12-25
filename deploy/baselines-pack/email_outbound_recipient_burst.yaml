@@ -1,0 +1,37 @@
+slug: email_outbound_recipient_burst
+name: Outbound email distinct recipient burst
+description: Tracks distinct outbound email recipients per sender (fanning out multi-recipient arrays) to flag BEC phishing campaigns and bulk data exfiltration over email.
+family: network
+mode: cardinality
+privileged: false
+default_enabled: true
+default_shadow: true
+spec:
+  match:
+    class_uids: [4009]
+    source_types: [microsoft_365, mimecast, proofpoint, zeek_smtp, zeek]
+    where:
+      - field: activity_id
+        op: eq
+        value: "1"
+      - field: email.from
+        op: neq_field
+        value: email.to
+  subject:
+    fields:
+      - email.from
+    kind: user
+    normalizer: lower
+  object:
+    fields:
+      - email.to
+    normalizer: lower
+    fan_out: true
+  thresholds:
+    min_active_days: 3
+    surprise_floor_bits: 6.5
+    fanout_threshold: 10
+    burst_multiplier: 4.0
+    fleet_common_damping: true
+  limits:
+    max_edges_per_tenant: 50000

@@ -19,7 +19,7 @@
 import { authenticatedFetch } from '@/lib/authenticated-fetch';
 import { useCallback, useEffect, useMemo, useRef, useState, Suspense } from 'react';
 import { useNavigate, useParams, useSearchParams, useLocation } from 'react-router-dom';
-import { ShieldPlus } from 'lucide-react';
+import { AlertTriangle, ShieldPlus } from 'lucide-react';
 import { LoadingIcon } from '@/components/icons/LoadingIcon';
 
 import { useDocumentTitle } from '@/hooks/useDocumentTitle';
@@ -48,14 +48,18 @@ import { useAuth } from '@/contexts/AuthContext';
 import { setMitreTactics, setMitreTechniques } from '@/lib/yaml-autocomplete';
 import { toast } from 'sonner';
 import {
+  DEVIATIONS_ALERTING_DISABLED_REASON,
+  isDeviationsRule,
   parseDetectionMetadata,
   serializeDetectionMetadata,
   parseLookbackToMinutes,
   formatMinutesToDuration,
   createDetectionTemplate,
+  hasDisallowedDeviationRankReference,
   MAX_LOOKBACK_MINUTES,
   encodePlaybookField,
   decodePlaybookField,
+  type DetectionMetadata,
 } from '@/lib/detection-metadata';
 import { Button } from '@/components/ui/button';
 import { resetValidationCache, type CodeMirrorEditorRef } from '@/components/editor';
@@ -141,6 +145,18 @@ export function RuleEditorRedesign() {
   const initialTactics = searchParams.get('mitre_tactics')?.split(',').filter(Boolean) || [];
   const initialTechniques = searchParams.get('mitre_techniques')?.split(',').filter(Boolean) || [];
   const initialTags = searchParams.get('tags') || '';
+  const rawDatasetParam = searchParams.get('dataset')?.trim().toLowerCase() || '';
+  const initialDataset: DetectionMetadata['dataset'] | undefined =
+    rawDatasetParam === 'logs' ||
+    rawDatasetParam === 'spans' ||
+    rawDatasetParam === 'metrics' ||
+    rawDatasetParam === 'risk' ||
+    rawDatasetParam === 'deviations'
+      ? rawDatasetParam
+      : undefined;
+  const rawBaselineVer =
+    (searchParams.get('baselineVersion') || searchParams.get('baseline_version') || '').trim();
+  const initialBaselineVersion = /^\d+$/.test(rawBaselineVer) ? rawBaselineVer : '';
   // NAN-5850: "Draft rule" on MITRE Coverage opens `/rules/editor/new?mitre=T1059.001`
   // (plus `mitre_tactics=`); the blank template is seeded with that mapping.
   // Only well-formed ATT&CK ids reach the buffer, so a crafted link cannot
@@ -180,7 +196,7 @@ export function RuleEditorRedesign() {
   const { mutate: testDetectionMut, loading: testRunningSaved } = useTestDetection();
   const { mutate: testQueryMut, loading: testRunningUnsaved } = useTestQuery();
 
-  useDocumentTitle(isNewMode ? 'Editor — New Rule' : apiRule?.name ? `Editor — ${apiRule.name}` : 'Rule Editor');
+  useDocumentTitle(isNewMode ? 'Editor · New Rule' : apiRule?.name ? `Editor · ${apiRule.name}` : 'Rule Editor');
   useBreadcrumbTitle(isNewMode ? 'New Rule' : apiRule?.name || null);
 
   const editorRef = useRef<CodeMirrorEditorRef>(null);
@@ -340,6 +356,7 @@ export function RuleEditorRedesign() {
 
   useEffect(() => {
     if (isNewMode && !initialContent && initialQuery) {
+      const nonLogsDataset = Boolean(initialDataset && initialDataset !== 'logs');
       const content = serializeDetectionMetadata(
         {
           title: initialName,
@@ -347,7 +364,10 @@ export function RuleEditorRedesign() {
           author: user?.name || '',
           severity: initialSeverity,
           mode: 'staging',
-          detection_mode: 'realtime',
+          detection_mode: nonLogsDataset ? 'scheduled' : 'realtime',
+          ...(initialDataset ? { dataset: initialDataset } : {}),
+          ...(initialBaselineVersion ? { baseline_version: initialBaselineVersion } : {}),
+          ...(nonLogsDataset ? { schedule: '*/15 * * * *', lookback: '1h' } : {}),
           tags: initialTags,
           narrative: initialNarrative,
           mitre_tactics: initialTactics.join(', '),
@@ -371,6 +391,8 @@ export function RuleEditorRedesign() {
     initialSeverity,
     initialNarrative,
     initialTags,
+    initialDataset,
+    initialBaselineVersion,
     user?.name,
   ]);
 
@@ -389,6 +411,9 @@ export function RuleEditorRedesign() {
           mode: 'staging',
           detection_mode: duplicateRule.detection_mode === 'scheduled' ? 'scheduled' : 'realtime',
           dataset: duplicateRule.dataset || 'logs',
+          ...(duplicateRule.baseline_version != null
+            ? { baseline_version: String(duplicateRule.baseline_version) }
+            : {}),
           schedule: duplicateRule.schedule_cron || '',
           lookback,
           // Carry the source rule's folder into the duplicate so the new rule
@@ -429,6 +454,9 @@ export function RuleEditorRedesign() {
           mode: apiRule.mode,
           detection_mode: apiRule.detection_mode === 'scheduled' ? 'scheduled' : 'realtime',
           dataset: apiRule.dataset || 'logs',
+          ...(apiRule.baseline_version != null
+            ? { baseline_version: String(apiRule.baseline_version) }
+            : {}),
           schedule: apiRule.schedule_cron || '',
           lookback,
           // NAN-729: round-trip folder through the YAML body so the meta-row
@@ -615,6 +643,12 @@ export function RuleEditorRedesign() {
     if (metadata.dataset === 'risk' && /\|\s*risk\b/.test(actualQuery)) {
       return 'Risk rules query accumulated risk — they cannot contain a `| risk` command (it would feed the rule\'s own input). Remove the `| risk` pipe.';
     }
+    if (isDeviationsRule(metadata.dataset, actualQuery) && metadata.mode === 'alerting') {
+      return DEVIATIONS_ALERTING_DISABLED_REASON;
+    }
+    if (metadata.dataset === 'deviations' && hasDisallowedDeviationRankReference(actualQuery)) {
+      return 'Deviations rules cannot reference `deviation.rank` or `deviation.priority_score` — filter on stable baseline measurements (`deviation.observed`, `deviation.expected`, `deviation.surprise_bits`, `deviation.active_days`, `deviation.coverage`) instead.';
+    }
     if (metadata.lookback) {
       const m = parseLookbackToMinutes(metadata.lookback);
       if (m !== null && m > MAX_LOOKBACK_MINUTES) {
@@ -652,6 +686,11 @@ export function RuleEditorRedesign() {
       // made it impossible to flip a spans/metrics/risk rule back to logs.
       // Rules whose YAML has no dataset key keep omitting it (unchanged).
       dataset: metadata.dataset || undefined,
+      ...(metadata.dataset === 'deviations' &&
+      metadata.baseline_version &&
+      /^\d+$/.test(metadata.baseline_version.trim())
+        ? { baseline_version: Number(metadata.baseline_version.trim()) }
+        : {}),
       // NAN-1825: mirror the backend feedback-loop guard (NAN-1805). A
       // dataset=risk rule's findings feed the risk dataset itself, so it must
       // not contribute risk: the server requires risk_score EXPLICITLY 0
@@ -1340,6 +1379,7 @@ export function RuleEditorRedesign() {
           <div className="flex-1 min-w-0 flex flex-col min-h-0">
             <EditorTopBar
               metadata={metadata}
+              query={actualQuery}
               isNewMode={isNewMode}
               apiMode={apiRule?.mode}
               archived={apiRule?.archived}
@@ -1373,6 +1413,22 @@ export function RuleEditorRedesign() {
               <ArchivedRuleBanner onUnarchive={ruleActions.unarchive ? handleUnarchive : undefined} />
             )}
 
+            {metadata.dataset === 'deviations' && hasDisallowedDeviationRankReference(actualQuery) && (
+              <div
+                role="alert"
+                data-testid="deviations-rank-warning"
+                className="flex items-center gap-2 border-b border-amber-500/40 bg-amber-500/10 px-4 py-1.5 text-[11.5px] text-amber-800 dark:text-amber-300 shrink-0"
+              >
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0" strokeWidth={1.5} />
+                <span>
+                  <span className="font-mono font-semibold">dataset=deviations</span> rules must query stable measurements (
+                  <span className="font-mono">deviation.observed</span>, <span className="font-mono">deviation.expected</span>,{' '}
+                  <span className="font-mono">deviation.surprise_bits</span>, <span className="font-mono">deviation.active_days</span>) — never{' '}
+                  <span className="font-mono">deviation.rank</span> or <span className="font-mono">deviation.priority_score</span>.
+                </span>
+              </div>
+            )}
+
             <div className="flex-1 min-h-0 flex">
               {viewMode === 'code' && (
                 <CodeLens
@@ -1383,6 +1439,7 @@ export function RuleEditorRedesign() {
                   readOnly={!canWrite}
                   archived={ruleArchived}
                   detectionMode={detectionModeLens}
+                  continuousBaselines={Boolean(capabilities.continuousBaselines)}
                   onFormat={ruleActions.format ? handleFormat : undefined}
                 />
               )}

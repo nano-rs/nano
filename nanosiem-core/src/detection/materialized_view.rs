@@ -464,7 +464,7 @@ impl MaterializedViewGenerator {
     /// `logs` here.
     fn logs_table_name(profile: &dyn crate::schema::SchemaProfile) -> &'static str {
         match profile.id() {
-            crate::schema::SchemaId::Ocsf => "ocsf_logs",
+            crate::schema::SchemaId::Ocsf | crate::schema::SchemaId::Deviations => "ocsf_logs",
             crate::schema::SchemaId::Udm
             | crate::schema::SchemaId::Spans
             | crate::schema::SchemaId::Metrics
@@ -648,7 +648,9 @@ impl MaterializedViewGenerator {
         // and the MV codegen assumes UDM/OCSF physical columns. Reject before
         // any DDL is built.
         if let Some(ds) = rule.dataset.as_deref() {
-            if crate::query::Dataset::from_selector(ds) != crate::query::Dataset::Logs {
+            let parsed_ds = crate::query::Dataset::from_selector(ds)
+                .map_err(|e| MaterializedViewError::InvalidRule(e.to_string()))?;
+            if parsed_ds != crate::query::Dataset::Logs {
                 return Err(MaterializedViewError::InvalidRule(format!(
                     "Real-time rules cannot target dataset '{ds}' \
                      (non-logs datasets are scheduled-only). Use scheduled detection mode."
@@ -1117,6 +1119,7 @@ mod tests {
             source_repo_url: None,
             kind: "standard".to_string(),
             alert_cooldown_minutes: None,
+            baseline_version: None,
             consecutive_failures: 0,
             failing_since: None,
             last_error: None,

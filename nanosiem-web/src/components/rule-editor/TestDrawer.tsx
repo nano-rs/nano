@@ -36,6 +36,7 @@ import { cn } from '@/lib/utils';
 import type { TestDetectionResult, TimeRange } from '@/lib/api/types';
 import { toApiTimeRange, type TimeRangeValue } from '@/hooks/use-api';
 import { QueryEditor } from '@/components/editor';
+import { CodeBlock } from '@/components/ui/code-block';
 import { ConfirmDialog } from '@/components/ui/confirm-dialog';
 import { FieldName } from '@/components/ui/field-label';
 import { useSchemaFieldMap } from '@/hooks/useSchemaFieldMap';
@@ -418,17 +419,13 @@ export function TestDrawer({
             <div className="text-[10.5px] font-mono uppercase tracking-[0.12em] text-muted-foreground mb-1">
               Editor (current)
             </div>
-            <pre className="max-h-48 overflow-auto rounded-[3px] border border-border bg-background p-2 font-mono text-[11px] whitespace-pre-wrap break-all">
-              {query}
-            </pre>
+            <CodeBlock language="npl" code={query} maxHeightClassName="max-h-48" />
           </div>
           <div className="min-w-0">
             <div className="text-[10.5px] font-mono uppercase tracking-[0.12em] text-muted-foreground mb-1">
               Test panel (will replace)
             </div>
-            <pre className="max-h-48 overflow-auto rounded-[3px] border border-border bg-background p-2 font-mono text-[11px] whitespace-pre-wrap break-all">
-              {workingQuery}
-            </pre>
+            <CodeBlock language="npl" code={workingQuery} maxHeightClassName="max-h-48" />
           </div>
         </div>
       </ConfirmDialog>
@@ -1124,9 +1121,7 @@ function EventDetail({ event }: { event: Record<string, unknown> }) {
               <div className="text-[10.5px] font-mono text-muted-foreground mb-1">
                 <FieldName name={k} isOcsf={fieldMap.isOcsf} className="text-muted-foreground" />
               </div>
-              <pre className="font-mono text-[10.5px] leading-[1.5] bg-[color-mix(in_srgb,var(--foreground)_3%,transparent)] border border-border rounded p-2 whitespace-pre-wrap break-all max-h-[240px] overflow-auto">
-                {JSON.stringify(v, null, 2)}
-              </pre>
+              <CodeBlock language="json" value={v} copyable maxHeightClassName="max-h-[240px]" />
             </div>
           ))}
         </>

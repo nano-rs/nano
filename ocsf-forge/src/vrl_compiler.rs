@@ -10,9 +10,9 @@ use crate::ir::{
 };
 use crate::types::{DetectedFormat, EnvelopeKind};
 use anyhow::{bail, Result};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write as _;
 
 /// Placeholder string literals synthesized by the VRL compiler (or fallback stubs) solely to
@@ -388,7 +388,7 @@ fn emit_email_extract(cg: &mut Codegen<'_>, str_expr: &str) {
 /// to avoid a 254-state `{0,253}` NFA expansion in debug builds).
 const HOSTNAME_REGEX: &str = r"^[A-Za-z0-9_](?:[A-Za-z0-9_.-]*[A-Za-z0-9_])?$";
 
-/// Static VRL type approximation tracked at compile time to guarantee zero `E103` and zero `E651`.
+/// Static VRL type approximation tracked at compile time to guarantee zero `E103`, `E104`, and `E651`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum VrlKind {
     Any,
@@ -401,6 +401,7 @@ enum VrlKind {
     Bool,
     OptBool,
     OptArray,
+    OptStringArray,
 }
 
 /// Unique KV-array indexing specification hoisted once per program to avoid O(B^2) VRL
@@ -471,7 +472,7 @@ impl<'a> Codegen<'a> {
                 self.line(&format!("_s = to_string({src_var})"));
                 "_s".to_string()
             }
-            VrlKind::OptArray => {
+            VrlKind::OptArray | VrlKind::OptStringArray => {
                 self.line("_s = \"\"");
                 "_s".to_string()
             }
@@ -522,6 +523,14 @@ impl<'a> Codegen<'a> {
                     Value::Bool(_) => VrlKind::Bool,
                     Value::Number(n) if n.is_i64() || n.is_u64() => VrlKind::Int,
                     Value::Number(_) => VrlKind::Float,
+                    Value::Array(items)
+                        if !items.is_empty()
+                            && items.iter().all(|v| {
+                                v.as_str().is_some_and(|s| !s.is_empty() && s != "-")
+                            }) =>
+                    {
+                        VrlKind::OptStringArray
+                    }
                     Value::Array(_) => VrlKind::OptArray,
                     _ => VrlKind::Any,
                 };
@@ -580,7 +589,10 @@ impl<'a> Codegen<'a> {
                         self.line("}");
                         (out, VrlKind::OptInt)
                     }
-                    VrlKind::Bool | VrlKind::OptBool | VrlKind::OptArray => {
+                    VrlKind::Bool
+                    | VrlKind::OptBool
+                    | VrlKind::OptArray
+                    | VrlKind::OptStringArray => {
                         self.line(&format!("{out} = null"));
                         (out, VrlKind::OptInt)
                     }
@@ -640,7 +652,10 @@ impl<'a> Codegen<'a> {
                         self.line("}");
                         (out, VrlKind::OptFloat)
                     }
-                    VrlKind::Bool | VrlKind::OptBool | VrlKind::OptArray => {
+                    VrlKind::Bool
+                    | VrlKind::OptBool
+                    | VrlKind::OptArray
+                    | VrlKind::OptStringArray => {
                         self.line(&format!("{out} = null"));
                         (out, VrlKind::OptFloat)
                     }
@@ -707,7 +722,10 @@ impl<'a> Codegen<'a> {
                         self.line("}");
                         (out, VrlKind::OptBool)
                     }
-                    VrlKind::Float | VrlKind::OptFloat | VrlKind::OptArray => {
+                    VrlKind::Float
+                    | VrlKind::OptFloat
+                    | VrlKind::OptArray
+                    | VrlKind::OptStringArray => {
                         self.line(&format!("{out} = null"));
                         (out, VrlKind::OptBool)
                     }
@@ -1028,6 +1046,10 @@ impl<'a> Codegen<'a> {
             TransformOp::WrapArray { input } => {
                 let (inv, ink) = self.emit_transform(input, depth + 1);
                 match ink {
+                    VrlKind::OptStringArray => {
+                        self.line(&format!("{out} = {inv}"));
+                        return (out, VrlKind::OptStringArray);
+                    }
                     VrlKind::OptArray => {
                         self.line(&format!("{out} = {inv}"));
                     }
@@ -1038,11 +1060,13 @@ impl<'a> Codegen<'a> {
                         self.line(&format!(
                             "{out} = if {inv} != \"\" && {inv} != \"-\" {{ [{inv}] }} else {{ null }}"
                         ));
+                        return (out, VrlKind::OptStringArray);
                     }
                     VrlKind::OptString => {
                         self.line(&format!(
                             "{out} = if {inv} != null && {inv} != \"\" && {inv} != \"-\" {{ [{inv}] }} else {{ null }}"
                         ));
+                        return (out, VrlKind::OptStringArray);
                     }
                     VrlKind::OptInt | VrlKind::OptFloat | VrlKind::OptBool => {
                         self.line(&format!(
@@ -1078,13 +1102,12 @@ impl<'a> Codegen<'a> {
 
                 let oa = format!("_oa{depth}");
                 let oa_dyn = format!("_oa_dyn{depth}");
-                let has_dynamic = fields
-                    .values()
-                    .any(|sub| !matches!(sub, TransformOp::Constant { .. }));
-                let has_constant = fields
-                    .values()
-                    .any(|sub| matches!(sub, TransformOp::Constant { .. }));
-                let track_dyn = has_dynamic && has_constant;
+                let is_envelope = target_ctx.is_some_and(|(_, parent_path)| {
+                    parent_path == "metadata" || parent_path == "unmapped"
+                });
+                let has_dynamic = fields.values().any(transform_is_dynamic);
+                let has_constant = fields.values().any(|sub| !transform_is_dynamic(sub));
+                let track_dyn = !is_envelope && has_dynamic && has_constant;
 
                 self.line(&format!("{oa} = {{}}"));
                 if track_dyn {
@@ -1092,7 +1115,7 @@ impl<'a> Codegen<'a> {
                 }
                 let mut used_nested_set = false;
                 for (k, sub_op) in fields {
-                    let is_const = matches!(sub_op, TransformOp::Constant { .. });
+                    let is_const = !transform_is_dynamic(sub_op);
                     let sub_path = target_ctx.map(|(_, parent)| format!("{parent}.{k}"));
                     let sub_ctx = match (target_ctx, sub_path.as_deref()) {
                         (Some((cuid, _)), Some(sp)) => Some((cuid, sp)),
@@ -1273,19 +1296,19 @@ impl<'a> Codegen<'a> {
         self.line(&format!("{out} = null"));
 
         let emit_str_ts = |cg: &mut Self, out: &str, hint: &Option<String>| {
-            let emit_yearless_utc_rollover =
+            let emit_yearless_rollover =
                 |cg: &mut Self, out: &str, primary_fmt: &str, alt_fmt: Option<&str>| {
-                    let q_primary = vrl_quote_str(&format!("%Y {primary_fmt} %z"));
-                    let q_alt = alt_fmt.map(|f| vrl_quote_str(&format!("%Y {f} %z")));
+                    let q_primary = vrl_quote_str(&format!("%Y {primary_fmt}"));
+                    let q_alt = alt_fmt.map(|f| vrl_quote_str(&format!("%Y {f}")));
                     cg.line(&format!("if {out} == null && _s != \"\" {{"));
                     cg.push_indent();
                     cg.line("_ry_str = slice!(to_string(_ref_ts), 0, 4)");
                     cg.line(&format!(
-                        "_t, _err = parse_timestamp(_ry_str + \" \" + _s + \" +0000\", {q_primary})"
+                        "_t, _err = parse_timestamp(_ry_str + \" \" + _s, {q_primary})"
                     ));
                     if let Some(ref qa) = q_alt {
                         cg.line(&format!(
-                            "if _err != null {{ _t, _err = parse_timestamp(_ry_str + \" \" + _s + \" +0000\", {qa}) }}"
+                            "if _err != null {{ _t, _err = parse_timestamp(_ry_str + \" \" + _s, {qa}) }}"
                         ));
                     }
                     cg.line("if _err == null {");
@@ -1296,11 +1319,11 @@ impl<'a> Codegen<'a> {
                     cg.line("if _yierr == null && _ts_ms > _ref_ms + 86400000 {");
                     cg.push_indent();
                     cg.line(&format!(
-                        "_t2, _e2 = parse_timestamp(to_string(_ry_int - 1) + \" \" + _s + \" +0000\", {q_primary})"
+                        "_t2, _e2 = parse_timestamp(to_string(_ry_int - 1) + \" \" + _s, {q_primary})"
                     ));
                     if let Some(ref qa) = q_alt {
                         cg.line(&format!(
-                            "if _e2 != null {{ _t2, _e2 = parse_timestamp(to_string(_ry_int - 1) + \" \" + _s + \" +0000\", {qa}) }}"
+                            "if _e2 != null {{ _t2, _e2 = parse_timestamp(to_string(_ry_int - 1) + \" \" + _s, {qa}) }}"
                         ));
                     }
                     cg.line(
@@ -1310,11 +1333,11 @@ impl<'a> Codegen<'a> {
                     cg.line("} else if _yierr == null && _ts_ms < _ref_ms - 31104000000 {");
                     cg.push_indent();
                     cg.line(&format!(
-                        "_t2, _e2 = parse_timestamp(to_string(_ry_int + 1) + \" \" + _s + \" +0000\", {q_primary})"
+                        "_t2, _e2 = parse_timestamp(to_string(_ry_int + 1) + \" \" + _s, {q_primary})"
                     ));
                     if let Some(ref qa) = q_alt {
                         cg.line(&format!(
-                            "if _e2 != null {{ _t2, _e2 = parse_timestamp(to_string(_ry_int + 1) + \" \" + _s + \" +0000\", {qa}) }}"
+                            "if _e2 != null {{ _t2, _e2 = parse_timestamp(to_string(_ry_int + 1) + \" \" + _s, {qa}) }}"
                         ));
                     }
                     cg.line(
@@ -1345,17 +1368,10 @@ impl<'a> Codegen<'a> {
                     || fmt.contains("%+")
                     || fmt.contains("%s");
                 if !has_year && !has_tz {
-                    emit_yearless_utc_rollover(cg, out, fmt, None);
-                } else if !has_tz {
-                    let q_utc_fmt = vrl_quote_str(&format!("{fmt} %z"));
-                    cg.line(&format!(
-                        "if {out} == null && _s != \"\" {{ _t, _err = parse_timestamp(_s + \" +0000\", {q_utc_fmt}); if _err == null {{ {out} = to_unix_timestamp(_t, unit: \"milliseconds\") }} }}"
-                    ));
-                    cg.line(&format!(
-                        "if {out} == null && _s != \"\" {{ _t, _err = parse_timestamp(_s, {}); if _err == null {{ {out} = to_unix_timestamp(_t, unit: \"milliseconds\") }} }}",
-                        vrl_quote_str(fmt)
-                    ));
+                    emit_yearless_rollover(cg, out, fmt, None);
                 } else {
+                    // Explicit-offset hints honor their parsed offset; zone-less hints inherit VRL's
+                    // runtime `ctx.timezone()` (UTC by default, or `log_sources.timezone` at ingest).
                     cg.line(&format!(
                         "if {out} == null && _s != \"\" {{ _t, _err = parse_timestamp(_s, {}); if _err == null {{ {out} = to_unix_timestamp(_t, unit: \"milliseconds\") }} }}",
                         vrl_quote_str(fmt)
@@ -1368,36 +1384,43 @@ impl<'a> Codegen<'a> {
             cg.line("_sn = replace(replace(_s, r'^\\[', \"\"), r'\\]$', \"\")");
             cg.line("_sn = replace(_sn, r'(\\d{2}:\\d{2}:\\d{2})[:,](\\d{3,9})', \"$1.$2\")");
             cg.line("_sn = replace(_sn, r'(?i)\\b(?:GMT|UTC)([+-]\\d{2}:?\\d{2})$', \"$1\")");
+            // Preserve explicit trailing UTC/GMT markers as `+0000` so zone-aware UTC logs are
+            // never shifted when `ctx.timezone()` is a non-UTC local zone.
+            cg.line("_sn_explicit = replace(_sn, r'(?i)\\s+(?:UTC|GMT)$', \" +0000\")");
             cg.line("_sn_tz = replace(_sn, r'(?i)\\s+(?:UTC|GMT|IST|EST|EDT|CST|CDT|MST|MDT|PST|PDT|CET|CEST|EET|EEST|BST|JST|AEST|AEDT)$', \"\")");
             cg.line(&format!(
                 "_t, _err = parse_timestamp(_sn, \"%+\"); if _err == null {{ {out} = to_unix_timestamp(_t, unit: \"milliseconds\") }}"
             ));
             cg.line(&format!(
-                "if {out} == null {{ _ts2 = replace(_sn_tz, \" \", \"T\", count: 1); _t, _err = parse_timestamp(_ts2, \"%+\"); if _err != null {{ _t, _err = parse_timestamp(_ts2 + \"Z\", \"%+\") }}; if _err == null {{ {out} = to_unix_timestamp(_t, unit: \"milliseconds\") }} }}"
+                "if {out} == null {{ _ts2 = replace(_sn, \" \", \"T\", count: 1); _t, _err = parse_timestamp(_ts2, \"%+\"); if _err == null {{ {out} = to_unix_timestamp(_t, unit: \"milliseconds\") }} }}"
             ));
             cg.line(&format!(
-                "if {out} == null {{ for_each([\"%Y-%m-%dT%H:%M:%S%.f%z\", \"%Y-%m-%dT%H:%M:%S%z\", \"%Y-%m-%d %H:%M:%S%.f %z\", \"%Y-%m-%d %H:%M:%S%.f%z\", \"%Y-%m-%d %H:%M:%S %z\", \"%Y-%m-%d %H:%M:%S%z\", \"%m-%d-%Y %H:%M:%S%.f %z\", \"%m-%d-%Y %H:%M:%S %z\", \"%m/%d/%Y:%H:%M:%S %z\", \"%d/%m/%Y:%H:%M:%S %z\", \"%d/%b/%Y:%H:%M:%S %z\", \"%d/%b/%Y:%H:%M:%S%.f %z\", \"%b %e %Y %H:%M:%S %z\", \"%b %e %Y %H:%M:%S %Z\", \"%e %b %Y %H:%M:%S %z\", \"%e %b %Y %H:%M:%S %Z\", \"%a %b %e %H:%M:%S %Y %Z\", \"%a, %d %b %Y %H:%M:%S %z\"]) -> |_ti, _tf| {{ if {out} == null {{ _t, _err = parse_timestamp(_sn_tz, _tf); if _err == null {{ {out} = to_unix_timestamp(_t, unit: \"milliseconds\") }} }} }} }}"
+                "if {out} == null {{ for_each([\"%Y-%m-%dT%H:%M:%S%.f%z\", \"%Y-%m-%dT%H:%M:%S%z\", \"%Y-%m-%d %H:%M:%S%.f %z\", \"%Y-%m-%d %H:%M:%S%.f%z\", \"%Y-%m-%d %H:%M:%S %z\", \"%Y-%m-%d %H:%M:%S%z\", \"%m-%d-%Y %H:%M:%S%.f %z\", \"%m-%d-%Y %H:%M:%S %z\", \"%m/%d/%Y:%H:%M:%S %z\", \"%d/%m/%Y:%H:%M:%S %z\", \"%d/%b/%Y:%H:%M:%S %z\", \"%d/%b/%Y:%H:%M:%S%.f %z\", \"%b %e %Y %H:%M:%S %z\", \"%b %e %Y %H:%M:%S %Z\", \"%e %b %Y %H:%M:%S %z\", \"%e %b %Y %H:%M:%S %Z\", \"%a %b %e %H:%M:%S %Y %z\", \"%a %b %e %H:%M:%S %Y %Z\", \"%a, %d %b %Y %H:%M:%S %z\"]) -> |_ti, _tf| {{ if {out} == null {{ _t, _err = parse_timestamp(_sn_explicit, _tf); if _err == null {{ {out} = to_unix_timestamp(_t, unit: \"milliseconds\") }} }} }} }}"
             ));
             cg.line(&format!(
-                "if {out} == null {{ for_each([\"%Y-%m-%d %k:%M:%S%.f\", \"%Y-%m-%d %k:%M:%S\", \"%Y-%m-%d-%H.%M.%S%.f\", \"%Y-%m-%d-%H.%M.%S\", \"%Y/%m/%d %H:%M:%S%.f\", \"%Y/%m/%d %H:%M:%S\", \"%Y/%m/%d - %H:%M:%S\", \"%Y %b %e %H:%M:%S%.f\", \"%Y %b %e %H:%M:%S\", \"%y%m%d %k:%M:%S\", \"%Y%m%d %H:%M:%S%.f\", \"%Y%m%d %H:%M:%S\", \"%Y%m%d%H%M%S%.f\", \"%Y%m%d%H%M%S\", \"%d-%b-%Y %H:%M:%S%.f\", \"%d-%b-%Y %H:%M:%S\", \"%d/%b/%Y %H:%M:%S%.f\", \"%d/%b/%Y %H:%M:%S\", \"%e/%b/%Y %H:%M:%S\", \"%d/%b/%Y:%H:%M:%S%.f\", \"%d/%b/%Y:%H:%M:%S\", \"%m/%d/%Y:%H:%M:%S\", \"%d/%m/%Y:%H:%M:%S\", \"%m/%d/%Y-%H:%M:%S%.f\", \"%m/%d/%Y-%H:%M:%S\", \"%m-%d-%Y %H:%M:%S%.f\", \"%m-%d-%Y %H:%M:%S\", \"%d-%m-%Y %H:%M:%S%.f\", \"%d-%m-%Y %H:%M:%S\", \"%m/%d/%Y %I:%M:%S%.f %p\", \"%m/%d/%Y %I:%M:%S %p\", \"%m/%d/%Y %H:%M:%S%.f\", \"%m/%d/%Y %H:%M:%S\", \"%m/%d/%Y, %I:%M:%S%.f %p\", \"%m/%d/%Y, %I:%M:%S %p\", \"%m/%d/%Y, %H:%M:%S%.f\", \"%m/%d/%Y, %H:%M:%S\", \"%d/%m/%Y, %H:%M:%S%.f\", \"%d/%m/%Y, %H:%M:%S\", \"%d/%m/%Y, %I:%M:%S%.f %p\", \"%d/%m/%Y, %I:%M:%S %p\", \"%d/%m/%Y %H:%M:%S%.f\", \"%d/%m/%Y %H:%M:%S\", \"%m/%d/%y %H:%M:%S%.f\", \"%m/%d/%y %H:%M:%S\", \"%m/%d/%yT%H:%M:%S\", \"%m/%d/%YT%H:%M:%S\", \"%d/%m/%YT%H:%M:%S\", \"%b %e %Y %H:%M:%S%.f\", \"%b %e %Y %H:%M:%S\", \"%b %e, %Y %H:%M:%S%.f\", \"%b %e, %Y %H:%M:%S\", \"%e %b %Y %H:%M:%S%.f\", \"%e %b %Y %H:%M:%S\", \"%a %b %e %H:%M:%S%.f %Y\", \"%a %b %e %H:%M:%S %Y\", \"%a %b %e %H:%M:%S UTC %Y\", \"%a, %d %b %Y %H:%M:%S\", \"%Y-%m-%d\"]) -> |_ti, _tf| {{ if {out} == null {{ _t, _err = parse_timestamp(_sn_tz, _tf, timezone: \"UTC\"); if _err == null {{ {out} = to_unix_timestamp(_t, unit: \"milliseconds\") }} }} }} }}"
+                "if {out} == null {{ _t, _err = parse_timestamp(_sn, \"%a %b %e %H:%M:%S UTC %Y\", timezone: \"UTC\"); if _err == null {{ {out} = to_unix_timestamp(_t, unit: \"milliseconds\") }} }}"
+            ));
+            cg.line(&format!(
+                "if {out} == null {{ for_each([\"%Y-%m-%dT%H:%M:%S%.f\", \"%Y-%m-%dT%H:%M:%S\", \"%Y-%m-%d %k:%M:%S%.f\", \"%Y-%m-%d %k:%M:%S\", \"%Y-%m-%d-%H.%M.%S%.f\", \"%Y-%m-%d-%H.%M.%S\", \"%Y/%m/%d %H:%M:%S%.f\", \"%Y/%m/%d %H:%M:%S\", \"%Y/%m/%d - %H:%M:%S\", \"%Y %b %e %H:%M:%S%.f\", \"%Y %b %e %H:%M:%S\", \"%y%m%d %k:%M:%S\", \"%Y%m%d %H:%M:%S%.f\", \"%Y%m%d %H:%M:%S\", \"%Y%m%d%H%M%S%.f\", \"%Y%m%d%H%M%S\", \"%d-%b-%Y %H:%M:%S%.f\", \"%d-%b-%Y %H:%M:%S\", \"%d/%b/%Y %H:%M:%S%.f\", \"%d/%b/%Y %H:%M:%S\", \"%e/%b/%Y %H:%M:%S\", \"%d/%b/%Y:%H:%M:%S%.f\", \"%d/%b/%Y:%H:%M:%S\", \"%m/%d/%Y:%H:%M:%S\", \"%d/%m/%Y:%H:%M:%S\", \"%m/%d/%Y-%H:%M:%S%.f\", \"%m/%d/%Y-%H:%M:%S\", \"%m-%d-%Y %H:%M:%S%.f\", \"%m-%d-%Y %H:%M:%S\", \"%d-%m-%Y %H:%M:%S%.f\", \"%d-%m-%Y %H:%M:%S\", \"%m/%d/%Y %I:%M:%S%.f %p\", \"%m/%d/%Y %I:%M:%S %p\", \"%m/%d/%Y %H:%M:%S%.f\", \"%m/%d/%Y %H:%M:%S\", \"%m/%d/%Y, %I:%M:%S%.f %p\", \"%m/%d/%Y, %I:%M:%S %p\", \"%m/%d/%Y, %H:%M:%S%.f\", \"%m/%d/%Y, %H:%M:%S\", \"%d/%m/%Y, %H:%M:%S%.f\", \"%d/%m/%Y, %H:%M:%S\", \"%d/%m/%Y, %I:%M:%S%.f %p\", \"%d/%m/%Y, %I:%M:%S %p\", \"%d/%m/%Y %H:%M:%S%.f\", \"%d/%m/%Y %H:%M:%S\", \"%m/%d/%y %H:%M:%S%.f\", \"%m/%d/%y %H:%M:%S\", \"%m/%d/%yT%H:%M:%S\", \"%m/%d/%YT%H:%M:%S\", \"%d/%m/%YT%H:%M:%S\", \"%b %e %Y %H:%M:%S%.f\", \"%b %e %Y %H:%M:%S\", \"%b %e, %Y %H:%M:%S%.f\", \"%b %e, %Y %H:%M:%S\", \"%e %b %Y %H:%M:%S%.f\", \"%e %b %Y %H:%M:%S\", \"%a %b %e %H:%M:%S%.f %Y\", \"%a %b %e %H:%M:%S %Y\", \"%a, %d %b %Y %H:%M:%S\", \"%Y-%m-%d\"]) -> |_ti, _tf| {{ if {out} == null {{ _t, _err = parse_timestamp(_sn_tz, _tf); if _err == null {{ {out} = to_unix_timestamp(_t, unit: \"milliseconds\") }} }} }} }}"
             ));
             cg.pop_indent();
             cg.line("}");
-            // Time-of-day only (`HH:MM:SS` / `HH:MM:SS.fff` with optional `Z`/offset): anchor to UTC date of `_ref_ts`.
+            // Time-of-day only (`HH:MM:SS` / `HH:MM:SS.fff` with optional `Z`/offset): anchor to date of `_ref_ts`, honoring explicit offset or runtime `ctx.timezone()`.
             cg.line(&format!(
                 "if {out} == null && _s != \"\" && match(_s, r'^\\d{{2}}:\\d{{2}}:\\d{{2}}(?:\\.\\d+)?(?:Z|[+-]\\d{{2}}:?\\d{{2}})?$') {{"
             ));
             cg.push_indent();
             cg.line("_rd_str = slice!(to_string(_ref_ts), 0, 10)");
             cg.line("_t, _err = parse_timestamp(_rd_str + \"T\" + _s, \"%+\")");
-            cg.line("if _err != null { _t, _err = parse_timestamp(_rd_str + \"T\" + _s + \"Z\", \"%+\") }");
+            cg.line("if _err != null { _t, _err = parse_timestamp(_rd_str + \"T\" + _s, \"%Y-%m-%dT%H:%M:%S%.f\") }");
+            cg.line("if _err != null { _t, _err = parse_timestamp(_rd_str + \"T\" + _s, \"%Y-%m-%dT%H:%M:%S\") }");
             cg.line(&format!(
                 "if _err == null {{ {out} = to_unix_timestamp(_t, unit: \"milliseconds\") }}"
             ));
             cg.pop_indent();
             cg.line("}");
-            // RFC3164 (`%b %e %H:%M:%S` / `%b %e %H:%M:%S%.f`): UTC-anchored with Dec 31 <-> Jan 1 year rollover.
-            emit_yearless_utc_rollover(cg, out, "%b %e %H:%M:%S", Some("%b %e %H:%M:%S%.f"));
+            // RFC3164 (`%b %e %H:%M:%S` / `%b %e %H:%M:%S%.f`): runtime-timezone anchored with Dec 31 <-> Jan 1 year rollover.
+            emit_yearless_rollover(cg, out, "%b %e %H:%M:%S", Some("%b %e %H:%M:%S%.f"));
             cg.line(&format!(
                 "if {out} == null && _s != \"\" {{ _t, _err = to_int(_s); if _err == null {{ if _t > 100000000000000000 {{ {out} = to_int(_t / 1000000) }} else if _t > 100000000000000 {{ {out} = to_int(_t / 1000) }} else if _t > 100000000000 {{ {out} = _t }} else if _t > 1000000000 {{ {out} = _t * 1000 }} }} }}"
             ));
@@ -1432,7 +1455,7 @@ impl<'a> Codegen<'a> {
                 ));
                 emit_str_ts(self, out, format_hint);
             }
-            VrlKind::Bool | VrlKind::OptBool | VrlKind::OptArray => {}
+            VrlKind::Bool | VrlKind::OptBool | VrlKind::OptArray | VrlKind::OptStringArray => {}
             VrlKind::Any => {
                 self.line(&format!(
                     "if is_timestamp({inv}) {{ {out} = to_unix_timestamp(timestamp!({inv}), unit: \"milliseconds\") }}"
@@ -1459,7 +1482,11 @@ impl<'a> Codegen<'a> {
             VrlKind::Int | VrlKind::Float | VrlKind::Bool => {
                 self.line("_ts_missing = false");
             }
-            VrlKind::OptInt | VrlKind::OptFloat | VrlKind::OptBool | VrlKind::OptArray => {
+            VrlKind::OptInt
+            | VrlKind::OptFloat
+            | VrlKind::OptBool
+            | VrlKind::OptArray
+            | VrlKind::OptStringArray => {
                 self.line(&format!("_ts_missing = ({src_var} == null)"));
             }
             VrlKind::String => {
@@ -1701,6 +1728,50 @@ fn emit_atomic_object_array_node(
     arr_var
 }
 
+fn transform_is_dynamic(op: &TransformOp) -> bool {
+    match op {
+        TransformOp::Constant { .. } => false,
+        TransformOp::Path { .. }
+        | TransformOp::Coalesce { .. }
+        | TransformOp::KvArrayLookup { .. } => true,
+        TransformOp::Concat { parts, .. } => parts.iter().any(transform_is_dynamic),
+        TransformOp::Object { fields } | TransformOp::ObjectArray { fields } => {
+            fields.values().any(transform_is_dynamic)
+        }
+        TransformOp::Lowercase { input }
+        | TransformOp::Uppercase { input }
+        | TransformOp::ToInt { input }
+        | TransformOp::ToFloat { input }
+        | TransformOp::ToBool { input }
+        | TransformOp::ToString { input }
+        | TransformOp::WrapArray { input }
+        | TransformOp::ParseTimestamp { input, .. }
+        | TransformOp::SplitHostPort { input, .. }
+        | TransformOp::SplitIndex { input, .. }
+        | TransformOp::Basename { input }
+        | TransformOp::RegexExtract { input, .. }
+        | TransformOp::KvHashExtract { input, .. }
+        | TransformOp::EnumMap { input, .. }
+        | TransformOp::IpGuard { input }
+        | TransformOp::HostnameGuard { input }
+        | TransformOp::HashEntryArray { input, .. } => transform_is_dynamic(input),
+    }
+}
+
+fn node_has_dynamic(node: &TargetNode<'_>) -> bool {
+    match node {
+        TargetNode::Leaf(bindings) => bindings.iter().any(|b| transform_is_dynamic(&b.transform)),
+        TargetNode::Object(sub) => sub.values().any(node_has_dynamic),
+    }
+}
+
+fn node_has_constant(node: &TargetNode<'_>) -> bool {
+    match node {
+        TargetNode::Leaf(bindings) => bindings.iter().any(|b| !transform_is_dynamic(&b.transform)),
+        TargetNode::Object(sub) => sub.values().any(node_has_constant),
+    }
+}
+
 fn emit_object_node(
     cg: &mut Codegen<'_>,
     class_uid: u32,
@@ -1714,23 +1785,21 @@ fn emit_object_node(
     // Track whether this object mixes dynamic bindings/sub-objects with constant-only leaves.
     // When both are present, prune the object if ZERO dynamic inputs populated at runtime
     // (preserving identical constant-only pruning semantics after flattening `Object`/`ObjectArray`).
+    // Never prune `metadata` or `unmapped` envelopes — they pre-exist on every event and routinely
+    // carry intentional constant tags (e.g. `metadata.log_name: "unifi"`) alongside optional
+    // dynamic fields.
+    let is_envelope = path_prefix == "metadata" || path_prefix == "unmapped";
     let mut has_dynamic = false;
     let mut has_constant = false;
     for node in children.values() {
-        match node {
-            TargetNode::Object(_) => has_dynamic = true,
-            TargetNode::Leaf(bindings) => {
-                for b in bindings {
-                    if matches!(b.transform, TransformOp::Constant { .. }) {
-                        has_constant = true;
-                    } else {
-                        has_dynamic = true;
-                    }
-                }
-            }
+        if node_has_dynamic(node) {
+            has_dynamic = true;
+        }
+        if node_has_constant(node) {
+            has_constant = true;
         }
     }
-    let track_dyn = has_dynamic && has_constant;
+    let track_dyn = !is_envelope && has_dynamic && has_constant;
 
     cg.line(&format!("{obj_var} = {{}}"));
     if track_dyn {
@@ -1748,7 +1817,7 @@ fn emit_object_node(
             let assign_lhs = vrl_assign_path(&obj_var, k);
             let mut key_has_dyn = false;
             for b in bindings {
-                let is_const = matches!(b.transform, TransformOp::Constant { .. });
+                let is_const = !transform_is_dynamic(&b.transform);
                 if !is_const {
                     key_has_dyn = true;
                 }
@@ -1773,6 +1842,7 @@ fn emit_object_node(
     // 2. Emit each child object one at a time in `_o{obj_depth + 1}` and attach immediately
     for (k, node) in children {
         if let TargetNode::Object(sub) = node {
+            let sub_has_dyn = node_has_dynamic(node);
             let sub_path = if path_prefix.is_empty() {
                 k.clone()
             } else {
@@ -1793,7 +1863,7 @@ fn emit_object_node(
                         arr_prefix,
                         obj_depth,
                     );
-                    if track_dyn {
+                    if track_dyn && sub_has_dyn {
                         cg.line(&format!(
                             "if length({arr_var}) > 0 {{ {assign_lhs} = {arr_var}; {dyn_var} = true }}"
                         ));
@@ -1804,7 +1874,7 @@ fn emit_object_node(
                     }
                 } else {
                     let cvar = emit_object_node(cg, class_uid, &sub_path, sub, obj_depth + 1);
-                    if track_dyn {
+                    if track_dyn && sub_has_dyn {
                         cg.line(&format!(
                             "if {cvar} != {{}} {{ {assign_lhs} = [{cvar}]; {dyn_var} = true }}"
                         ));
@@ -1814,7 +1884,7 @@ fn emit_object_node(
                 }
             } else {
                 let cvar = emit_object_node(cg, class_uid, &sub_path, sub, obj_depth + 1);
-                if track_dyn {
+                if track_dyn && sub_has_dyn {
                     cg.line(&format!(
                         "if {cvar} != {{}} {{ {assign_lhs} = {cvar}; {dyn_var} = true }}"
                     ));
@@ -1857,6 +1927,9 @@ fn emit_conditional_leaf_assign(
     if let Some(info) = contract_info {
         if info.is_array {
             match val_kind {
+                VrlKind::OptStringArray => {
+                    cg.line(&format!("if {val_var} != null {{ {lhs} = {val_var} }}"));
+                }
                 VrlKind::OptArray => {
                     if info.field_type == ContractFieldType::String && !info.is_email {
                         cg.line(&format!("if {val_var} != null {{ _sa = []; for_each(array!({val_var})) -> |_si, _sv| {{ _ss, _se = to_string(_sv); if _se == null && _ss != \"\" && _ss != \"-\" {{ _sa = push(_sa, _ss) }} }}; if length(_sa) > 0 {{ {lhs} = _sa }} }}"));
@@ -2153,7 +2226,7 @@ fn emit_conditional_leaf_assign(
                             ));
                         }
                     }
-                    VrlKind::OptArray => {}
+                    VrlKind::OptArray | VrlKind::OptStringArray => {}
                     VrlKind::Any => {
                         // Unwrap 1-element scalar arrays (e.g. `msg.header.subject = ["..."]` or wildcard `*` projections)
                         cg.line(&format!("_s_in = {val_var}"));
@@ -2196,7 +2269,10 @@ fn emit_conditional_leaf_assign(
                         cg.pop_indent();
                         cg.line("}");
                     }
-                    VrlKind::Bool | VrlKind::OptBool | VrlKind::OptArray => {}
+                    VrlKind::Bool
+                    | VrlKind::OptBool
+                    | VrlKind::OptArray
+                    | VrlKind::OptStringArray => {}
                     VrlKind::Any => {
                         cg.line(&format!("_i_in = {val_var}"));
                         cg.line("if is_array(_i_in) { _i_in = get!(array!(_i_in), [0]) }");
@@ -2238,7 +2314,10 @@ fn emit_conditional_leaf_assign(
                         cg.pop_indent();
                         cg.line("}");
                     }
-                    VrlKind::Bool | VrlKind::OptBool | VrlKind::OptArray => {}
+                    VrlKind::Bool
+                    | VrlKind::OptBool
+                    | VrlKind::OptArray
+                    | VrlKind::OptStringArray => {}
                     VrlKind::Any => {
                         cg.line(&format!("if is_float({val_var}) {{"));
                         cg.push_indent();
@@ -2288,7 +2367,10 @@ fn emit_conditional_leaf_assign(
                             "if is_integer({val_var}) {{ {lhs} = (int!({val_var}) != 0) }}"
                         ));
                     }
-                    VrlKind::Float | VrlKind::OptFloat | VrlKind::OptArray => {}
+                    VrlKind::Float
+                    | VrlKind::OptFloat
+                    | VrlKind::OptArray
+                    | VrlKind::OptStringArray => {}
                     VrlKind::Any => {
                         cg.line(&format!("if is_boolean({val_var}) {{"));
                         cg.push_indent();
@@ -2323,7 +2405,11 @@ fn emit_conditional_leaf_assign(
         VrlKind::Int | VrlKind::Float | VrlKind::Bool => {
             cg.line(&format!("{lhs} = {val_var}"));
         }
-        VrlKind::OptInt | VrlKind::OptFloat | VrlKind::OptBool | VrlKind::OptArray => {
+        VrlKind::OptInt
+        | VrlKind::OptFloat
+        | VrlKind::OptBool
+        | VrlKind::OptArray
+        | VrlKind::OptStringArray => {
             cg.line(&format!("if {val_var} != null {{ {lhs} = {val_var} }}"));
         }
         VrlKind::String => {
@@ -6017,12 +6103,40 @@ fn emit_hoisted_kv_indexes(cg: &mut Codegen<'_>, ir: &OcsfParserIr) {
     }
 }
 
+/// Emitted VRL byte size for a single compiled IR branch.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BranchVrlSize {
+    pub name: String,
+    pub class_uid: u32,
+    pub bytes: usize,
+}
+
+/// Deterministic VRL compilation output accompanied by per-branch byte-size telemetry.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CompiledVrlWithMetrics {
+    pub vrl: String,
+    pub vrl_bytes: usize,
+    pub vrl_byte_limit: usize,
+    pub framing_vrl_bytes: usize,
+    pub branch_vrl_bytes: Vec<BranchVrlSize>,
+}
+
 /// Compile a validated [`OcsfParserIr`] deterministically into strict VRL 0.38 source code
 /// against an explicit [`OcsfContract`] (e.g. embedded 1.10.0, 1.9.0, or custom OCSF 2.0.0).
 pub fn compile_ir_to_vrl_with_contract(
     ir: &OcsfParserIr,
     contract: &OcsfContract,
 ) -> Result<String> {
+    Ok(compile_ir_to_vrl_inner(ir, contract, false)?.vrl)
+}
+
+/// Compile a validated [`OcsfParserIr`] deterministically into strict VRL 0.38 source code and
+/// return total, framing/preamble, and per-branch VRL byte metrics against
+/// [`crate::verifier::MAX_SAFE_VRL_SOURCE_BYTES`].
+pub fn compile_ir_to_vrl_with_metrics(
+    ir: &OcsfParserIr,
+    contract: &OcsfContract,
+) -> Result<CompiledVrlWithMetrics> {
     compile_ir_to_vrl_inner(ir, contract, false)
 }
 
@@ -6033,14 +6147,14 @@ pub fn compile_ir_to_vrl_with_branch_markers(
     ir: &OcsfParserIr,
     contract: &OcsfContract,
 ) -> Result<String> {
-    compile_ir_to_vrl_inner(ir, contract, true)
+    Ok(compile_ir_to_vrl_inner(ir, contract, true)?.vrl)
 }
 
 fn compile_ir_to_vrl_inner(
     ir: &OcsfParserIr,
     contract: &OcsfContract,
     branch_markers: bool,
-) -> Result<String> {
+) -> Result<CompiledVrlWithMetrics> {
     if let Err(errs) = ir.validate_static() {
         bail!("OcsfParserIr static validation failed: {}", errs.join("; "));
     }
@@ -6118,6 +6232,9 @@ fn compile_ir_to_vrl_inner(
                 .branches
                 .iter()
                 .any(|b| !b.match_conditions.is_empty()));
+
+    let mut branch_vrl_bytes: Vec<BranchVrlSize> = Vec::new();
+    let framing_vrl_bytes: usize;
 
     if use_router {
         if let Some(disc_path) = &ir.router.discriminator_path {
@@ -6200,21 +6317,36 @@ fn compile_ir_to_vrl_inner(
             cg.line(&format!("_disc_routes = {{ {} }}", pairs.join(", ")));
             cg.line("_route_idx = null");
             cg.line("if disc_val != \"\" { _route_idx = get!(_disc_routes, [disc_val]) }");
+            framing_vrl_bytes = cg.buf.len();
             for (b_idx, branch) in unique_branches.iter().enumerate() {
+                let start = cg.buf.len();
                 cg.line(&format!("if _route_idx == {b_idx} {{"));
                 cg.push_indent();
                 emit_branch(&mut cg, ir, branch, hoisted_time.as_ref());
                 cg.line("return .");
                 cg.pop_indent();
                 cg.line("}");
+                branch_vrl_bytes.push(BranchVrlSize {
+                    name: branch.name.clone(),
+                    class_uid: branch.class_uid,
+                    bytes: cg.buf.len().saturating_sub(start),
+                });
             }
             if let Some(def) = default_branch {
+                let start = cg.buf.len();
                 emit_branch(&mut cg, ir, def, hoisted_time.as_ref());
+                branch_vrl_bytes.push(BranchVrlSize {
+                    name: def.name.clone(),
+                    class_uid: def.class_uid,
+                    bytes: cg.buf.len().saturating_sub(start),
+                });
             } else {
                 emit_base_event(&mut cg, ir, true);
             }
         } else {
+            framing_vrl_bytes = cg.buf.len();
             for branch in &matched {
+                let start = cg.buf.len();
                 emit_branch_match_eval(&mut cg, ir, branch, has_disc);
                 cg.line("if _bm {");
                 cg.push_indent();
@@ -6222,18 +6354,44 @@ fn compile_ir_to_vrl_inner(
                 cg.line("return .");
                 cg.pop_indent();
                 cg.line("}");
+                branch_vrl_bytes.push(BranchVrlSize {
+                    name: branch.name.clone(),
+                    class_uid: branch.class_uid,
+                    bytes: cg.buf.len().saturating_sub(start),
+                });
             }
             if let Some(def) = default_branch {
+                let start = cg.buf.len();
                 emit_branch(&mut cg, ir, def, hoisted_time.as_ref());
+                branch_vrl_bytes.push(BranchVrlSize {
+                    name: def.name.clone(),
+                    class_uid: def.class_uid,
+                    bytes: cg.buf.len().saturating_sub(start),
+                });
             } else {
                 emit_base_event(&mut cg, ir, true);
             }
         }
     } else {
-        emit_branch(&mut cg, ir, &ir.router.branches[0], hoisted_time.as_ref());
+        framing_vrl_bytes = cg.buf.len();
+        let branch = &ir.router.branches[0];
+        let start = cg.buf.len();
+        emit_branch(&mut cg, ir, branch, hoisted_time.as_ref());
+        branch_vrl_bytes.push(BranchVrlSize {
+            name: branch.name.clone(),
+            class_uid: branch.class_uid,
+            bytes: cg.buf.len().saturating_sub(start),
+        });
     }
 
-    Ok(cg.buf)
+    let vrl_bytes = cg.buf.len();
+    Ok(CompiledVrlWithMetrics {
+        vrl: cg.buf,
+        vrl_bytes,
+        vrl_byte_limit: crate::verifier::MAX_SAFE_VRL_SOURCE_BYTES,
+        framing_vrl_bytes,
+        branch_vrl_bytes,
+    })
 }
 
 #[derive(Serialize)]
@@ -7219,10 +7377,85 @@ pub fn sanitize_parser_yaml_goldens(
     Ok((serde_yaml::to_string(&doc)?, true))
 }
 
+/// Default floor for embedded golden samples persisted in `parser.yaml` for cold replay.
+pub const DEFAULT_EMBEDDED_GOLDEN_CAP: usize = 12;
+/// Maximum number of embedded golden samples persisted in `parser.yaml` (matches max 64 IR branches).
+pub const MAX_EMBEDDED_GOLDEN_CAP: usize = 64;
+
+/// Recommended embedded golden sample cap for an IR parser with `ir_branch_count` branches:
+/// `max(12, min(ir_branch_count, 64))` so every branch (up to 64) can carry at least one golden.
+pub fn recommended_embedded_golden_cap(ir_branch_count: usize) -> usize {
+    ir_branch_count
+        .min(MAX_EMBEDDED_GOLDEN_CAP)
+        .max(DEFAULT_EMBEDDED_GOLDEN_CAP)
+}
+
+/// Stratify `goldens` round-robin across exercised IR branches so every exercised branch receives
+/// at least one golden before any branch receives a second. Falls back to linear truncation if the
+/// marker build cannot compile.
+fn stratify_goldens_by_ir_branch(
+    ir: &OcsfParserIr,
+    contract: &OcsfContract,
+    mut goldens: Vec<crate::ir::GoldenSample>,
+    cap: usize,
+) -> Vec<crate::ir::GoldenSample> {
+    if goldens.len() <= cap {
+        return goldens;
+    }
+    let Ok(marker_vrl) = compile_ir_to_vrl_with_branch_markers(ir, contract) else {
+        goldens.truncate(cap);
+        return goldens;
+    };
+    let Ok(marker_compiled) = crate::verifier::compile_vrl_safe(&marker_vrl) else {
+        goldens.truncate(cap);
+        return goldens;
+    };
+
+    let mut buckets: BTreeMap<usize, VecDeque<crate::ir::GoldenSample>> = BTreeMap::new();
+    let mut unmarked: VecDeque<crate::ir::GoldenSample> = VecDeque::new();
+    for g in goldens {
+        let branch_idx = crate::verifier::execute_vrl_on_sample(&marker_compiled.program, &g.raw)
+            .ok()
+            .and_then(|out| out.get(BRANCH_MARKER_KEY).and_then(Value::as_u64))
+            .and_then(|b| usize::try_from(b).ok());
+        if let Some(idx) = branch_idx {
+            buckets.entry(idx).or_default().push_back(g);
+        } else {
+            unmarked.push_back(g);
+        }
+    }
+
+    let mut selected = Vec::with_capacity(cap);
+    while selected.len() < cap {
+        let mut progressed = false;
+        for queue in buckets.values_mut() {
+            if selected.len() >= cap {
+                break;
+            }
+            if let Some(sample) = queue.pop_front() {
+                selected.push(sample);
+                progressed = true;
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+    while selected.len() < cap {
+        if let Some(sample) = unmarked.pop_front() {
+            selected.push(sample);
+        } else {
+            break;
+        }
+    }
+    selected
+}
+
 /// Ensure a `parser.yaml` document carries bounded, deterministically sanitized, re-validated
 /// embedded golden samples (deriving them from `external_samples` when `samples:` is empty, and
 /// sanitizing any existing embedded goldens so no raw production PII is persisted) (`P0-09` +
-/// `P1-01`).
+/// `P1-01`). Multi-branch IR parsers stratify golden selection round-robin across exercised
+/// branches so later branches are never dropped by linear truncation.
 pub fn embed_sanitized_golden_samples_in_yaml(
     parser_yaml: &str,
     external_samples: &[String],
@@ -7245,20 +7478,39 @@ pub fn embed_sanitized_golden_samples_in_yaml(
         .map(|p| p.golden_samples)
         .unwrap_or_default();
 
-    let cap = max_goldens.clamp(1, 32);
+    let cap = max_goldens.clamp(1, MAX_EMBEDDED_GOLDEN_CAP);
+    let is_multi_branch_ir = ir_opt
+        .as_ref()
+        .is_some_and(|ir| ir.router.branches.len() > 1);
     // Fast path: if non-empty embedded goldens are already bounded and 100% sanitized (e.g.
-    // freshly emitted by `render_parser_yaml`), return the original YAML verbatim without a
-    // redundant VRL compile — the caller immediately runs full cold-replay 5-Gate verification.
+    // freshly emitted by `render_parser_yaml`) and no extra multi-branch external samples add
+    // unseen sanitized candidates, return the original YAML verbatim without a redundant compile.
     let has_top_level_samples = map
         .get(serde_yaml::Value::String("samples".to_string()))
         .and_then(|v| v.as_sequence())
         .is_some_and(|s| !s.is_empty());
-    if has_top_level_samples
-        && !existing_goldens.is_empty()
-        && existing_goldens.len() <= cap
+    let all_existing_sanitized = !existing_goldens.is_empty()
         && existing_goldens
             .iter()
-            .all(|g| sanitize_golden_sample_raw_for_ir(&g.raw, ir_opt.as_ref()) == g.raw)
+            .all(|g| sanitize_golden_sample_raw_for_ir(&g.raw, ir_opt.as_ref()) == g.raw);
+    let all_external_already_present = if external_samples.is_empty() || !is_multi_branch_ir {
+        true
+    } else if all_existing_sanitized {
+        let existing_raws: BTreeSet<&str> =
+            existing_goldens.iter().map(|g| g.raw.as_str()).collect();
+        external_samples.iter().all(|s| {
+            let trimmed = s.trim();
+            trimmed.is_empty()
+                || existing_raws
+                    .contains(sanitize_golden_sample_raw_for_ir(trimmed, ir_opt.as_ref()).as_str())
+        })
+    } else {
+        false
+    };
+    if has_top_level_samples
+        && all_existing_sanitized
+        && existing_goldens.len() <= cap
+        && all_external_already_present
     {
         return Ok(parser_yaml.to_string());
     }
@@ -7267,9 +7519,9 @@ pub fn embed_sanitized_golden_samples_in_yaml(
     let compiled = crate::verifier::compile_vrl_safe(&parser_vrl)
         .map_err(|e| anyhow::anyhow!("safe VRL compile failed while embedding goldens: {e}"))?;
 
+    let mut seen = BTreeSet::new();
     let mut final_goldens = Vec::new();
     if !existing_goldens.is_empty() {
-        let mut seen = BTreeSet::new();
         for g in &existing_goldens {
             let sanitized_raw = sanitize_golden_sample_raw_for_ir(&g.raw, ir_opt.as_ref());
             if sanitized_raw.trim().is_empty() || !seen.insert(sanitized_raw.clone()) {
@@ -7304,10 +7556,15 @@ pub fn embed_sanitized_golden_samples_in_yaml(
         }
     }
 
-    if final_goldens.is_empty() && !external_samples.is_empty() {
-        let mut seen = BTreeSet::new();
+    // Derive from external samples when no valid embedded goldens existed, OR supplement a
+    // multi-branch IR parser whose embedded goldens may only cover a subset of branches (e.g.
+    // 5-sample preview seeds) so round-robin stratification covers every exercised branch.
+    let collect_external =
+        !external_samples.is_empty() && (final_goldens.is_empty() || is_multi_branch_ir);
+    if collect_external {
+        let candidate_limit = if is_multi_branch_ir { 500 } else { cap };
         for raw in external_samples {
-            if final_goldens.len() >= cap {
+            if final_goldens.len() >= candidate_limit {
                 break;
             }
             let trimmed = raw.trim();
@@ -7348,7 +7605,17 @@ pub fn embed_sanitized_golden_samples_in_yaml(
     if final_goldens.is_empty() {
         bail!("failed to derive any valid sanitized golden samples for cold replay");
     }
-    final_goldens.truncate(cap);
+    if final_goldens.len() > cap {
+        if let Some(ref ir) = ir_opt {
+            if ir.router.branches.len() > 1 {
+                final_goldens = stratify_goldens_by_ir_branch(ir, contract, final_goldens, cap);
+            } else {
+                final_goldens.truncate(cap);
+            }
+        } else {
+            final_goldens.truncate(cap);
+        }
+    }
 
     let yaml_samples: Vec<serde_yaml::Value> = final_goldens
         .iter()
@@ -11744,5 +12011,613 @@ mod tests {
             out_compact.get("unmapped").is_none(),
             "all duplicate siblings removed -> empty proxy & empty unmapped must be compacted away: {out_compact}"
         );
+    }
+
+    fn compile_and_run_in_tz(
+        vrl_src: &str,
+        raw_message: &str,
+        tz_name: &str,
+        ref_timestamp: Option<&str>,
+    ) -> Value {
+        let fns = crate::verifier::safe_vrl_functions();
+        let compiled = vrl::compiler::compile(vrl_src, &fns).unwrap_or_else(|diags| {
+            let formatted = vrl::diagnostic::Formatter::new(vrl_src, diags).to_string();
+            panic!("VRL 0.38 compile failed:\n{formatted}\n--- SOURCE ---\n{vrl_src}");
+        });
+        assert!(
+            compiled.warnings.is_empty(),
+            "VRL 0.38 emitted warnings:\n{}",
+            vrl::diagnostic::Formatter::new(vrl_src, compiled.warnings)
+        );
+        let mut obj = BTreeMap::new();
+        obj.insert(
+            KeyString::from("message"),
+            VrlValue::Bytes(raw_message.as_bytes().to_vec().into()),
+        );
+        if let Some(ts) = ref_timestamp {
+            obj.insert(
+                KeyString::from("timestamp"),
+                VrlValue::Bytes(ts.as_bytes().to_vec().into()),
+            );
+        }
+        let mut target = TargetValue {
+            value: VrlValue::Object(obj),
+            metadata: VrlValue::Object(BTreeMap::new()),
+            secrets: Secrets::default(),
+        };
+        let mut runtime = VrlRuntime::default();
+        let tz = TimeZone::parse(tz_name).expect("valid IANA timezone");
+        runtime
+            .resolve(&mut target, &compiled.program, &tz)
+            .unwrap_or_else(|e| panic!("VRL runtime error: {e}\n--- SOURCE ---\n{vrl_src}"));
+        serde_json::to_value(&target.value).expect("VrlValue -> serde_json::Value")
+    }
+
+    #[test]
+    fn wrap_array_over_string_fields_compiles_without_e104_and_validates() {
+        let contract = OcsfContract::global();
+        let ir = OcsfParserIr {
+            parser_name: "wrap_array_str_test_ocsf".to_string(),
+            source_type: "wrap_array_str_test".to_string(),
+            vendor_name: "Acme".to_string(),
+            product_name: "Detector".to_string(),
+            ocsf_version: "1.10.0".to_string(),
+            framing: FramingSpec {
+                envelope: EnvelopeKind::None,
+                format: DetectedFormat::Json,
+                regex_templates: Vec::new(),
+            },
+            router: RouterSpec {
+                discriminator_path: Some(vec!["kind".to_string()]),
+                branches: vec![
+                    BranchSpec {
+                        name: "detection".to_string(),
+                        match_values: vec!["detection".to_string()],
+                        match_conditions: Vec::new(),
+                        class_uid: 2004,
+                        class_name: "Detection Finding".to_string(),
+                        category_uid: 2,
+                        category_name: "Findings".to_string(),
+                        activity: ActivityRule::Constant {
+                            activity_id: 1,
+                            activity_name: "Create".to_string(),
+                        },
+                        time: Some(TransformOp::ParseTimestamp {
+                            input: Box::new(TransformOp::Path {
+                                segments: vec!["ts".to_string()],
+                            }),
+                            format_hint: None,
+                        }),
+                        status: None,
+                        severity_source: None,
+                        bindings: vec![
+                            FieldBinding {
+                                target_path: "finding_info.uid".to_string(),
+                                transform: TransformOp::Path {
+                                    segments: vec!["id".to_string()],
+                                },
+                                omit_if_empty: true,
+                            },
+                            FieldBinding {
+                                target_path: "finding_info.title".to_string(),
+                                transform: TransformOp::Path {
+                                    segments: vec!["title".to_string()],
+                                },
+                                omit_if_empty: true,
+                            },
+                            // OptString -> WrapArray -> OptStringArray on `finding_info.types` (string[])
+                            FieldBinding {
+                                target_path: "finding_info.types".to_string(),
+                                transform: TransformOp::WrapArray {
+                                    input: Box::new(TransformOp::Lowercase {
+                                        input: Box::new(TransformOp::Path {
+                                            segments: vec!["category".to_string()],
+                                        }),
+                                    }),
+                                },
+                                omit_if_empty: true,
+                            },
+                        ],
+                        explicit_profiles: Vec::new(),
+                    },
+                    BranchSpec {
+                        name: "security".to_string(),
+                        match_values: vec!["security".to_string()],
+                        match_conditions: Vec::new(),
+                        class_uid: 2001,
+                        class_name: "Security Finding".to_string(),
+                        category_uid: 2,
+                        category_name: "Findings".to_string(),
+                        activity: ActivityRule::Constant {
+                            activity_id: 1,
+                            activity_name: "Create".to_string(),
+                        },
+                        time: Some(TransformOp::ParseTimestamp {
+                            input: Box::new(TransformOp::Path {
+                                segments: vec!["ts".to_string()],
+                            }),
+                            format_hint: None,
+                        }),
+                        status: None,
+                        severity_source: None,
+                        bindings: vec![
+                            FieldBinding {
+                                target_path: "finding.uid".to_string(),
+                                transform: TransformOp::Path {
+                                    segments: vec!["id".to_string()],
+                                },
+                                omit_if_empty: true,
+                            },
+                            FieldBinding {
+                                target_path: "finding.title".to_string(),
+                                transform: TransformOp::Path {
+                                    segments: vec!["title".to_string()],
+                                },
+                                omit_if_empty: true,
+                            },
+                            FieldBinding {
+                                target_path: "state_id".to_string(),
+                                transform: TransformOp::Constant {
+                                    value: Value::Number(1.into()),
+                                },
+                                omit_if_empty: true,
+                            },
+                            // String literal -> WrapArray -> OptStringArray on `data_sources` (string[])
+                            FieldBinding {
+                                target_path: "data_sources".to_string(),
+                                transform: TransformOp::WrapArray {
+                                    input: Box::new(TransformOp::Constant {
+                                        value: Value::String("edr_telemetry".to_string()),
+                                    }),
+                                },
+                                omit_if_empty: true,
+                            },
+                            // OptString (ToString) -> WrapArray -> OptStringArray on `finding.types` (string[])
+                            FieldBinding {
+                                target_path: "finding.types".to_string(),
+                                transform: TransformOp::WrapArray {
+                                    input: Box::new(TransformOp::ToString {
+                                        input: Box::new(TransformOp::Path {
+                                            segments: vec!["category".to_string()],
+                                        }),
+                                    }),
+                                },
+                                omit_if_empty: true,
+                            },
+                        ],
+                        explicit_profiles: Vec::new(),
+                    },
+                ],
+            },
+            golden_samples: Vec::new(),
+        };
+
+        let vrl = compile_ir_to_vrl_with_contract(&ir, contract)
+            .expect("compile IR using wrap_array on string arrays");
+        // Must compile through production safe VRL compiler without E104!
+        let safe = crate::verifier::compile_vrl_safe(&vrl)
+            .expect("wrap_array on string fields must compile without E104");
+
+        // 1. Detection Finding (2004): `finding_info.types` populated from OptString WrapArray
+        let det_sample = r#"{"kind":"detection","id":"f-1","ts":"2026-07-15T12:00:00Z","title":"Suspicious PowerShell","category":"Malware"}"#;
+        let out_det = crate::verifier::execute_vrl_on_sample(&safe.program, det_sample)
+            .expect("execute wrap_array VRL on detection finding");
+        assert_eq!(out_det["finding_info"]["types"], serde_json::json!(["malware"]));
+        let val_det = contract.validate_event(&out_det);
+        assert!(
+            val_det.valid && val_det.errors.is_empty(),
+            "OCSF 2004 validation failed: {:?}",
+            val_det.errors
+        );
+
+        // 2. Security Finding (2001): `data_sources` (String literal WrapArray) & `finding.types` (ToString WrapArray)
+        let sec_sample = r#"{"kind":"security","id":"f-2","ts":"2026-07-15T12:00:00Z","title":"Threat Intel Match","category":"C2"}"#;
+        let out_sec = crate::verifier::execute_vrl_on_sample(&safe.program, sec_sample)
+            .expect("execute wrap_array VRL on security finding");
+        assert_eq!(out_sec["data_sources"], serde_json::json!(["edr_telemetry"]));
+        assert_eq!(out_sec["finding"]["types"], serde_json::json!(["C2"]));
+        let val_sec = contract.validate_event(&out_sec);
+        assert!(
+            val_sec.valid && val_sec.errors.is_empty(),
+            "OCSF 2001 validation failed: {:?}",
+            val_sec.errors
+        );
+
+        // 3. Empty/sentinel input is cleanly omitted rather than emitting `["-"]`
+        let empty_cat = r#"{"kind":"detection","id":"f-3","ts":"2026-07-15T12:00:00Z","title":"No Category","category":"-"}"#;
+        let out_empty = compile_and_run(&vrl, empty_cat);
+        assert!(out_empty["finding_info"].get("types").is_none());
+    }
+
+    #[test]
+    fn nested_objects_with_constant_metadata_and_all_constant_subobjects_are_preserved() {
+        let contract = OcsfContract::global();
+
+        // 1. Constant-only `metadata.log_name`
+        let make_ir = |bindings: Vec<FieldBinding>| OcsfParserIr {
+            parser_name: "const_obj_test_ocsf".to_string(),
+            source_type: "const_obj_test".to_string(),
+            vendor_name: "Ubiquiti".to_string(),
+            product_name: "UniFi".to_string(),
+            ocsf_version: "1.10.0".to_string(),
+            framing: FramingSpec {
+                envelope: EnvelopeKind::None,
+                format: DetectedFormat::Json,
+                regex_templates: Vec::new(),
+            },
+            router: RouterSpec {
+                discriminator_path: None,
+                branches: vec![BranchSpec {
+                    name: "http".to_string(),
+                    match_values: Vec::new(),
+                    match_conditions: Vec::new(),
+                    class_uid: 4002,
+                    class_name: "HTTP Activity".to_string(),
+                    category_uid: 4,
+                    category_name: "Network Activity".to_string(),
+                    activity: ActivityRule::Constant {
+                        activity_id: 1,
+                        activity_name: "Connect".to_string(),
+                    },
+                    time: Some(TransformOp::ParseTimestamp {
+                        input: Box::new(TransformOp::Path {
+                            segments: vec!["ts".to_string()],
+                        }),
+                        format_hint: None,
+                    }),
+                    status: None,
+                    severity_source: None,
+                    bindings,
+                    explicit_profiles: Vec::new(),
+                }],
+            },
+            golden_samples: Vec::new(),
+        };
+
+        let sample = r#"{"ts":"2026-07-15T12:00:00Z","src":"192.0.2.10"}"#;
+
+        // Case A: constant-only `metadata.log_name`
+        let ir_const_only = make_ir(vec![
+            FieldBinding {
+                target_path: "src_endpoint.ip".to_string(),
+                transform: TransformOp::Path {
+                    segments: vec!["src".to_string()],
+                },
+                omit_if_empty: true,
+            },
+            FieldBinding {
+                target_path: "metadata.log_name".to_string(),
+                transform: TransformOp::Constant {
+                    value: Value::String("unifi".to_string()),
+                },
+                omit_if_empty: true,
+            },
+        ]);
+        let vrl_a = compile_ir_to_vrl_with_contract(&ir_const_only, contract).unwrap();
+        let out_a = compile_and_run(&vrl_a, sample);
+        assert_eq!(out_a["metadata"]["log_name"], "unifi");
+
+        // Case B: constant `metadata.log_name` alongside absent optional dynamic `metadata.correlation_uid`
+        // AND absent dynamic nested `metadata.product.version`
+        let ir_mixed_meta = make_ir(vec![
+            FieldBinding {
+                target_path: "src_endpoint.ip".to_string(),
+                transform: TransformOp::Path {
+                    segments: vec!["src".to_string()],
+                },
+                omit_if_empty: true,
+            },
+            FieldBinding {
+                target_path: "metadata.log_name".to_string(),
+                transform: TransformOp::Constant {
+                    value: Value::String("unifi".to_string()),
+                },
+                omit_if_empty: true,
+            },
+            FieldBinding {
+                target_path: "metadata.correlation_uid".to_string(),
+                transform: TransformOp::Path {
+                    segments: vec!["missing_corr".to_string()],
+                },
+                omit_if_empty: true,
+            },
+            FieldBinding {
+                target_path: "metadata.product.version".to_string(),
+                transform: TransformOp::Path {
+                    segments: vec!["missing_fw_ver".to_string()],
+                },
+                omit_if_empty: true,
+            },
+        ]);
+        let vrl_b = compile_ir_to_vrl_with_contract(&ir_mixed_meta, contract).unwrap();
+        let out_b = compile_and_run(&vrl_b, sample);
+        assert_eq!(
+            out_b["metadata"]["log_name"], "unifi",
+            "metadata.log_name must not be dropped when optional dynamic metadata.* fields are absent: {out_b}"
+        );
+        assert!(out_b["metadata"].get("correlation_uid").is_none());
+
+        // Case C: all-constant nested sub-object (`http_request.http_method` + `http_request.url.scheme`)
+        // alongside mixed constant+dynamic non-metadata object (`file.type_id` + absent `file.path`, which MUST still prune!)
+        let ir_const_nested = make_ir(vec![
+            FieldBinding {
+                target_path: "src_endpoint.ip".to_string(),
+                transform: TransformOp::Path {
+                    segments: vec!["src".to_string()],
+                },
+                omit_if_empty: true,
+            },
+            FieldBinding {
+                target_path: "http_request.http_method".to_string(),
+                transform: TransformOp::Constant {
+                    value: Value::String("GET".to_string()),
+                },
+                omit_if_empty: true,
+            },
+            FieldBinding {
+                target_path: "http_request.url.scheme".to_string(),
+                transform: TransformOp::Constant {
+                    value: Value::String("https".to_string()),
+                },
+                omit_if_empty: true,
+            },
+            FieldBinding {
+                target_path: "http_request.url.path".to_string(),
+                transform: TransformOp::Constant {
+                    value: Value::String("/health".to_string()),
+                },
+                omit_if_empty: true,
+            },
+            FieldBinding {
+                target_path: "file.type_id".to_string(),
+                transform: TransformOp::Constant {
+                    value: Value::Number(1.into()),
+                },
+                omit_if_empty: true,
+            },
+            FieldBinding {
+                target_path: "file.path".to_string(),
+                transform: TransformOp::Path {
+                    segments: vec!["missing_file".to_string()],
+                },
+                omit_if_empty: true,
+            },
+        ]);
+        let vrl_c = compile_ir_to_vrl_with_contract(&ir_const_nested, contract).unwrap();
+        let out_c = compile_and_run(&vrl_c, sample);
+        assert_eq!(out_c["http_request"]["http_method"], "GET");
+        assert_eq!(out_c["http_request"]["url"]["scheme"], "https");
+        assert_eq!(out_c["http_request"]["url"]["path"], "/health");
+        assert!(
+            out_c.get("file").is_none(),
+            "mixed constant+dynamic non-metadata object must still prune when dynamic field is absent"
+        );
+    }
+
+    #[test]
+    fn zoneless_syslog_and_iso_timestamps_inherit_runtime_timezone() {
+        let contract = OcsfContract::global();
+        let ir = OcsfParserIr {
+            parser_name: "tz_syslog_test_ocsf".to_string(),
+            source_type: "tz_syslog_test".to_string(),
+            vendor_name: "Acme".to_string(),
+            product_name: "Syslog".to_string(),
+            ocsf_version: "1.10.0".to_string(),
+            framing: FramingSpec {
+                envelope: EnvelopeKind::None,
+                format: DetectedFormat::Json,
+                regex_templates: Vec::new(),
+            },
+            router: RouterSpec {
+                discriminator_path: None,
+                branches: vec![BranchSpec {
+                    name: "default".to_string(),
+                    match_values: Vec::new(),
+                    match_conditions: Vec::new(),
+                    class_uid: 4001,
+                    class_name: "Network Activity".to_string(),
+                    category_uid: 4,
+                    category_name: "Network Activity".to_string(),
+                    activity: ActivityRule::Constant {
+                        activity_id: 1,
+                        activity_name: "Open".to_string(),
+                    },
+                    time: Some(TransformOp::ParseTimestamp {
+                        input: Box::new(TransformOp::Path {
+                            segments: vec!["ts".to_string()],
+                        }),
+                        format_hint: None,
+                    }),
+                    status: None,
+                    severity_source: None,
+                    bindings: vec![FieldBinding {
+                        target_path: "src_endpoint.ip".to_string(),
+                        transform: TransformOp::Path {
+                            segments: vec!["src".to_string()],
+                        },
+                        omit_if_empty: true,
+                    }],
+                    explicit_profiles: Vec::new(),
+                }],
+            },
+            golden_samples: Vec::new(),
+        };
+        let vrl = compile_ir_to_vrl_with_contract(&ir, contract).expect("compile tz IR");
+
+        // 1. Zone-less BSD syslog (EDT = UTC-4 in July): shifts by +4 hours under America/New_York
+        let bsd_july = r#"{"ts":"Jul 15 08:00:00","src":"192.0.2.1"}"#;
+        let ref_july = Some("2026-07-15T12:00:00Z");
+        let utc_july = compile_and_run_in_tz(&vrl, bsd_july, "UTC", ref_july);
+        let ny_july = compile_and_run_in_tz(&vrl, bsd_july, "America/New_York", ref_july);
+        assert_eq!(utc_july["time"], 1_784_102_400_000_i64); // 2026-07-15T08:00:00Z
+        assert_eq!(ny_july["time"], 1_784_116_800_000_i64); // 2026-07-15T12:00:00Z
+
+        // 2. Year-boundary rollover under America/New_York:
+        //    `_ref_ts` is 2026-01-01T01:00:00Z (= 2025-12-31 20:00:00 EST);
+        //    BSD syslog "Dec 31 20:00:00" MUST resolve to 2026-01-01T01:00:00Z, NOT 2027!
+        let bsd_nye = r#"{"ts":"Dec 31 20:00:00","src":"192.0.2.1"}"#;
+        let ref_nye = Some("2026-01-01T01:00:00Z");
+        let ny_nye = compile_and_run_in_tz(&vrl, bsd_nye, "America/New_York", ref_nye);
+        assert_eq!(ny_nye["time"], 1_767_229_200_000_i64); // 2026-01-01T01:00:00Z
+
+        // 3. Zone-less ISO timestamp (both space and `T`) inherits America/New_York (+4h in July)
+        for iso in [
+            r#"{"ts":"2026-07-15 08:00:00","src":"192.0.2.1"}"#,
+            r#"{"ts":"2026-07-15T08:00:00","src":"192.0.2.1"}"#,
+        ] {
+            let out_utc = compile_and_run_in_tz(&vrl, iso, "UTC", ref_july);
+            let out_ny = compile_and_run_in_tz(&vrl, iso, "America/New_York", ref_july);
+            assert_eq!(out_utc["time"], 1_784_102_400_000_i64, "UTC failed for {iso}");
+            assert_eq!(out_ny["time"], 1_784_116_800_000_i64, "NY failed for {iso}");
+        }
+
+        // 4. Explicit-offset / explicit-UTC timestamps MUST NEVER shift under America/New_York!
+        for explicit in [
+            r#"{"ts":"2026-07-15T08:00:00Z","src":"192.0.2.1"}"#,
+            r#"{"ts":"2026-07-15 08:00:00Z","src":"192.0.2.1"}"#,
+            r#"{"ts":"2026-07-15 08:00:00 UTC","src":"192.0.2.1"}"#,
+            r#"{"ts":"2026-07-15T10:00:00+02:00","src":"192.0.2.1"}"#,
+        ] {
+            let out_ny = compile_and_run_in_tz(&vrl, explicit, "America/New_York", ref_july);
+            assert_eq!(
+                out_ny["time"], 1_784_102_400_000_i64,
+                "explicit-zone timestamp was shifted under America/New_York: {explicit}"
+            );
+        }
+    }
+
+    #[test]
+    fn compile_with_metrics_and_15_branch_golden_stratification() {
+        let contract = OcsfContract::global();
+        let mut branches = Vec::new();
+        let mut grouped_goldens = Vec::new();
+        let mut grouped_external = Vec::new();
+
+        for idx in 0..15_usize {
+            let event_type = format!("evt_{idx:02}");
+            branches.push(BranchSpec {
+                name: format!("branch_{idx:02}"),
+                match_values: vec![event_type.clone()],
+                match_conditions: Vec::new(),
+                class_uid: 4001,
+                class_name: "Network Activity".to_string(),
+                category_uid: 4,
+                category_name: "Network Activity".to_string(),
+                activity: ActivityRule::Constant {
+                    activity_id: 1,
+                    activity_name: "Open".to_string(),
+                },
+                time: Some(TransformOp::ParseTimestamp {
+                    input: Box::new(TransformOp::Path {
+                        segments: vec!["ts".to_string()],
+                    }),
+                    format_hint: None,
+                }),
+                status: None,
+                severity_source: None,
+                bindings: vec![
+                    FieldBinding {
+                        target_path: "src_endpoint.ip".to_string(),
+                        transform: TransformOp::Path {
+                            segments: vec!["src".to_string()],
+                        },
+                        omit_if_empty: true,
+                    },
+                    FieldBinding {
+                        target_path: "metadata.event_code".to_string(),
+                        transform: TransformOp::Constant {
+                            value: Value::String(event_type.clone()),
+                        },
+                        omit_if_empty: true,
+                    },
+                ],
+                explicit_profiles: Vec::new(),
+            });
+            // 3 goldens per branch grouped sequentially -> 45 total
+            for rep in 0..3_usize {
+                let raw = format!(
+                    r#"{{"type":"{event_type}","ts":"2026-07-15T12:{idx:02}:{rep:02}Z","src":"192.0.2.{}"}}"#,
+                    100 + idx * 3 + rep
+                );
+                grouped_external.push(raw.clone());
+                grouped_goldens.push(GoldenSample {
+                    raw,
+                    expect_class_uid: 4001,
+                    expect_activity_id: Some(1),
+                });
+            }
+        }
+
+        let ir = OcsfParserIr {
+            parser_name: "multi_branch_15_ocsf".to_string(),
+            source_type: "multi_branch_15".to_string(),
+            vendor_name: "Acme".to_string(),
+            product_name: "MultiBranch".to_string(),
+            ocsf_version: "1.10.0".to_string(),
+            framing: FramingSpec {
+                envelope: EnvelopeKind::None,
+                format: DetectedFormat::Json,
+                regex_templates: Vec::new(),
+            },
+            router: RouterSpec {
+                discriminator_path: Some(vec!["type".to_string()]),
+                branches,
+            },
+            golden_samples: grouped_goldens,
+        };
+
+        // 1. Metrics telemetry (#4c)
+        let metrics = compile_ir_to_vrl_with_metrics(&ir, contract).expect("compile with metrics");
+        assert_eq!(metrics.vrl_bytes, metrics.vrl.len());
+        assert_eq!(metrics.vrl_byte_limit, crate::verifier::MAX_SAFE_VRL_SOURCE_BYTES);
+        assert!(metrics.framing_vrl_bytes > 0);
+        assert_eq!(metrics.branch_vrl_bytes.len(), 15);
+        for (idx, b) in metrics.branch_vrl_bytes.iter().enumerate() {
+            assert_eq!(b.name, format!("branch_{idx:02}"));
+            assert_eq!(b.class_uid, 4001);
+            assert!(b.bytes > 0);
+        }
+
+        // 2. Round-robin stratification (#3b) from 45 embedded grouped goldens with cap = 15
+        let yaml_with_45 = render_parser_yaml(&ir, &metrics.vrl).expect("render yaml");
+        let cap = recommended_embedded_golden_cap(ir.router.branches.len());
+        assert_eq!(cap, 15);
+        let embedded_yaml =
+            embed_sanitized_golden_samples_in_yaml(&yaml_with_45, &[], cap).expect("embed stratified");
+        let parsed_embedded = crate::cegis::parse_parser_yaml(&embedded_yaml).expect("parse yaml");
+        assert_eq!(parsed_embedded.golden_samples.len(), 15);
+
+        // Verify ALL 15 branches are exercised by the 15 retained goldens!
+        let marker_vrl = compile_ir_to_vrl_with_branch_markers(&ir, contract).unwrap();
+        let marker_compiled = crate::verifier::compile_vrl_safe(&marker_vrl).unwrap();
+        let mut hit_branches = BTreeSet::new();
+        for g in &parsed_embedded.golden_samples {
+            let out =
+                crate::verifier::execute_vrl_on_sample(&marker_compiled.program, &g.raw).unwrap();
+            let b = out[BRANCH_MARKER_KEY].as_u64().expect("branch marker") as usize;
+            hit_branches.insert(b);
+        }
+        assert_eq!(
+            hit_branches.len(),
+            15,
+            "round-robin stratification must cover all 15 branches, hit={hit_branches:?}"
+        );
+
+        // 3. Also verify deriving from 45 external samples when YAML has no embedded samples
+        let mut ir_no_goldens = ir.clone();
+        ir_no_goldens.golden_samples.clear();
+        let yaml_empty = render_parser_yaml(&ir_no_goldens, &metrics.vrl).unwrap();
+        let embedded_from_ext =
+            embed_sanitized_golden_samples_in_yaml(&yaml_empty, &grouped_external, cap)
+                .expect("embed from external");
+        let parsed_ext = crate::cegis::parse_parser_yaml(&embedded_from_ext).unwrap();
+        assert_eq!(parsed_ext.golden_samples.len(), 15);
+        let mut hit_ext = BTreeSet::new();
+        for g in &parsed_ext.golden_samples {
+            let out =
+                crate::verifier::execute_vrl_on_sample(&marker_compiled.program, &g.raw).unwrap();
+            hit_ext.insert(out[BRANCH_MARKER_KEY].as_u64().unwrap() as usize);
+        }
+        assert_eq!(hit_ext.len(), 15);
     }
 }

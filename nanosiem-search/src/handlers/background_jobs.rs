@@ -153,6 +153,15 @@ pub(crate) async fn submit_job(
             )
             .await;
     }
+    if crate::nano_ocsf::adapter::is_deviations_dataset_request(
+        &sanitized_request.query,
+        sanitized_request.dataset.as_deref(),
+    ) {
+        return Err(SearchError::QueryError(
+            "dataset=deviations is only supported on nano/spool storage (not ClickHouse)"
+                .to_string(),
+        ));
+    }
     state
         .background_jobs
         .submit(&sanitized_request, auth.claims.sub, scope, origin)

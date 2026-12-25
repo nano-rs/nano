@@ -300,8 +300,8 @@ fn next_tmp_suffix() -> String {
 /// Compact 64-register 6-bit HyperLogLog sketch (`64 * 6 = 384 bits = 48 bytes`), matching
 /// `crate::ingest::enrich::Hll64` bit-for-bit so spilled HLL sketches merge identically.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct CompactHll64 {
-    regs: [u8; 48],
+pub(crate) struct CompactHll64 {
+    pub(crate) regs: [u8; 48],
 }
 
 impl Default for CompactHll64 {
@@ -311,16 +311,16 @@ impl Default for CompactHll64 {
 }
 
 impl CompactHll64 {
-    const REGISTER_COUNT: usize = 64;
+    pub(crate) const REGISTER_COUNT: usize = 64;
     const ALPHA_64: f64 = 0.709;
 
     #[inline]
-    fn from_regs(regs: [u8; 48]) -> Self {
+    pub(crate) fn from_regs(regs: [u8; 48]) -> Self {
         Self { regs }
     }
 
     #[inline]
-    fn get_register(&self, idx: usize) -> u8 {
+    pub(crate) fn get_register(&self, idx: usize) -> u8 {
         debug_assert!(idx < Self::REGISTER_COUNT);
         let bit = idx * 6;
         let byte = bit >> 3;
@@ -335,7 +335,7 @@ impl CompactHll64 {
     }
 
     #[inline]
-    fn set_register(&mut self, idx: usize, val: u8) {
+    pub(crate) fn set_register(&mut self, idx: usize, val: u8) {
         debug_assert!(idx < Self::REGISTER_COUNT);
         let v = (val & 0x3F) as u16;
         let bit = idx * 6;
@@ -356,7 +356,7 @@ impl CompactHll64 {
     }
 
     #[inline]
-    fn insert(&mut self, host_hash: u64) {
+    pub(crate) fn insert(&mut self, host_hash: u64) {
         let h = splitmix64(host_hash);
         let idx = (h >> 58) as usize;
         let rem = h & ((1u64 << 58) - 1);
@@ -366,7 +366,7 @@ impl CompactHll64 {
         }
     }
 
-    fn estimate(&self) -> u32 {
+    pub(crate) fn estimate(&self) -> u32 {
         let m = Self::REGISTER_COUNT as f64;
         let mut sum = 0.0f64;
         let mut zeros = 0u32;
@@ -384,7 +384,7 @@ impl CompactHll64 {
         est.round().max(1.0) as u32
     }
 
-    fn merge(&mut self, other: &Self) {
+    pub(crate) fn merge(&mut self, other: &Self) {
         for i in 0..Self::REGISTER_COUNT {
             let a = self.get_register(i);
             let b = other.get_register(i);
@@ -395,7 +395,7 @@ impl CompactHll64 {
     }
 
     #[inline]
-    fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.regs.iter().all(|&b| b == 0)
     }
 }

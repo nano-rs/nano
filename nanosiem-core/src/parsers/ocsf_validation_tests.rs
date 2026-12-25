@@ -48,7 +48,11 @@ fn dns_activity_requires_an_endpoint_and_accepts_the_observing_host() {
     let missing_endpoint = validate_ocsf_event(&event);
     assert!(missing_endpoint.errors.iter().any(|error| {
         error.code == "constraint_failed"
-            && error.message == "at least one of [dst_endpoint, src_endpoint] is required"
+            && error
+                .message
+                .starts_with("at least one of [dst_endpoint, src_endpoint] is required")
+            && error.message.contains(OCSF_VALIDATOR_NAME)
+            && error.message.contains("ocsf=1.9.0")
     }));
 
     event["src_endpoint"] = serde_json::json!({"hostname": "host.example"});
@@ -182,7 +186,9 @@ fn dotted_at_least_one_fails_when_every_nested_member_is_absent() {
     assert!(missing.errors.iter().any(|error| {
         error.code == "constraint_failed"
             && error.attribute_path.is_empty()
-            && error.message == PATCH_STATE_CONSTRAINT
+            && error.message.starts_with(PATCH_STATE_CONSTRAINT)
+            && error.message.contains(OCSF_VALIDATOR_NAME)
+            && error.message.contains("ocsf=1.9.0")
     }));
 
     // A null leaf is present, the `contains_key` rule constraints have
@@ -197,7 +203,7 @@ fn dotted_at_least_one_fails_when_every_nested_member_is_absent() {
     assert!(null_parent
         .errors
         .iter()
-        .any(|error| error.message == PATCH_STATE_CONSTRAINT));
+        .any(|error| error.message.starts_with(PATCH_STATE_CONSTRAINT)));
 
     // Any one member satisfies the constraint.
     event["device"]["os"] = serde_json::json!({"name": "Ubuntu", "type_id": 200, "sp_ver": 3});
@@ -362,4 +368,48 @@ fn recursive_objects_are_bounded() {
         .errors
         .iter()
         .any(|e| e.code == "attribute_nesting_too_deep"));
+}
+
+#[test]
+fn default_version_matches_forge_1_10_0_and_diagnostics_surface_validator_and_version() {
+    assert_eq!(
+        ocsf_validation_version(),
+        "1.10.0",
+        "nanosiem-core offline OCSF validator default must stay in parity with ocsf-forge (1.10.0)"
+    );
+
+    // Event declaring 1.9.0 -> diagnostics surface validator name and exact contract 1.9.0
+    let mut ev_19 = base_http();
+    ev_19["bogus_field"] = Value::Bool(true);
+    let res_19 = validate_ocsf_event(&ev_19);
+    assert!(!res_19.valid);
+    assert_eq!(res_19.schema_version, "1.9.0");
+    let err_19 = res_19
+        .errors
+        .iter()
+        .find(|e| e.attribute_path == "bogus_field")
+        .expect("bogus_field diagnostic");
+    assert!(
+        err_19.message.contains(OCSF_VALIDATOR_NAME) && err_19.message.contains("ocsf=1.9.0"),
+        "expected validator & contract version in diagnostic: {}",
+        err_19.message
+    );
+
+    // Event omitting metadata.version -> checked against default 1.10.0 and surfaces 1.10.0
+    let mut ev_110 = base_http();
+    ev_110["metadata"].as_object_mut().unwrap().remove("version");
+    ev_110["bogus_field"] = Value::Bool(true);
+    let res_110 = validate_ocsf_event(&ev_110);
+    assert!(!res_110.valid);
+    assert_eq!(res_110.schema_version, "1.10.0");
+    let err_110 = res_110
+        .errors
+        .iter()
+        .find(|e| e.attribute_path == "bogus_field")
+        .expect("bogus_field diagnostic");
+    assert!(
+        err_110.message.contains(OCSF_VALIDATOR_NAME) && err_110.message.contains("ocsf=1.10.0"),
+        "expected validator & contract version 1.10.0 in diagnostic: {}",
+        err_110.message
+    );
 }

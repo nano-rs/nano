@@ -30,8 +30,11 @@ import { LoadingIcon } from '@/components/icons/LoadingIcon';
 import { VrlLine } from '@/components/editor/VrlHighlight';
 import { useVrlHighlight } from '@/components/editor/use-vrl-highlight';
 import { Button } from '@/components/ui/button';
+import { Checkbox } from '@/components/ui/checkbox';
+import { CodeBlock } from '@/components/ui/code-block';
 import { Input } from '@/components/ui/input';
 import { Term } from '@/components/ui/term';
+import { detectCodeLanguage } from '@/lib/code-highlight';
 import { api } from '@/lib/api';
 import type {
   ForgeBranchSpec,
@@ -422,7 +425,7 @@ export function buildStarterIr({
   const firstCluster = profile?.profile.sub_clusters?.[0];
   const topCandidate = firstCluster?.candidate_classes?.[0];
 
-  let classUid = topCandidate?.class_uid && topCandidate.class_uid > 0 ? topCandidate.class_uid : 3002;
+  const classUid = topCandidate?.class_uid && topCandidate.class_uid > 0 ? topCandidate.class_uid : 3002;
   let className = topCandidate?.class_name || 'Authentication';
   let categoryUid = classUid === 4001 || classUid === 4002 || classUid === 4003 ? 4 : 3;
   let categoryName = categoryUid === 4 ? 'Network Activity' : 'Identity & Access Management';
@@ -927,12 +930,11 @@ export function EasyModeParserEditor({
             className="inline-flex items-center gap-1.5 cursor-pointer select-none font-mono text-[10.5px] text-muted-foreground hover:text-foreground"
             title="Automatically derive OCSF enum labels and profiles, cast scalar types, and move leftover fields into unmapped after VRL executes."
           >
-            <input
+            <Checkbox
               id={`${idPrefix}-auto-normalize`}
-              type="checkbox"
               checked={autoNormalize}
-              onChange={(e) => onAutoNormalizeChange(e.target.checked)}
-              className="h-3.5 w-3.5 rounded border-border accent-primary cursor-pointer"
+              onCheckedChange={(checked) => onAutoNormalizeChange(checked === true)}
+              className="h-3.5 w-3.5"
               data-testid="easy-mode-auto-normalize"
             />
             <span>Auto-normalize</span>
@@ -1424,17 +1426,16 @@ export function EasyModeParserEditor({
                             </div>
                           </td>
                           <td className="py-1 px-2 text-center">
-                            <input
-                              type="checkbox"
+                            <Checkbox
                               aria-label={`Omit if empty row ${idx + 1}`}
                               checked={binding.omit_if_empty !== false}
-                              onChange={(e) =>
+                              onCheckedChange={(checked) =>
                                 handleUpdateBinding(idx, (b) => ({
                                   ...b,
-                                  omit_if_empty: e.target.checked,
+                                  omit_if_empty: checked === true,
                                 }))
                               }
-                              className="h-3.5 w-3.5 rounded border-border accent-primary cursor-pointer"
+                              className="h-3.5 w-3.5"
                             />
                           </td>
                           <td className="py-1 px-2 text-right">
@@ -1573,9 +1574,12 @@ export function EasyModeParserEditor({
                 className="w-full rounded-md border border-border bg-background px-2.5 py-2 font-mono text-[11px] text-foreground focus:outline-none focus:border-primary"
               />
             ) : (
-              <pre className="rounded border border-border bg-background p-2 font-mono text-[10.5px] text-muted-foreground overflow-x-auto max-h-48 whitespace-pre-wrap">
-                {parserYaml || 'Compile to render parser.yaml...'}
-              </pre>
+              <CodeBlock
+                language={parserYaml ? 'yaml' : 'text'}
+                code={parserYaml || 'Compile to render parser.yaml...'}
+                copyable={Boolean(parserYaml)}
+                maxHeightClassName="max-h-48"
+              />
             )}
           </div>
         </div>
@@ -1703,9 +1707,13 @@ export function EasyModeParserEditor({
                   <div className="px-2 py-1 border-b border-border bg-card/50 font-mono text-[10px] uppercase tracking-wider text-muted-foreground">
                     Raw sample
                   </div>
-                  <pre className="p-2 font-mono text-[10.5px] text-muted-foreground overflow-auto max-h-56 whitespace-pre-wrap break-all">
-                    {activePreview.raw}
-                  </pre>
+                  <CodeBlock
+                    language={detectCodeLanguage(activePreview.raw)}
+                    code={activePreview.raw}
+                    copyable
+                    borderless
+                    maxHeightClassName="max-h-56"
+                  />
                 </div>
                 <div className="rounded border border-border bg-background overflow-hidden">
                   <div className="px-2 py-1 border-b border-border bg-card/50 font-mono text-[10px] uppercase tracking-wider text-muted-foreground">
@@ -1716,12 +1724,14 @@ export function EasyModeParserEditor({
                       {activePreview.error}
                     </pre>
                   ) : (
-                    <pre
-                      className="p-2 font-mono text-[10.5px] text-foreground overflow-auto max-h-56 whitespace-pre-wrap"
+                    <CodeBlock
+                      language="json"
+                      value={activePreview.ocsf}
+                      copyable
+                      borderless
+                      maxHeightClassName="max-h-56"
                       data-testid="easy-mode-preview-ocsf"
-                    >
-                      {JSON.stringify(activePreview.ocsf, null, 2)}
-                    </pre>
+                    />
                   )}
                 </div>
               </div>

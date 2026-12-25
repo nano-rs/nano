@@ -35,6 +35,7 @@ pub const DOMAIN_FORGED_PARSERS: &str = "forged_parsers";
 pub const DOMAIN_VECTOR_MTLS: &str = "vector_mtls";
 pub const DOMAIN_RETENTION: &str = "retention";
 pub const DOMAIN_GDPR: &str = "gdpr";
+pub const DOMAIN_BASELINE_DEFINITIONS: &str = "baseline_definitions";
 
 /// Heartbeat liveness window (seconds) for considering a `nanostore_ingest_nodes` row active.
 /// Ingest pods heartbeat every 10s, so 35s tolerates 3 missed ticks without premature eviction.

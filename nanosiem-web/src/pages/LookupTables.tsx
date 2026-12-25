@@ -36,6 +36,7 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
 import { ConfirmDialog } from '@/components/ui/confirm-dialog';
+import { MetaRow, PageHeader } from '@/components/ui/page-header';
 
 type Scope = 'all' | 'used' | 'unused' | 'mine';
 type SortKey = 'updated' | 'name' | 'rows' | 'used';
@@ -276,41 +277,49 @@ export function LookupTables() {
       style={{ containerType: 'inline-size' }}
     >
       {/* Header — global TopBar (AppBreadcrumbs) renders the breadcrumb */}
-      <div className="shrink-0 px-6 pt-6 pb-3 flex items-end gap-3 flex-wrap">
-        <div className="min-w-0">
-          <h1 className="text-[20px] font-semibold tracking-[-0.015em] text-foreground">
-            <Term id="lookup-table">Lookup tables</Term>
-          </h1>
-          <p className="text-[11.5px] text-muted-foreground mt-0.5">
-            <span className="font-mono tabular-nums">{all.length.toLocaleString()}</span>{' '}
-            table{all.length === 1 ? '' : 's'}
-            {' · '}
-            <span className="font-mono tabular-nums">{totalRows.toLocaleString()}</span>{' '}
-            row{totalRows === 1 ? '' : 's'} total
-          </p>
-        </div>
-        <span className="flex-1" />
-        <div className="relative w-[240px]">
-          <Search className="w-3 h-3 absolute left-2.5 top-1/2 -translate-y-1/2 text-muted-foreground" strokeWidth={2} />
-          <input
-            type="search"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            placeholder="search tables…"
-            className="h-[30px] w-full pl-7 pr-2 rounded-md border border-border bg-card text-[12px] text-foreground placeholder:text-muted-foreground/60 outline-none focus:border-primary/50 font-mono"
+      <PageHeader
+        className="shrink-0 px-6 pt-6 pb-3"
+        title={<Term id="lookup-table">Lookup tables</Term>}
+        description="Manage reference datasets used to enrich events and match assets in nPL queries and rules."
+        meta={
+          <MetaRow
+            items={[
+              <span key="tables">
+                <span className="font-mono tabular-nums text-foreground">{all.length.toLocaleString()}</span>{' '}
+                table{all.length === 1 ? '' : 's'}
+              </span>,
+              <span key="rows">
+                <span className="font-mono tabular-nums text-foreground">{totalRows.toLocaleString()}</span>{' '}
+                row{totalRows === 1 ? '' : 's'} total
+              </span>,
+            ]}
           />
-        </div>
-        {canCreate && (
-          <button
-            type="button"
-            onClick={() => navigate('/rules/lookup-tables/new')}
-            className="h-[30px] px-3 rounded-md bg-primary text-[var(--brand-ink)] hover:bg-primary/90 flex items-center gap-1.5 text-[12px] font-semibold"
-          >
-            <Plus className="w-[13px] h-[13px]" strokeWidth={2} />
-            New lookup table
-          </button>
-        )}
-      </div>
+        }
+        actions={
+          <>
+            <div className="relative w-[240px]">
+              <Search className="w-3 h-3 absolute left-2.5 top-1/2 -translate-y-1/2 text-muted-foreground" strokeWidth={2} />
+              <input
+                type="search"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                placeholder="search tables…"
+                className="h-[30px] w-full pl-7 pr-2 rounded-md border border-border bg-card text-[12px] text-foreground placeholder:text-muted-foreground/60 outline-none focus:border-primary/50 font-mono"
+              />
+            </div>
+            {canCreate && (
+              <button
+                type="button"
+                onClick={() => navigate('/rules/lookup-tables/new')}
+                className="h-[30px] px-3 rounded-md bg-primary text-[var(--brand-ink)] hover:bg-primary/90 flex items-center gap-1.5 text-[12px] font-semibold"
+              >
+                <Plus className="w-[13px] h-[13px]" strokeWidth={2} />
+                New lookup table
+              </button>
+            )}
+          </>
+        }
+      />
 
       {/* Toolbar — scope filters + sort */}
       <div className="shrink-0 px-6 pb-3 flex items-center gap-2 flex-wrap">

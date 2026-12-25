@@ -283,6 +283,7 @@ impl AppState {
                 Arc::clone(nano_ocsf),
                 signal_processor,
             ));
+            self.spawn_nano_baseline_definitions_sync();
             tracing::info!(
                 node_id = %self.node_id,
                 "Stateless nanostore distributed Tier-1 detection scheduler started (SKIP LOCKED, zero ClickHouse)"
@@ -341,6 +342,11 @@ impl AppState {
             .start(self.shutdown_token()),
         );
         tracing::info!("Security audit outbox drainer started (all nodes, 10s tick)");
+
+        // v2.7.3-rc.5 (P1-3): deliver cross-domain risk signals (baselines + hunts)
+        // durably from `risk_signal_outbox` across all replicas via SKIP LOCKED.
+        handles.push(crate::state::risk_signals::start_risk_signal_outbox_drainer(self));
+        tracing::info!("Risk signal outbox drainer started (all nodes, 15s tick)");
 
         // --- Distributed scheduled jobs ---
         // These are inputlookup ingestion jobs that fetch remote feed URLs over
@@ -637,6 +643,141 @@ impl AppState {
                     error = %err,
                     "Best-effort Tier-0 real-time rule hot-swap after mutation deferred to sync loop"
                 );
+            }
+        });
+    }
+
+    /// Synchronously build the authoritative dynamic baseline definitions snapshot from
+    /// PostgreSQL, publish it to `nanostore_control_state` under `DOMAIN_BASELINE_DEFINITIONS`,
+    /// and fan out `PUT {endpoint}/internal/baseline/definitions` (with `X-Nano-Internal-Token`)
+    /// to every active `nano-spool` ingest endpoint.
+    ///
+    /// Returns `Ok((pushed_endpoints, push_errors))` on completion (even when individual ingest
+    /// endpoints are unreachable in dev/partial outages, surfacing warnings in `push_errors`).
+    pub(crate) async fn sync_nano_baseline_definitions_now(
+        &self,
+    ) -> Result<(usize, Vec<String>), String> {
+        if self.nano_ocsf.is_none() {
+            return Ok((0, Vec::new()));
+        }
+        let target_rev = self.baseline_definitions_sync.bump_requested_revision();
+        self.sync_nano_baseline_definitions_for_rev(target_rev).await
+    }
+
+    async fn sync_nano_baseline_definitions_for_rev(
+        &self,
+        target_rev: u64,
+    ) -> Result<(usize, Vec<String>), String> {
+        if self.nano_ocsf.is_none() {
+            return Ok((0, Vec::new()));
+        }
+        let internal_token = crate::handlers::parsers_forge::resolve_internal_control_token();
+        let pool = self.pool.clone();
+        let coordinator = Arc::clone(&self.baseline_definitions_sync);
+        coordinator
+            .sync_to_revision(target_rev, move |fallback_wire_rev| async move {
+                let repo =
+                    nanosiem_core::behavior::BaselineDefinitionRepository::new(pool.clone());
+                let mut payload = repo
+                    .build_spool_push_payload(0)
+                    .await
+                    .map_err(|e| format!("failed to build baseline definitions payload: {e}"))?;
+                // P1-20: Enforce strict 12 MiB total push payload cap before publishing to PG or
+                // fanning out to nano-spool so oversized snapshots fail loudly instead of 413ing.
+                if let Err(err) =
+                    nanosiem_core::behavior::definitions::validate_spool_push_payload_size(&payload)
+                {
+                    tracing::error!(
+                        error = %err,
+                        "Baseline definitions push payload exceeded maximum allowed size"
+                    );
+                    return Err(err);
+                }
+                // P1-19: Use the globally monotonic Postgres `version` from
+                // `nanostore_control_state` as `payload.revision` so ALL API replicas emit
+                // strictly ordered revisions instead of an in-process `AtomicU64`.
+                match publish_baseline_definitions_control_state(&pool, &payload).await {
+                    Ok(Some(pg_version)) => {
+                        payload.revision = pg_version;
+                    }
+                    Ok(None) => {
+                        // N-1 rolling upgrade before `nanostore_control_state` exists: fall back
+                        // to local wire revision.
+                        payload.revision = fallback_wire_rev;
+                    }
+                    Err(err) => {
+                        tracing::error!(
+                            error = %err,
+                            "Failed publishing baseline_definitions to nanostore_control_state"
+                        );
+                        return Err(format!(
+                            "failed publishing baseline_definitions to nanostore_control_state: {err}"
+                        ));
+                    }
+                }
+                let endpoints =
+                    crate::handlers::parsers_forge::resolve_forge_ingest_base_urls_dynamic(&pool)
+                        .await;
+                if endpoints.is_empty() {
+                    return Ok((0, Vec::new()));
+                }
+                let client = build_internal_tier0_http_client()
+                    .map_err(|e| format!("failed to build baseline definitions HTTP client: {e}"))?;
+                let outcomes = fanout_baseline_definitions_sync(
+                    &client,
+                    &endpoints,
+                    &payload,
+                    internal_token.as_deref(),
+                )
+                .await;
+                let mut pushed = 0usize;
+                let mut errors = Vec::new();
+                for (endpoint, res) in outcomes {
+                    match res {
+                        Ok(()) => pushed += 1,
+                        Err(err) => errors.push(format!("{endpoint}: {err}")),
+                    }
+                }
+                Ok((pushed, errors))
+            })
+            .await
+    }
+
+    /// Best-effort, non-blocking fan-out push of dynamic baseline definitions to
+    /// `nanostore_control_state` and all active `nano-spool` ingest replicas.
+    pub(crate) fn spawn_nano_baseline_definitions_sync(&self) {
+        if self.nano_ocsf.is_none() {
+            return;
+        }
+        let state = self.clone();
+        // Bump requested revision synchronously on the caller thread BEFORE spawning so any
+        // concurrent sync observes this newer revision when it acquires the coordinator mutex.
+        let target_rev = state.baseline_definitions_sync.bump_requested_revision();
+        tokio::spawn(async move {
+            match state
+                .sync_nano_baseline_definitions_for_rev(target_rev)
+                .await
+            {
+                Ok((pushed, errors)) if !errors.is_empty() => {
+                    tracing::warn!(
+                        pushed_endpoints = pushed,
+                        error_count = errors.len(),
+                        errors = %errors.join("; "),
+                        "Best-effort baseline definitions sync completed with endpoint push warnings"
+                    );
+                }
+                Ok((pushed, _)) => {
+                    tracing::debug!(
+                        pushed_endpoints = pushed,
+                        "Pushed dynamic baseline definitions to nano-spool"
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "Best-effort baseline definitions sync failed"
+                    );
+                }
             }
         });
     }
@@ -1241,9 +1382,21 @@ impl AppState {
                                     ));
                                 }
                                 Ok((resolved_query, resolved_dataset)) => {
-                                    let effective_dataset = Dataset::from_selector(
-                                        resolved_dataset.as_deref().unwrap_or("logs"),
-                                    );
+                                    let effective_dataset = match Dataset::parse_optional(
+                                        resolved_dataset.as_deref(),
+                                    ) {
+                                        Ok(ds) => ds,
+                                        Err(err) => {
+                                            invalid_rules.push((
+                                                rule,
+                                                window_end,
+                                                Err(err.to_string()),
+                                                None,
+                                                None,
+                                            ));
+                                            continue;
+                                        }
+                                    };
                                     if effective_dataset == Dataset::Risk
                                         && parse_query(&resolved_query)
                                             .is_ok_and(|parsed| contains_risk_command(&parsed))
@@ -7176,6 +7329,245 @@ impl Tier0RulesSyncCoordinator {
     }
 }
 
+/// Serializes dynamic baseline definitions pushes (`PUT /internal/baseline/definitions`)
+/// behind an async mutex and monotonic requested/synced revisions, with a wall-clock-seeded
+/// monotonic wire revision so `nano-spool` never rejects updates across API restarts.
+#[derive(Default)]
+pub(crate) struct BaselineDefinitionsSyncCoordinator {
+    sync_lock: tokio::sync::Mutex<()>,
+    requested_rev: std::sync::atomic::AtomicU64,
+    synced_rev: std::sync::atomic::AtomicU64,
+    wire_rev: std::sync::atomic::AtomicU64,
+}
+
+impl BaselineDefinitionsSyncCoordinator {
+    pub(crate) fn bump_requested_revision(&self) -> u64 {
+        self.requested_rev
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            + 1
+    }
+
+    #[cfg(test)]
+    pub(crate) fn synced_revision(&self) -> u64 {
+        self.synced_rev.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn next_wire_revision(&self) -> u64 {
+        use std::sync::atomic::Ordering;
+        let now_ms = chrono::Utc::now().timestamp_millis().max(1) as u64;
+        loop {
+            let prev = self.wire_rev.load(Ordering::Acquire);
+            let next = now_ms.max(prev.saturating_add(1));
+            if self
+                .wire_rev
+                .compare_exchange(prev, next, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return next;
+            }
+        }
+    }
+
+    /// Execute `sync_fn` under `sync_lock` if `synced_rev < target_rev`. Allocates a strictly
+    /// monotonic wire revision AFTER acquiring `sync_lock` so concurrent tasks can never emit
+    /// out-of-order wire revisions, and advances `synced_rev` ONLY when every endpoint
+    /// succeeded (`push_errors.is_empty()`).
+    pub(crate) async fn sync_to_revision<F, Fut>(
+        &self,
+        target_rev: u64,
+        sync_fn: F,
+    ) -> Result<(usize, Vec<String>), String>
+    where
+        F: FnOnce(u64) -> Fut,
+        Fut: std::future::Future<Output = Result<(usize, Vec<String>), String>>,
+    {
+        use std::sync::atomic::Ordering;
+
+        let _guard = self.sync_lock.lock().await;
+        if self.synced_rev.load(Ordering::Acquire) >= target_rev {
+            return Ok((0, Vec::new()));
+        }
+        let snap_rev = self.requested_rev.load(Ordering::Acquire).max(target_rev);
+        let wire_rev = self.next_wire_revision();
+        let (pushed, errors) = sync_fn(wire_rev).await?;
+        if errors.is_empty() {
+            self.synced_rev.fetch_max(snap_rev, Ordering::AcqRel);
+        }
+        Ok((pushed, errors))
+    }
+}
+
+/// Atomically publish `baseline_definitions` to `nanostore_control_state` and return the
+/// globally monotonic PostgreSQL `version` so ALL API replicas emit strictly ordered wire
+/// revisions to `nano-spool` (eliminating cross-replica `AtomicU64` / clock-skew drift).
+///
+/// Compares `(payload_json - 'revision')` for change detection and stamps `"revision": version`
+/// inside the persisted JSONB via `jsonb_set`, so both PG control-plane sync and HTTP push carry
+/// the exact same monotonic revision without redundant `NOTIFY` storms.
+pub(crate) async fn publish_baseline_definitions_control_state(
+    pool: &sqlx::PgPool,
+    payload: &nanosiem_core::behavior::SpoolBaselineDefinitionsPayload,
+) -> Result<Option<u64>, sqlx::Error> {
+    use nanosiem_core::nanostore_control_plane::{
+        is_undefined_table_error, CONTROL_PLANE_NOTIFY_CHANNEL, DOMAIN_BASELINE_DEFINITIONS,
+    };
+    use sqlx::Row;
+
+    let mut cp_payload = serde_json::to_value(payload).map_err(|e| {
+        sqlx::Error::Protocol(format!("serialize baseline_definitions control state: {e}"))
+    })?;
+    if let Some(obj) = cp_payload.as_object_mut() {
+        obj.insert("revision".to_string(), serde_json::json!(0));
+    }
+
+    let mut conn = pool.acquire().await?;
+    let changed_row = match sqlx::query(
+        "INSERT INTO nanostore_control_state (domain, version, payload_json, updated_at)
+         VALUES ($1, 1, jsonb_set($2::jsonb, '{revision}', to_jsonb(1::bigint), true), NOW())
+         ON CONFLICT (domain) DO UPDATE
+            SET version = nanostore_control_state.version + 1,
+                payload_json = jsonb_set(
+                    EXCLUDED.payload_json,
+                    '{revision}',
+                    to_jsonb(nanostore_control_state.version + 1),
+                    true
+                ),
+                updated_at = NOW()
+          WHERE (nanostore_control_state.payload_json - 'revision')
+                IS DISTINCT FROM (EXCLUDED.payload_json - 'revision')
+         RETURNING version",
+    )
+    .bind(DOMAIN_BASELINE_DEFINITIONS)
+    .bind(&cp_payload)
+    .fetch_optional(&mut *conn)
+    .await
+    {
+        Ok(r) => r,
+        Err(err) if is_undefined_table_error(&err) => {
+            tracing::warn!(
+                domain = DOMAIN_BASELINE_DEFINITIONS,
+                "nanostore_control_state table not yet present (N-1 upgrade); using fallback wire revision"
+            );
+            return Ok(None);
+        }
+        Err(err) => return Err(err),
+    };
+
+    if let Some(row) = changed_row {
+        let version: i64 = row.try_get("version")?;
+        let notify_payload = format!("{DOMAIN_BASELINE_DEFINITIONS}:{version}");
+        if let Err(err) = sqlx::query("SELECT pg_notify($1, $2)")
+            .bind(CONTROL_PLANE_NOTIFY_CHANNEL)
+            .bind(&notify_payload)
+            .execute(&mut *conn)
+            .await
+        {
+            tracing::warn!(
+                domain = DOMAIN_BASELINE_DEFINITIONS,
+                version,
+                error = %err,
+                "best-effort pg_notify for baseline_definitions failed (5s poll fallback will converge)"
+            );
+        }
+        return Ok(u64::try_from(version).ok().filter(|&v| v > 0));
+    }
+
+    let existing: Option<i64> = sqlx::query_scalar(
+        "SELECT version FROM nanostore_control_state WHERE domain = $1",
+    )
+    .bind(DOMAIN_BASELINE_DEFINITIONS)
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(existing.and_then(|v| u64::try_from(v).ok()).filter(|&v| v > 0))
+}
+
+/// Wire response subset inspected from `nano-spool`'s `PUT /internal/baseline/definitions`
+/// `200 OK` JSON response so stale-ignored pushes (`stale_ignored: true`, e.g. rc.1 in-place
+/// upgrades where spool retained a larger epoch-ms revision) are surfaced as sync failures
+/// instead of silently reported as synced.
+#[derive(Debug, Default, serde::Deserialize)]
+struct BaselineDefinitionsPushAckWire {
+    #[serde(default)]
+    stale_ignored: bool,
+    #[serde(default)]
+    revision: Option<u64>,
+}
+
+/// Push dynamic baseline definitions to a single `nanostore` ingest node
+/// (`PUT /internal/baseline/definitions`) attaching `X-Nano-Internal-Token` whenever configured.
+///
+/// Inspects the response JSON for `stale_ignored: true` (and spool `revision`); if spool
+/// ignored the push as stale, logs a warning with both revisions and returns `Err(...)` so the
+/// coordinator does NOT advance `synced_rev` and callers notice and retry.
+pub(crate) async fn push_baseline_definitions_to_endpoint(
+    client: &reqwest::Client,
+    base_url: &str,
+    payload: &nanosiem_core::behavior::SpoolBaselineDefinitionsPayload,
+    internal_token: Option<&str>,
+) -> anyhow::Result<()> {
+    let url = format!(
+        "{}/internal/baseline/definitions",
+        base_url.trim_end_matches('/')
+    );
+    let mut req = client.put(&url).json(payload);
+    if let Some(tok) = internal_token.map(str::trim).filter(|t| !t.is_empty()) {
+        req = req.header(
+            crate::handlers::parsers_forge::INTERNAL_CONTROL_TOKEN_HEADER,
+            tok,
+        );
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| anyhow::anyhow!("PUT {url} failed: {e}"))?;
+    let status = resp.status();
+    let body = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(anyhow::anyhow!("PUT {url} returned HTTP {status}: {body}"));
+    }
+    if !body.trim().is_empty() {
+        let ack: BaselineDefinitionsPushAckWire = serde_json::from_str(&body).map_err(|err| {
+            tracing::warn!(
+                url = %url,
+                pushed_revision = payload.revision,
+                error = %err,
+                "PUT /internal/baseline/definitions returned HTTP 200 with invalid JSON ack"
+            );
+            anyhow::anyhow!("PUT {url} returned invalid JSON ack: {err}")
+        })?;
+        if ack.stale_ignored {
+            tracing::warn!(
+                url = %url,
+                pushed_revision = payload.revision,
+                spool_revision = ack.revision,
+                "PUT /internal/baseline/definitions ignored by nano-spool as stale (stale_ignored=true)"
+            );
+            return Err(anyhow::anyhow!(
+                "PUT {url} rejected as stale_ignored (pushed_revision={}, spool_revision={})",
+                payload.revision,
+                ack.revision
+                    .map(|r| r.to_string())
+                    .unwrap_or_else(|| "unknown".to_string())
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Fan out dynamic baseline definitions across all active `nano-spool` ingest endpoints concurrently.
+pub(crate) async fn fanout_baseline_definitions_sync(
+    client: &reqwest::Client,
+    endpoints: &[String],
+    payload: &nanosiem_core::behavior::SpoolBaselineDefinitionsPayload,
+    internal_token: Option<&str>,
+) -> Vec<(String, anyhow::Result<()>)> {
+    let futs = endpoints.iter().map(|ep| async move {
+        let res = push_baseline_definitions_to_endpoint(client, ep, payload, internal_token).await;
+        (ep.clone(), res)
+    });
+    futures::future::join_all(futs).await
+}
+
 fn build_internal_tier0_http_client() -> Result<reqwest::Client, reqwest::Error> {
     crate::handlers::parsers_forge::nanostore_client_builder()
         .connect_timeout(std::time::Duration::from_secs(3))
@@ -11696,6 +12088,7 @@ mod tests {
             source_repo_url: None,
             kind: "standard".to_string(),
             alert_cooldown_minutes: None,
+            baseline_version: None,
             consecutive_failures: 0,
             failing_since: None,
             last_error: None,
@@ -11982,6 +12375,7 @@ mod tests {
             source_repo_url: None,
             kind: "standard".to_string(),
             alert_cooldown_minutes: None,
+            baseline_version: None,
             consecutive_failures: 0,
             failing_since: None,
             last_error: None,
@@ -12150,6 +12544,7 @@ mod tests {
             source_repo_url: None,
             kind: "standard".to_string(),
             alert_cooldown_minutes: None,
+            baseline_version: None,
             consecutive_failures: 0,
             failing_since: None,
             last_error: None,
@@ -13285,6 +13680,7 @@ mod tests {
             source_repo_url: None,
             kind: "standard".to_string(),
             alert_cooldown_minutes: None,
+            baseline_version: None,
             consecutive_failures: 0,
             failing_since: None,
             last_error: None,
@@ -14492,6 +14888,7 @@ mod r3_13_source_timezone_tests {
             source_repo_url: None,
             kind: "standard".to_string(),
             alert_cooldown_minutes: None,
+            baseline_version: None,
             consecutive_failures: 0,
             failing_since: None,
             last_error: None,
@@ -15016,6 +15413,7 @@ mod r3_13_source_timezone_tests {
             source_repo_url: None,
             kind: "standard".to_string(),
             alert_cooldown_minutes: None,
+            baseline_version: None,
             consecutive_failures: 0,
             failing_since: None,
             last_error: None,
@@ -16279,6 +16677,129 @@ mod r3_13_source_timezone_tests {
             super::admit_retro_hunt_claim(&in_flight, rule_a, 0, max_queued),
             super::RetroHuntClaimDecision::Admitted(_)
         ));
+    }
+
+    #[tokio::test]
+    async fn baseline_definitions_push_rejects_stale_ignored_and_does_not_advance_synced_rev() {
+        use axum::{routing::put, Json, Router};
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+
+        let force_stale = Arc::new(AtomicBool::new(true));
+        let force_stale_srv = Arc::clone(&force_stale);
+        let app = Router::new().route(
+            "/internal/baseline/definitions",
+            put(move |Json(body): Json<serde_json::Value>| {
+                let stale_flag = Arc::clone(&force_stale_srv);
+                async move {
+                    let pushed_rev = body["revision"].as_u64().unwrap_or(0);
+                    if stale_flag.load(Ordering::Acquire) {
+                        Json(serde_json::json!({
+                            "revision": 1_735_000_000_000u64,
+                            "tenants": 1,
+                            "builtin_overrides": 0,
+                            "active_definitions": 1,
+                            "rejected_definitions": [],
+                            "stale_ignored": true
+                        }))
+                    } else {
+                        Json(serde_json::json!({
+                            "revision": pushed_rev,
+                            "tenants": 1,
+                            "builtin_overrides": 0,
+                            "active_definitions": 1,
+                            "rejected_definitions": [],
+                            "stale_ignored": false
+                        }))
+                    }
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let endpoint = format!("http://{addr}");
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let payload = nanosiem_core::behavior::SpoolBaselineDefinitionsPayload {
+            revision: 3,
+            tenants: Vec::new(),
+        };
+
+        // 1. When spool responds HTTP 200 with `stale_ignored: true`, push MUST return Err
+        //    carrying both pushed and spool revisions — NEVER silently treated as success!
+        let err = super::push_baseline_definitions_to_endpoint(&client, &endpoint, &payload, None)
+            .await
+            .expect_err("stale_ignored: true MUST fail push");
+        let msg = err.to_string();
+        assert!(msg.contains("stale_ignored"), "missing stale_ignored: {msg}");
+        assert!(msg.contains("pushed_revision=3"), "missing pushed revision: {msg}");
+        assert!(
+            msg.contains("spool_revision=1735000000000"),
+            "missing spool revision: {msg}"
+        );
+
+        // 2. Coordinator MUST NOT advance `synced_rev` when fanout hits `stale_ignored: true`.
+        let coord = super::BaselineDefinitionsSyncCoordinator::default();
+        let target_rev = coord.bump_requested_revision();
+        let (pushed, errors) = coord
+            .sync_to_revision(target_rev, |_fallback_rev| {
+                let c = client.clone();
+                let ep = endpoint.clone();
+                let p = payload.clone();
+                async move {
+                    let outcomes = super::fanout_baseline_definitions_sync(&c, &[ep], &p, None).await;
+                    let mut ok_cnt = 0usize;
+                    let mut errs = Vec::new();
+                    for (e, r) in outcomes {
+                        match r {
+                            Ok(()) => ok_cnt += 1,
+                            Err(err) => errs.push(format!("{e}: {err}")),
+                        }
+                    }
+                    Ok((ok_cnt, errs))
+                }
+            })
+            .await
+            .expect("coordinator outer result");
+        assert_eq!(pushed, 0, "stale_ignored endpoint must NOT count as pushed");
+        assert_eq!(errors.len(), 1);
+        assert_eq!(
+            coord.synced_revision(),
+            0,
+            "synced_rev must NOT advance when any endpoint reported stale_ignored"
+        );
+
+        // 3. Once spool accepts (`stale_ignored: false`), retry succeeds and advances `synced_rev`.
+        force_stale.store(false, Ordering::Release);
+        let (pushed2, errors2) = coord
+            .sync_to_revision(target_rev, |_fallback_rev| {
+                let c = client.clone();
+                let ep = endpoint.clone();
+                let p = payload.clone();
+                async move {
+                    let outcomes = super::fanout_baseline_definitions_sync(&c, &[ep], &p, None).await;
+                    let mut ok_cnt = 0usize;
+                    let mut errs = Vec::new();
+                    for (e, r) in outcomes {
+                        match r {
+                            Ok(()) => ok_cnt += 1,
+                            Err(err) => errs.push(format!("{e}: {err}")),
+                        }
+                    }
+                    Ok((ok_cnt, errs))
+                }
+            })
+            .await
+            .expect("coordinator retry result");
+        assert_eq!(pushed2, 1);
+        assert!(errors2.is_empty());
+        assert_eq!(coord.synced_revision(), target_rev);
     }
 }
 

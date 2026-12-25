@@ -178,7 +178,7 @@ it('hides every parser AI affordance when melod exists but melod:parser is denie
   await reachCustomParser();
   expect(screen.queryByRole('button', { name: /Generate with pivt|Regenerate/ })).toBeNull();
   expect(screen.queryByRole('button', { name: 'pivt' })).toBeNull();
-  expect(screen.getByText('Recommended · validate against samples')).toBeTruthy();
+  expect(screen.getByText('Recommended — validate against samples')).toBeTruthy();
 });
 
 it('shows parser AI affordances only when melod and melod:parser are both present', async () => {
@@ -187,7 +187,7 @@ it('shows parser AI affordances only when melod and melod:parser are both presen
   await reachCustomParser();
   expect(screen.getByRole('button', { name: 'Generate with pivt' })).toBeTruthy();
   expect(screen.getByRole('button', { name: 'pivt' })).toBeTruthy();
-  expect(screen.getByText('Recommended · pivt drafts the parser')).toBeTruthy();
+  expect(screen.getByText('Recommended — pivt drafts the parser')).toBeTruthy();
 });
 
 it('lists repository parsers without system slugs, and imports + deploys a repository source so Connect can finish', async () => {

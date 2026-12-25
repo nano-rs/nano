@@ -59,8 +59,9 @@ pub use clickhouse_sql_gen::ioc_feed_indicator_sql;
 // search/api layer calls to target the `otel_spans`/`otel_metrics` tables.
 pub use clickhouse_sql_gen::otel::{
     metric_names_sql, metric_names_window_start, metric_timeseries_sql, METRIC_NAMES_CAP,
-    METRIC_NAMES_DEFAULT_WINDOW_HOURS, METRIC_NAMES_MAX_WINDOW_HOURS, recent_traces_sql, trace_by_id_sql, Dataset,
-    MetricRollup, TraceListFilters, RISK_COLUMNS, SIGNALS_COLUMNS,
+    METRIC_NAMES_DEFAULT_WINDOW_HOURS, METRIC_NAMES_MAX_WINDOW_HOURS, recent_traces_sql,
+    trace_by_id_sql, Dataset, DatasetError, MetricRollup, TraceListFilters, DEVIATIONS_COLUMNS,
+    DEVIATIONS_NUMERIC_COLUMNS, RISK_COLUMNS, SIGNALS_COLUMNS,
 };
 // Observability console (NAN-1536): services overview / service detail RED
 // timeseries + endpoints + exemplars, and SLO spans-based compute.

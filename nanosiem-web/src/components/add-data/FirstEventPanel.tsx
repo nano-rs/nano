@@ -44,6 +44,8 @@ import { ForgeAgentBundleSheet } from '@/components/parser/ForgeAgentBundleSheet
 import { selectDiverseSamples } from '@/components/parser/forge-utils';
 import { Button } from '@/components/ui/button';
 import { Checkbox } from '@/components/ui/checkbox';
+import { MetaRow } from '@/components/ui/page-header';
+import { StatusText } from '@/components/ui/status-text';
 import { Term } from '@/components/ui/term';
 import { useAuth } from '@/contexts/AuthContext';
 import { useCapabilities } from '@/hooks/use-capabilities';
@@ -226,7 +228,7 @@ function deriveTargetOcsfClasses(report: ForgeVerificationReport): TargetOcsfCla
         uid,
         name,
         count,
-        label: `${uid} · ${name}`,
+        label: `${uid} ${name}`,
       };
     })
     .sort((a, b) => {
@@ -246,11 +248,9 @@ function backparsedRecentCount(summary?: ForgeBackparseSummary | null): number {
 
 function formatPromoteToastDescription(
   ocsfVersion: string,
-  generation: number | null | undefined,
-  hotswapUs: number,
   backparse?: ForgeBackparseSummary | null,
 ): string {
-  const parts = [`OCSF ${ocsfVersion}`, `gen ${generation ?? '—'}`, `${hotswapUs} µs`];
+  const parts = [`OCSF ${ocsfVersion} parser is now live`];
   const recentCount = backparsedRecentCount(backparse);
   if (recentCount > 0) {
     parts.push(`back-parsed ${recentCount.toLocaleString()} recent events into OCSF`);
@@ -258,7 +258,7 @@ function formatPromoteToastDescription(
   if (backparse?.slow_job) {
     parts.push('older history queued in slow lane');
   }
-  return parts.join(' · ');
+  return parts.join(', ');
 }
 
 function StepIcon({ step }: { step: FirstEventStep }) {
@@ -267,7 +267,7 @@ function StepIcon({ step }: { step: FirstEventStep }) {
       <span
         className={cn(
           'w-4 h-4 rounded-full inline-flex items-center justify-center border',
-          step.overTarget ? 'border-amber-500/60 text-amber-500' : 'border-emerald-500/60 text-emerald-500',
+          step.overTarget ? 'border-warning/60 text-warning' : 'border-success/60 text-success',
         )}
       >
         <Check className="w-2.5 h-2.5" strokeWidth={1.5} />
@@ -281,14 +281,14 @@ function StepIcon({ step }: { step: FirstEventStep }) {
 function RowStatusIcon({ state }: { state: 'done' | 'active' | 'pending' | 'warn' }) {
   if (state === 'done') {
     return (
-      <span className="w-4 h-4 rounded-full inline-flex items-center justify-center border border-emerald-500/60 text-emerald-500">
+      <span className="w-4 h-4 rounded-full inline-flex items-center justify-center border border-success/60 text-success">
         <Check className="w-2.5 h-2.5" strokeWidth={1.5} />
       </span>
     );
   }
   if (state === 'warn') {
     return (
-      <span className="w-4 h-4 rounded-full inline-flex items-center justify-center border border-amber-500/60 text-amber-500">
+      <span className="w-4 h-4 rounded-full inline-flex items-center justify-center border border-warning/60 text-warning">
         <AlertTriangle className="w-2.5 h-2.5" strokeWidth={1.5} />
       </span>
     );
@@ -303,7 +303,7 @@ function CompactGatePill({ label, ok }: { label: string; ok: boolean }) {
       className={cn(
         'inline-flex items-center gap-1 px-1.5 py-0.5 rounded border font-mono text-[10px] tabular-nums',
         ok
-          ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border-emerald-500/25'
+          ? 'bg-success/10 text-success border-success/25'
           : 'bg-destructive/10 text-destructive border-destructive/30',
       )}
     >
@@ -320,14 +320,10 @@ function CompactGatePill({ label, ok }: { label: string; ok: boolean }) {
 function CompactVerificationBox({
   report,
   backendUsed,
-  hotswapUs,
-  promoted,
   upgrading = false,
 }: {
   report: ForgeVerificationReport;
   backendUsed?: string | null;
-  hotswapUs?: number | null;
-  promoted?: boolean;
   upgrading?: boolean;
 }) {
   const targetClasses = deriveTargetOcsfClasses(report);
@@ -340,18 +336,12 @@ function CompactVerificationBox({
       data-testid="first-event-verification-strip"
     >
       <div className="flex flex-wrap items-center gap-1.5">
-        <span
-          className={cn(
-            'font-mono text-[10px] font-semibold uppercase tracking-[0.08em] px-1.5 py-0.5 rounded border',
-            report.passed
-              ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border-emerald-500/25'
-              : upgrading
-                ? 'bg-amber-500/10 text-amber-500 border-amber-500/30'
-                : 'bg-destructive/10 text-destructive border-destructive/30',
-          )}
+        <StatusText
+          tone={report.passed ? 'success' : upgrading ? 'warning' : 'danger'}
+          dot={!report.passed}
         >
-          {report.passed ? '5-Gate Pass' : upgrading ? 'Draft · upgrading' : '5-Gate Failed'}
-        </span>
+          {report.passed ? '5-Gate Pass' : upgrading ? 'Draft (upgrading)' : '5-Gate Failed'}
+        </StatusText>
         <CompactGatePill label="G1" ok={report.gate1_compile_ok} />
         <CompactGatePill label="G2" ok={report.gate2_runtime_ok} />
         <CompactGatePill label="G3" ok={report.gate3_contract_ok} />
@@ -366,40 +356,35 @@ function CompactVerificationBox({
                 : `Target OCSF class${targetClasses.length === 1 ? '' : 'es'}: ${targetClasses.map((c) => c.label).join(', ')}`
             }
             className={cn(
-              'inline-flex items-center gap-1 px-1.5 py-0.5 rounded border font-mono text-[10.5px] font-medium tabular-nums',
+              'inline-flex items-center gap-1.5 px-1.5 py-0.5 rounded border text-[10.5px] font-medium tabular-nums',
               onlyBaseClass
-                ? 'bg-amber-500/10 text-amber-500 border-amber-500/35'
+                ? 'bg-warning/10 text-warning border-warning/35'
                 : 'bg-primary/10 text-foreground border-primary/30',
             )}
           >
-            <span className="text-[9.5px] uppercase tracking-[0.06em] text-muted-foreground">
+            <span className="text-muted-foreground font-normal">
               {targetClasses.length === 1 ? 'OCSF class' : 'OCSF classes'}
             </span>
-            <span>{targetClasses.map((c) => c.label).join(', ')}</span>
+            <span className="font-mono">{targetClasses.map((c) => c.label).join(', ')}</span>
           </span>
         )}
       </div>
-      <div className="flex flex-wrap items-center gap-x-3.5 gap-y-1 font-mono text-[10.5px] text-muted-foreground tabular-nums">
+      <MetaRow className="gap-x-3.5 text-[10.5px] tabular-nums">
         <span>
-          parsed <strong className="text-foreground">{report.samples_parsed_ok}/{report.samples_tested}</strong>
+          Parsed <strong className="font-mono text-foreground">{report.samples_parsed_ok}/{report.samples_tested}</strong>
         </span>
         <span>
-          coverage <strong className="text-foreground">{pct(report.entity_coverage_score)}</strong>
+          Coverage <strong className="font-mono text-foreground">{pct(report.entity_coverage_score)}</strong>
         </span>
         <span>
-          unmapped <strong className="text-foreground">{pct(report.unmapped_ratio)}</strong>
+          Unmapped <strong className="font-mono text-foreground">{pct(report.unmapped_ratio)}</strong>
         </span>
         {backendUsed && (
           <span>
-            backend <strong className="text-foreground">{backendUsed}</strong>
+            Backend <strong className="font-mono text-foreground">{backendUsed}</strong>
           </span>
         )}
-        {promoted && typeof hotswapUs === 'number' && (
-          <span>
-            hot-swap <strong className="text-emerald-700 dark:text-emerald-400">{hotswapUs} µs</strong>
-          </span>
-        )}
-      </div>
+      </MetaRow>
       {warnings.length > 0 && !upgrading && (
         <details
           data-testid="first-event-verification-warnings"
@@ -420,7 +405,7 @@ function CompactVerificationBox({
                 key={`${warn.code}-${i}`}
                 className="font-mono text-[10.5px] text-muted-foreground leading-snug"
               >
-                [{warn.gate} · {warn.code}] {warn.attribute_path ? `${warn.attribute_path}: ` : ''}
+                [{warn.gate} / {warn.code}] {warn.attribute_path ? `${warn.attribute_path}: ` : ''}
                 {warn.message}
                 {warn.suggestion ? ` — ${warn.suggestion}` : ''}
               </li>
@@ -437,7 +422,7 @@ function CompactVerificationBox({
           <ul className="space-y-1 pt-1.5 border-t border-border/60">
             {report.errors.slice(0, 4).map((err, i) => (
               <li key={`${err.code}-${i}`} className="font-mono text-[10.5px] text-destructive leading-snug">
-                [{err.gate} · {err.code}] {err.attribute_path ? `${err.attribute_path}: ` : ''}
+                [{err.gate} / {err.code}] {err.attribute_path ? `${err.attribute_path}: ` : ''}
                 {err.message}
                 {err.suggestion ? ` — ${err.suggestion}` : ''}
               </li>
@@ -452,12 +437,12 @@ function CompactVerificationBox({
 function HintRow({ hint, parserHref }: { hint: TroubleshootingHint; parserHref?: string }) {
   const tone =
     hint.tone === 'error'
-      ? 'border-red-500/40 bg-red-500/[0.04]'
+      ? 'border-destructive/40 bg-destructive/[0.04]'
       : hint.tone === 'warning'
-        ? 'border-amber-500/40 bg-amber-500/[0.04]'
+        ? 'border-warning/40 bg-warning/[0.04]'
         : 'border-border';
   const Icon = hint.tone === 'info' ? Info : AlertTriangle;
-  const iconTone = hint.tone === 'error' ? 'text-red-500' : hint.tone === 'warning' ? 'text-amber-500' : 'text-muted-foreground';
+  const iconTone = hint.tone === 'error' ? 'text-destructive' : hint.tone === 'warning' ? 'text-warning' : 'text-muted-foreground';
   return (
     <div className={cn('flex items-start gap-2 rounded-md border px-3 py-2', tone)} data-testid={`first-event-hint-${hint.id}`}>
       <Icon className={cn('w-3.5 h-3.5 mt-px shrink-0', iconTone)} strokeWidth={1.5} />
@@ -817,11 +802,9 @@ export function FirstEventPanel({
         void queryClient.invalidateQueries({ queryKey: connectDetailQueryKey(logSourceId) });
         void queryClient.invalidateQueries({ queryKey: ['add-data', 'log-sources'] });
         toast({
-          title: `Parser live · ${res.parser_name}`,
+          title: `Parser live: ${res.parser_name}`,
           description: formatPromoteToastDescription(
             res.ocsf_version,
-            res.generation,
-            res.hotswap_us,
             res.backparse,
           ),
         });
@@ -847,11 +830,9 @@ export function FirstEventPanel({
             void queryClient.invalidateQueries({ queryKey: connectDetailQueryKey(logSourceId) });
             void queryClient.invalidateQueries({ queryKey: ['add-data', 'log-sources'] });
             toast({
-              title: `Parser live · ${promotedRes.parser_name}`,
+              title: `Parser live: ${promotedRes.parser_name}`,
               description: formatPromoteToastDescription(
                 promotedRes.ocsf_version ?? res.ocsf_version,
-                promotedRes.generation,
-                promotedRes.hotswap_us,
                 promotedRes.backparse,
               ),
             });
@@ -859,7 +840,7 @@ export function FirstEventPanel({
         } catch (promoErr) {
           if (!mountedRef.current || runIdRef.current !== myRun) return;
           const msg = promoErr instanceof Error ? promoErr.message : 'Auto-promotion failed';
-          toast({ title: 'Draft ready · auto-promote failed', description: msg, variant: 'destructive' });
+          toast({ title: 'Draft ready — auto-promote failed', description: msg, variant: 'destructive' });
         } finally {
           if (mountedRef.current && runIdRef.current === myRun) setPromoting(false);
         }
@@ -947,11 +928,9 @@ export function FirstEventPanel({
         void queryClient.invalidateQueries({ queryKey: connectDetailQueryKey(logSourceId) });
         void queryClient.invalidateQueries({ queryKey: ['add-data', 'log-sources'] });
         toast({
-          title: `Parser live · ${res.parser_name}`,
+          title: `Parser live: ${res.parser_name}`,
           description: formatPromoteToastDescription(
             res.ocsf_version ?? synthResult.ocsf_version,
-            res.generation,
-            res.hotswap_us,
             res.backparse,
           ),
         });
@@ -1018,11 +997,9 @@ export function FirstEventPanel({
             void queryClient.invalidateQueries({ queryKey: connectDetailQueryKey(logSourceId) });
             void queryClient.invalidateQueries({ queryKey: ['add-data', 'log-sources'] });
             toast({
-              title: `Parser refined with pivt · ${promotedRes.parser_name}`,
+              title: `Parser refined with pivt: ${promotedRes.parser_name}`,
               description: formatPromoteToastDescription(
                 promotedRes.ocsf_version ?? aiRes.ocsf_version,
-                promotedRes.generation,
-                promotedRes.hotswap_us,
                 promotedRes.backparse,
               ),
             });
@@ -1147,16 +1124,6 @@ export function FirstEventPanel({
   const received = baseSteps[1];
   const activeVerification = promoteResult?.verification ?? synthResult?.verification ?? null;
   const activeOcsfVersion = promoteResult?.ocsf_version ?? synthResult?.ocsf_version ?? '1.10.0';
-  const activeGeneration = promoteResult?.promoted
-    ? promoteResult.generation
-    : synthResult?.promoted
-      ? synthResult.generation
-      : null;
-  const activeHotswapUs = promoteResult?.promoted
-    ? promoteResult.hotswap_us
-    : synthResult?.promoted
-      ? synthResult.hotswap_us
-      : null;
   const activeBackparse = promoteResult?.backparse ?? synthResult?.backparse ?? null;
   const recentBackparsedCount = backparsedRecentCount(activeBackparse);
   const olderUnparsedRows = activeBackparse?.older_unparsed_rows ?? 0;
@@ -1183,18 +1150,18 @@ export function FirstEventPanel({
   const headerPrefix = searchable ? 'Events arriving' : isCloudPull ? 'Pulled samples' : 'Events arriving';
   const headerTitle = isParserLive
     ? searchable
-      ? 'Events arriving · parser live'
+      ? 'Events arriving — parser live'
       : isCloudPull
-        ? 'Cloud pull · parser live'
-        : 'Events arriving · parser live'
+        ? 'Cloud pull — parser live'
+        : 'Events arriving — parser live'
     : aiUpgrading && synthResult
-      ? `${headerPrefix} · instant preview ready`
+      ? `${headerPrefix} — instant preview ready`
       : forgeRunning
-        ? `${headerPrefix} · auto-parsing with etch`
+        ? `${headerPrefix} — auto-parsing with etch`
         : synthResult && isDeterministicNoAi
-          ? `${headerPrefix} · deterministic draft ready`
+          ? `${headerPrefix} — deterministic draft ready`
           : synthResult
-            ? `${headerPrefix} · parser draft ready`
+            ? `${headerPrefix} — parser draft ready`
             : searchable
               ? 'First event is searchable'
               : isCloudPull
@@ -1203,7 +1170,7 @@ export function FirstEventPanel({
 
   const previewSourceLabel = synthResult
     ? aiUpgrading
-      ? 'deterministic preview · upgrading with pivt'
+      ? 'deterministic preview (upgrading with pivt)'
       : isDeterministicNoAi
         ? 'deterministic offline'
         : 'pivt'
@@ -1290,7 +1257,7 @@ export function FirstEventPanel({
             <span
               className={cn(
                 'font-mono text-[10.5px] tabular-nums w-[88px] text-right',
-                step.overTarget ? 'text-amber-500' : 'text-muted-foreground',
+                step.overTarget ? 'text-warning' : 'text-muted-foreground',
               )}
               title={
                 step.key === 'received'
@@ -1328,31 +1295,32 @@ export function FirstEventPanel({
                   Auto-parsing with etch
                 </span>
                 {forgeRunning && !aiUpgrading && !synthResult ? (
-                  <span className="inline-flex items-center gap-1 font-mono text-[10.5px] text-muted-foreground truncate">
+                  <span className="inline-flex items-center gap-1 text-[11px] text-muted-foreground truncate">
                     <span className="truncate">
-                      Deterministic offline · running 5-Gate check…
+                      Deterministic offline — running 5-Gate check…
                     </span>
                   </span>
                 ) : usedAiMode === false && !aiUpgrading ? (
-                  <span className="inline-flex items-center gap-1 font-mono text-[10.5px] text-muted-foreground truncate">
+                  <span className="inline-flex items-center gap-1 text-[11px] text-muted-foreground truncate">
                     <span className="truncate">
-                      Deterministic offline · {activeVerification?.passed ? '5-Gate verified' : 'no AI'}
+                      Deterministic offline ({activeVerification?.passed ? '5-Gate verified' : 'no AI'})
                     </span>
                   </span>
                 ) : providerSummary ? (
-                  <span className="inline-flex items-center gap-1 font-mono text-[10.5px] text-muted-foreground truncate">
-                    {!providerSummary.isOffline && (
-                      <PivtIcon
-                        className={cn(
-                          'w-3 h-3 shrink-0 text-primary',
-                          forgeRunning && 'animate-spin',
-                        )}
-                      />
-                    )}
-                    <span className="truncate">
-                      {providerSummary.modeLabel} · {providerSummary.detail}
+                  <MetaRow className="gap-x-2 text-[11px] truncate">
+                    <span className="inline-flex items-center gap-1">
+                      {!providerSummary.isOffline && (
+                        <PivtIcon
+                          className={cn(
+                            'w-3 h-3 shrink-0 text-primary',
+                            forgeRunning && 'animate-spin',
+                          )}
+                        />
+                      )}
+                      <span>{providerSummary.modeLabel}</span>
                     </span>
-                  </span>
+                    <span className="truncate">{providerSummary.detail}</span>
+                  </MetaRow>
                 ) : null}
               </div>
               <span className="font-mono text-[10.5px] text-muted-foreground tabular-nums">
@@ -1378,14 +1346,19 @@ export function FirstEventPanel({
                   Parser live
                 </span>
                 {isParserLive && (
-                  <span className="font-mono text-[10.5px] text-emerald-500 tabular-nums truncate" data-testid="first-event-live-meta">
-                    <Term id="ocsf">OCSF</Term> {activeOcsfVersion} · gen {activeGeneration ?? '—'} · {activeHotswapUs ?? 0} µs
+                  <MetaRow
+                    className="gap-x-3 text-[10.5px] text-success tabular-nums truncate"
+                    data-testid="first-event-live-meta"
+                  >
+                    <span className="font-mono">
+                      <Term id="ocsf">OCSF</Term> {activeOcsfVersion}
+                    </span>
                     {recentBackparsedCount > 0 && (
                       <span data-testid="first-event-backparsed-count">
-                        {' '}· back-parsed {recentBackparsedCount.toLocaleString()} recent
+                        back-parsed {recentBackparsedCount.toLocaleString()} recent
                       </span>
                     )}
-                  </span>
+                  </MetaRow>
                 )}
               </div>
               <span className="font-mono text-[10.5px] text-muted-foreground tabular-nums">
@@ -1398,16 +1371,16 @@ export function FirstEventPanel({
       </ol>
 
       {facts && facts.events24h > 0 && (
-        <div className="flex flex-wrap gap-x-4 gap-y-1 px-3 pb-2 font-mono text-[10.5px] text-muted-foreground" data-testid="first-event-counts">
+        <MetaRow className="gap-x-3 px-3 pb-2 text-[11px]" data-testid="first-event-counts">
           <span>
-            source <span className="text-foreground/80 tabular-nums">{facts.events24h.toLocaleString()}</span> events 24h
-            {isParserLive ? (
-              <> · <span className="text-emerald-500">parsed (OCSF {activeOcsfVersion})</span></>
-            ) : facts.unparsed ? (
-              <> · <span className="text-amber-500"><Term id="raw-passthrough">not parsed</Term></span></>
-            ) : null}
+            Source <span className="font-mono text-foreground/80 tabular-nums">{facts.events24h.toLocaleString()}</span> events 24h
           </span>
-        </div>
+          {isParserLive ? (
+            <span className="text-success">parsed (OCSF {activeOcsfVersion})</span>
+          ) : facts.unparsed ? (
+            <span className="text-warning"><Term id="raw-passthrough">not parsed</Term></span>
+          ) : null}
+        </MetaRow>
       )}
 
       {/* Auto-parse verification strip, live sample preview, notices, and next-step actions */}
@@ -1465,9 +1438,9 @@ export function FirstEventPanel({
                 data-testid="first-event-verification-pending"
               >
                 <div className="flex flex-wrap items-center gap-1.5">
-                  <span className="inline-flex items-center gap-1 font-mono text-[10px] font-semibold uppercase tracking-[0.08em] px-1.5 py-0.5 rounded border bg-primary/10 text-primary border-primary/25">
+                  <span className="inline-flex items-center gap-1 text-[11px] font-medium px-1.5 py-0.5 rounded border bg-primary/10 text-primary border-primary/25">
                     <LoadingIcon className="w-2.5 h-2.5 shrink-0" strokeWidth={1.5} />
-                    5-Gate Check
+                    5-Gate check
                   </span>
                   {(['G1', 'G2', 'G3', 'G4', 'G5'] as const).map((g) => (
                     <span
@@ -1479,8 +1452,8 @@ export function FirstEventPanel({
                     </span>
                   ))}
                 </div>
-                <div className="font-mono text-[10.5px] text-muted-foreground">
-                  Running deterministic offline 5-Gate check (G1 compile · G2 runtime · G3 OCSF 1.10 · G4 linter · G5 coverage)…
+                <div className="text-[11px] text-muted-foreground">
+                  Running deterministic offline 5-Gate check (G1 compile, G2 runtime, G3 OCSF 1.10, G4 linter, G5 coverage)…
                 </div>
               </div>
             </div>
@@ -1488,43 +1461,43 @@ export function FirstEventPanel({
 
           {synthResult && (
             <div className="space-y-2 pt-1 border-t border-border/60">
-              <div className="flex flex-wrap items-center gap-2 font-mono text-[10.5px]">
-                <span className="font-semibold text-foreground">{synthResult.parser_name}</span>
+              <div className="flex flex-wrap items-center gap-2.5 text-[11px]">
+                <span className="font-mono font-semibold text-foreground">{synthResult.parser_name}</span>
                 {aiUpgrading && !isParserLive && (
                   <span
                     data-testid="first-event-ai-upgrading-badge"
-                    className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-primary/30 bg-primary/10 text-primary text-[10px]"
+                    className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-primary/30 bg-primary/10 text-primary text-[10.5px]"
                   >
                     <PivtIcon className="w-2.5 h-2.5 shrink-0 animate-spin" />
-                    Instant preview · upgrading with pivt…
+                    Instant preview — upgrading with pivt…
                   </span>
                 )}
                 {promoting && !isParserLive && (
-                  <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-primary/30 bg-primary/10 text-primary text-[10px]">
+                  <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-primary/30 bg-primary/10 text-primary text-[10.5px]">
                     <LoadingIcon className="w-2.5 h-2.5 shrink-0" strokeWidth={1.5} />
                     Promoting live…
                   </span>
                 )}
                 {!aiUpgrading && !promoting && isDeterministicNoAi && !isParserLive && (
-                  <span
+                  <StatusText
                     data-testid="first-event-deterministic-badge"
-                    className="px-1.5 py-0.5 rounded border border-amber-500/35 bg-amber-500/10 text-amber-500 text-[10px]"
+                    tone="warning"
                   >
-                    Deterministic draft · no AI
-                  </span>
+                    Deterministic draft (no AI)
+                  </StatusText>
                 )}
                 {isParserLive && (
-                  <span
+                  <StatusText
                     data-testid="first-event-promoted-badge"
-                    className="px-1.5 py-0.5 rounded border border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 text-[10px] tabular-nums"
+                    tone="success"
                   >
-                    LIVE · OCSF {activeOcsfVersion} · gen {activeGeneration ?? '—'} · {activeHotswapUs ?? 0} µs
-                  </span>
+                    Live (OCSF {activeOcsfVersion})
+                  </StatusText>
                 )}
                 {!aiUpgrading && !promoting && !isParserLive && !isDeterministicNoAi && (
-                  <span className="px-1.5 py-0.5 rounded border border-amber-500/35 bg-amber-500/10 text-amber-500 text-[10px]">
-                    Draft · promotion gated
-                  </span>
+                  <StatusText tone="warning">
+                    Draft (promotion gated)
+                  </StatusText>
                 )}
                 <span className="text-muted-foreground">{synthResult.backend_used}</span>
               </div>
@@ -1536,8 +1509,8 @@ export function FirstEventPanel({
                   className={cn(
                     'flex items-start gap-2 rounded-md border px-3 py-2 text-[11px]',
                     isParserLive
-                      ? 'border-emerald-500/35 bg-emerald-500/[0.04] text-emerald-500'
-                      : 'border-amber-500/40 bg-amber-500/[0.04] text-amber-500',
+                      ? 'border-success/35 bg-success/[0.04] text-success'
+                      : 'border-warning/40 bg-warning/[0.04] text-warning',
                   )}
                 >
                   {isParserLive ? (
@@ -1553,8 +1526,6 @@ export function FirstEventPanel({
                 <CompactVerificationBox
                   report={activeVerification}
                   backendUsed={synthResult.backend_used}
-                  hotswapUs={activeHotswapUs}
-                  promoted={isParserLive}
                   upgrading={aiUpgrading && !isParserLive}
                 />
               )}
@@ -1581,10 +1552,15 @@ export function FirstEventPanel({
               >
                 <div className="flex items-center gap-2 min-w-0">
                   <LoadingIcon className="w-3.5 h-3.5 text-primary shrink-0" strokeWidth={1.5} />
-                  <span className="font-mono text-[10.5px] text-foreground tabular-nums truncate">
-                    Slow-lane back-parse running · {slowBackparseJob.rows_reparsed.toLocaleString()} parsed ·{' '}
-                    {slowBackparseJob.remaining_rows.toLocaleString()} remaining
-                  </span>
+                  <MetaRow className="gap-x-3 text-[11px] text-foreground tabular-nums">
+                    <span>Slow-lane back-parse running</span>
+                    <span className="font-mono text-muted-foreground">
+                      {slowBackparseJob.rows_reparsed.toLocaleString()} parsed
+                    </span>
+                    <span className="font-mono text-muted-foreground">
+                      {slowBackparseJob.remaining_rows.toLocaleString()} remaining
+                    </span>
+                  </MetaRow>
                 </div>
                 <Button
                   type="button"
@@ -1603,13 +1579,16 @@ export function FirstEventPanel({
               <div
                 role="status"
                 data-testid="first-event-backparse-strip"
-                className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-emerald-500/30 bg-emerald-500/[0.04] px-2.5 py-2"
+                className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-success/30 bg-success/[0.04] px-2.5 py-2"
               >
                 <div className="flex items-center gap-2 min-w-0">
-                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500 shrink-0" strokeWidth={1.5} />
-                  <span className="font-mono text-[10.5px] text-emerald-500 tabular-nums truncate">
-                    Historical back-parse complete · {slowBackparseJob.rows_reclassified.toLocaleString()} events parsed into OCSF
-                  </span>
+                  <CheckCircle2 className="w-3.5 h-3.5 text-success shrink-0" strokeWidth={1.5} />
+                  <MetaRow className="gap-x-3 text-[11px] text-success tabular-nums">
+                    <span>Historical back-parse complete</span>
+                    <span className="font-mono">
+                      {slowBackparseJob.rows_reclassified.toLocaleString()} events parsed into OCSF
+                    </span>
+                  </MetaRow>
                 </div>
               </div>
             ) : slowBackparseJob && (slowBackparseJob.status === 'cancelled' || slowBackparseJob.status === 'failed') ? (
@@ -1619,7 +1598,7 @@ export function FirstEventPanel({
                 className={cn(
                   'flex flex-wrap items-center justify-between gap-2 rounded-md border px-2.5 py-2',
                   slowBackparseJob.status === 'failed'
-                    ? 'border-amber-500/40 bg-amber-500/[0.04]'
+                    ? 'border-warning/40 bg-warning/[0.04]'
                     : 'border-border bg-muted/30',
                 )}
               >
@@ -1627,20 +1606,22 @@ export function FirstEventPanel({
                   <AlertTriangle
                     className={cn(
                       'w-3.5 h-3.5 shrink-0',
-                      slowBackparseJob.status === 'failed' ? 'text-amber-500' : 'text-muted-foreground',
+                      slowBackparseJob.status === 'failed' ? 'text-warning' : 'text-muted-foreground',
                     )}
                     strokeWidth={1.5}
                   />
-                  <span
-                    className={cn(
-                      'font-mono text-[10.5px] tabular-nums truncate',
-                      slowBackparseJob.status === 'failed' ? 'text-amber-500' : 'text-muted-foreground',
-                    )}
-                  >
-                    {slowBackparseJob.status === 'failed'
-                      ? `Historical back-parse failed${slowBackparseJob.error ? ` · ${slowBackparseJob.error}` : ''}`
-                      : `Historical back-parse cancelled · ${slowBackparseJob.rows_reparsed.toLocaleString()} parsed · ${slowBackparseJob.remaining_rows.toLocaleString()} remaining`}
-                  </span>
+                  {slowBackparseJob.status === 'failed' ? (
+                    <MetaRow className="gap-x-3 text-[11px] text-warning">
+                      <span>Historical back-parse failed</span>
+                      {slowBackparseJob.error && <span className="font-mono">{slowBackparseJob.error}</span>}
+                    </MetaRow>
+                  ) : (
+                    <MetaRow className="gap-x-3 text-[11px] text-muted-foreground tabular-nums">
+                      <span>Historical back-parse cancelled</span>
+                      <span className="font-mono">{slowBackparseJob.rows_reparsed.toLocaleString()} parsed</span>
+                      <span className="font-mono">{slowBackparseJob.remaining_rows.toLocaleString()} remaining</span>
+                    </MetaRow>
+                  )}
                 </div>
                 {(slowBackparseJob.remaining_rows > 0 || slowBackparseJob.status === 'failed') && (
                   <Button

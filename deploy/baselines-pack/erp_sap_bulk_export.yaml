@@ -1,0 +1,32 @@
+slug: erp_sap_bulk_export
+name: ERP / SAP bulk table export
+description: Flags unusual spikes in exported rows or payload volume during SAP and ERP audit table dump operations.
+family: cloud_iam
+mode: volume
+privileged: false
+default_enabled: false
+default_shadow: true
+spec:
+  match:
+    class_uids: [6003]
+    source_types: [sap, sap_audit, erp_audit]
+    where:
+      - field: api.operation
+        op: in
+        values: [EXPORT, DOWNLOAD, RFC_READ_TABLE, SE16, SE16N]
+  subject:
+    fields:
+      - actor.user.name
+      - actor.user.uid
+    kind: user
+    normalizer: lower
+  metric:
+    field: unmapped.row_count
+  thresholds:
+    min_active_days: 5
+    surprise_floor_bits: 7.0
+    burst_multiplier: 5.0
+    burst_floor: 5000.0
+    fleet_common_damping: true
+  limits:
+    max_edges_per_tenant: 20000

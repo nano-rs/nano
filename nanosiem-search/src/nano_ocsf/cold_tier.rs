@@ -982,6 +982,14 @@ pub(crate) fn filter_cold_2004_segments_for_scope(
         if constant_filter.is_some_and(|cf| !cold_segment_may_match_constant_filter(cref, cf)) {
             continue;
         }
+        if cref.class_uid == super::adapter::DEVIATION_CLASS_UID
+            && class_hint != Some(super::adapter::DEVIATION_CLASS_UID)
+            && !class_uid_set
+                .as_ref()
+                .is_some_and(|set| set.matches(super::adapter::DEVIATION_CLASS_UID))
+        {
+            continue;
+        }
         if cref.class_uid != 2004 {
             visible_cold_segments.push(cref.clone());
             continue;
@@ -2364,9 +2372,15 @@ impl NanoOcsfBackend {
         );
         let const_filter = CiCompiledFilter::compile(&plan.scan_filter).ok();
         surviving.into_iter().any(|c| {
-            const_filter
-                .as_ref()
-                .is_none_or(|cf| cold_segment_may_match_constant_filter(c, cf))
+            (c.class_uid != super::adapter::DEVIATION_CLASS_UID
+                || plan.class_uid_hint == Some(super::adapter::DEVIATION_CLASS_UID))
+                && plan
+                    .class_uid_set
+                    .as_ref()
+                    .is_none_or(|set| set.matches(c.class_uid))
+                && const_filter
+                    .as_ref()
+                    .is_none_or(|cf| cold_segment_may_match_constant_filter(c, cf))
         })
     }
 
@@ -3450,7 +3464,17 @@ impl NanoOcsfBackend {
                     .skip(offset)
                     .take(limit)
                     .collect();
-                let col_order = if (is_tabular_output || compiled.display_type == DisplayType::Table)
+                let has_explicit_projection = compiled.duckdb_stages.iter().any(|c| {
+                    matches!(c, nanosiem_core::query::Command::Fields { keep: true, .. })
+                        || matches!(
+                            c,
+                            nanosiem_core::query::Command::Table { fields }
+                                if !(fields.len() == 1 && fields[0].name == "*")
+                        )
+                });
+                let col_order = if (is_tabular_output
+                    || compiled.display_type == DisplayType::Table
+                    || has_explicit_projection)
                     && !push_res.columns.is_empty()
                 {
                     Some(push_res.columns)
@@ -4237,15 +4261,14 @@ impl NanoOcsfBackend {
                                         });
                                     }
 
-                                    let is_table_projection = compiled.display_type
-                                        == DisplayType::Table
-                                        && plan
-                                            .stages
-                                            .iter()
-                                            .any(|s| matches!(s, PipeStage::Table(_)));
+                                    let is_table_projection = plan
+                                        .stages
+                                        .iter()
+                                        .any(|s| matches!(s, PipeStage::Table(_)));
                                     let has_timestamp_col =
                                         result.table.columns.iter().any(|c| c == "timestamp");
-                                    let col_order = if compiled.display_type == DisplayType::Table
+                                    let col_order = if (compiled.display_type == DisplayType::Table
+                                        || is_table_projection)
                                         && !result.table.columns.is_empty()
                                     {
                                         Some(super::fields::normalize_ui_column_order(
@@ -4486,18 +4509,30 @@ impl NanoOcsfBackend {
                             impact: Some(format!("Truncated output to {max_lane_limit} rows")),
                         });
                     }
+                    let has_single_pass_projection = single_pass_table_cols
+                        .as_ref()
+                        .is_some_and(|cols| !cols.is_empty());
+                    let has_timestamp_col = sp.columns.iter().any(|c| c == "timestamp");
                     let page_rows: Vec<Value> = sp
                         .rows
                         .into_iter()
                         .skip(offset)
                         .take(requested_limit)
+                        .map(|mut row| {
+                            if has_single_pass_projection && !has_timestamp_col {
+                                normalize_table_projection_time(&mut row);
+                            }
+                            row
+                        })
                         .collect();
-                    let col_order =
-                        if compiled.display_type == DisplayType::Table && !sp.columns.is_empty() {
-                            Some(sp.columns)
-                        } else {
-                            None
-                        };
+                    let col_order = if (compiled.display_type == DisplayType::Table
+                        || has_single_pass_projection)
+                        && !sp.columns.is_empty()
+                    {
+                        Some(super::fields::normalize_ui_column_order(sp.columns))
+                    } else {
+                        None
+                    };
                     (
                         page_rows,
                         sp.total_count,
@@ -4807,8 +4842,8 @@ impl NanoOcsfBackend {
                         });
                     }
 
-                    let is_table_projection = compiled.display_type == DisplayType::Table
-                        && plan.stages.iter().any(|s| matches!(s, PipeStage::Table(_)));
+                    let is_table_projection =
+                        plan.stages.iter().any(|s| matches!(s, PipeStage::Table(_)));
                     let has_timestamp_col = qres.columns.iter().any(|c| c == "timestamp");
                     let page_rows: Vec<Value> = qres
                         .rows
@@ -4837,7 +4872,8 @@ impl NanoOcsfBackend {
                         })
                         .collect();
 
-                    let col_order = if compiled.display_type == DisplayType::Table
+                    let col_order = if (compiled.display_type == DisplayType::Table
+                        || is_table_projection)
                         && !qres.columns.is_empty()
                     {
                         Some(super::fields::normalize_ui_column_order(qres.columns))

@@ -325,11 +325,12 @@ fn logs_query_with_risk_join_scopes_derived_source_to_the_subsearch() {
 
 #[test]
 fn risk_selector_is_strict_and_lenient_consistently() {
-    assert_eq!(Dataset::from_selector("risk"), Dataset::Risk);
+    assert_eq!(Dataset::from_selector("risk"), Ok(Dataset::Risk));
     assert_eq!(Dataset::from_selector_strict("risk"), Some(Dataset::Risk));
     assert_eq!(Dataset::from_selector_strict("RISK"), Some(Dataset::Risk));
-    // Typos stay hard errors in the strict form (subsearch brackets).
+    // Typos are hard errors in both forms.
     assert_eq!(Dataset::from_selector_strict("risks"), None);
+    assert!(Dataset::from_selector("risks").is_err());
 }
 
 // ---------------------------------------------------------------------------

@@ -1,14 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { useMemo, useState } from 'react';
+import { useCallback, useMemo, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   AlertTriangle,
-  Check,
   Eye,
   EyeOff,
-  Globe,
   MoreHorizontal,
   Network,
   Pencil,
@@ -24,8 +22,9 @@ import {
 import { LoadingIcon } from '@/components/icons/LoadingIcon';
 
 import { useDocumentTitle } from '@/hooks/useDocumentTitle';
-import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
+import { MetaRow, PageHeader } from '@/components/ui/page-header';
+import { StatusText } from '@/components/ui/status-text';
 import { LoadErrorBanner } from '@/components/ui/load-error-banner';
 import { Input } from '@/components/ui/input';
 import {
@@ -87,6 +86,10 @@ import { Term } from '@/components/ui/term';
 type DerivedStatus = 'deployed' | 'ready' | 'paused' | 'draft';
 type FilterId = 'all' | 'deployed' | 'ready' | 'warn' | 'draft';
 
+function parseFilterParam(raw: string | null): FilterId {
+  if (raw === 'deployed' || raw === 'ready' || raw === 'warn' || raw === 'draft') return raw;
+  return 'all';
+}
 
 function deriveStatus(ls: LogSource): DerivedStatus {
   // NAN-1920: a wizard draft (never deployed, still being built) is the most
@@ -101,8 +104,6 @@ function derivePendingDeploy(ls: LogSource): boolean {
   if (!ls.deployed || !ls.deployed_at || !ls.updated_at) return false;
   return new Date(ls.updated_at) > new Date(ls.deployed_at);
 }
-
-const TRANSPORT_COLOR = 'oklch(72% 0.15 200)';
 
 
 export function LogSources() {
@@ -190,8 +191,39 @@ export function LogSources() {
     return bySource;
   }, [savedSessions]);
 
-  const [searchQuery, setSearchQuery] = useState('');
-  const [filter, setFilter] = useState<FilterId>('all');
+  const [searchParams, setSearchParams] = useSearchParams();
+  const searchQuery = searchParams.get('q') ?? '';
+  const filter = parseFilterParam(searchParams.get('status'));
+
+  const setSearchQuery = useCallback(
+    (value: string) => {
+      setSearchParams(
+        (prev) => {
+          const next = new URLSearchParams(prev);
+          if (value) next.set('q', value);
+          else next.delete('q');
+          return next;
+        },
+        { replace: true },
+      );
+    },
+    [setSearchParams],
+  );
+
+  const setFilter = useCallback(
+    (nextFilter: FilterId) => {
+      setSearchParams(
+        (prev) => {
+          const next = new URLSearchParams(prev);
+          if (nextFilter === 'all') next.delete('status');
+          else next.set('status', nextFilter);
+          return next;
+        },
+        { replace: true },
+      );
+    },
+    [setSearchParams],
+  );
 
   // Confirmation dialog state — preserved from prior implementation. Toggling a feed
   // is treated as a meaningful operational change (a disabled feed is a real outage
@@ -225,6 +257,20 @@ export function LogSources() {
     }
     return { total: sources.length, deployed, ready, warn, draft };
   }, [sources]);
+
+  const exceptionStats = useMemo(() => {
+    let unparsed = 0;
+    let attention = 0;
+    for (const ls of sources) {
+      if (receivingWithoutParser(ls, connectById.get(ls.id)) && deriveStatus(ls) !== 'draft') {
+        unparsed += 1;
+      }
+      if ((attentionBySource.get(ls.id)?.length ?? 0) > 0) {
+        attention += 1;
+      }
+    }
+    return { unparsed, attention };
+  }, [sources, connectById, attentionBySource]);
 
   const filtered = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -261,7 +307,7 @@ export function LogSources() {
         },
       }),
     ],
-    [],
+    [setFilter, setSearchQuery],
   );
 
   usePivtPage({
@@ -271,9 +317,9 @@ export function LogSources() {
       title: 'Log Sources',
       facts: [
         { label: 'showing', value: `${filtered.length} of ${stats.total}` },
-        { label: 'status', value: `${stats.deployed} deployed · ${stats.ready} ready · ${stats.draft} draft` },
+        { label: 'status', value: `${stats.deployed} deployed, ${stats.ready} ready, ${stats.draft} draft` },
         ...(stats.warn > 0 ? [{ label: 'pending', value: `${stats.warn} pending deploy` }] : []),
-        ...(filter !== 'all' || searchQuery ? [{ label: 'filter', value: `${filter}${searchQuery ? ` · "${searchQuery}"` : ''}` }] : []),
+        ...(filter !== 'all' || searchQuery ? [{ label: 'filter', value: `${filter}${searchQuery ? ` (${searchQuery})` : ''}` }] : []),
       ],
       data: {
         counts: stats,
@@ -439,7 +485,64 @@ export function LogSources() {
           scroller. A fill-height column gave the table only the height left
           over by the chart, often ~0, and nothing scrolled. */}
       <LogSourcesPageShell active="sources" testId="log-sources-page">
-        <HeroStrip />
+        <PageHeader
+          className="shrink-0 border-b border-border bg-card/40 px-5 py-3.5"
+          title={<Term id="log-source">Log sources</Term>}
+          description="Monitor active log feeds, parser health, event volume, and ingestion delivery status."
+          meta={
+            !logSourcesError && (exceptionStats.unparsed > 0 || exceptionStats.attention > 0) ? (
+              <MetaRow
+                items={[
+                  exceptionStats.unparsed > 0 ? (
+                    <StatusText key="unparsed" tone="warning">
+                      <span className="font-mono tabular-nums">{exceptionStats.unparsed}</span> receiving unparsed
+                    </StatusText>
+                  ) : null,
+                  exceptionStats.attention > 0 ? (
+                    <StatusText key="attention" tone="warning">
+                      <span className="font-mono tabular-nums">{exceptionStats.attention}</span> delivery issue
+                      {exceptionStats.attention === 1 ? '' : 's'}
+                    </StatusText>
+                  ) : null,
+                ]}
+              />
+            ) : undefined
+          }
+          actions={
+            <>
+              <Button
+                variant="outline"
+                size="sm"
+                className="h-7 gap-1.5"
+                onClick={refetch}
+                aria-label="Refresh log sources"
+                title="Refresh"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+              </Button>
+              {canCreate && (
+                <>
+                  <Button
+                    asChild
+                    variant="outline"
+                    size="sm"
+                    className="h-7 gap-1.5 text-[12px]"
+                    data-testid="log-sources-quick-connect"
+                  >
+                    <Link to={`${ADD_DATA_PATH}?mode=quick`}>
+                      <Zap className="w-3.5 h-3.5" strokeWidth={1.5} />
+                      Quick connect
+                    </Link>
+                  </Button>
+                  <Button size="sm" className="h-7 gap-1.5" onClick={() => navigate(ADD_DATA_PATH)}>
+                    <Plus className="w-3.5 h-3.5" />
+                    Add source
+                  </Button>
+                </>
+              )}
+            </>
+          }
+        />
 
         <div className="shrink-0 border-b border-border bg-background px-4 pt-3 pb-3 flex flex-col gap-3">
           <IngestionActivityChart
@@ -457,9 +560,6 @@ export function LogSources() {
           onFilterChange={setFilter}
           stats={stats}
           unknown={!!logSourcesError}
-          onRefresh={refetch}
-          canCreate={canCreate}
-          onNew={() => navigate(ADD_DATA_PATH)}
         />
 
         <div className="overflow-x-auto" data-testid="log-sources-table-region">
@@ -562,23 +662,6 @@ export function LogSources() {
   );
 }
 
-// ----- Hero strip -----
-
-function HeroStrip() {
-  return (
-    <div className="shrink-0 border-b border-border bg-card/40 px-5 py-4 flex items-center gap-4">
-      <div className="w-[38px] h-[38px] rounded-lg border border-border bg-card flex items-center justify-center shrink-0">
-        <Rss className="w-[18px] h-[18px] text-muted-foreground" />
-      </div>
-      <div className="flex-1 min-w-0">
-        <div className="text-[16.5px] font-semibold tracking-[-0.01em] text-foreground">
-          <Term id="log-source">Log sources</Term>
-        </div>
-      </div>
-    </div>
-  );
-}
-
 /** The source's source_type or any claimed route key is in the registry. */
 function isRestrictedSource(
   ls: { source_type: string; match_values?: string[] | null },
@@ -598,9 +681,6 @@ function Toolbar({
   onFilterChange,
   stats,
   unknown = false,
-  onRefresh,
-  canCreate,
-  onNew,
 }: {
   query: string;
   onQueryChange: (v: string) => void;
@@ -608,9 +688,6 @@ function Toolbar({
   onFilterChange: (id: FilterId) => void;
   stats: { total: number; deployed: number; ready: number; warn: number; draft: number };
   unknown?: boolean;
-  onRefresh: () => void;
-  canCreate: boolean;
-  onNew: () => void;
 }) {
   const items: Array<{ id: FilterId; label: string; count: number }> = [
     { id: 'all', label: 'All', count: stats.total },
@@ -620,14 +697,15 @@ function Toolbar({
     { id: 'warn', label: 'Pending deploy', count: stats.warn },
   ];
   return (
-    <div className="shrink-0 flex items-center gap-2 px-4 py-2.5 border-b border-border bg-card/40">
+    <div className="shrink-0 flex flex-wrap items-center gap-2 px-4 py-2 border-b border-border bg-card/40">
       <div className="relative">
         <Search className="w-3.5 h-3.5 text-muted-foreground absolute left-2.5 top-1/2 -translate-y-1/2" />
         <Input
           value={query}
           onChange={(e) => onQueryChange(e.target.value)}
           placeholder="Search log sources, vendors, products…"
-          className="h-8 pl-8 w-[340px] text-[12px] bg-card"
+          aria-label="Search log sources"
+          className="h-8 pl-8 w-[340px] max-w-full text-[12px] bg-card"
         />
       </div>
       <div className="flex items-center gap-0.5 bg-card rounded-md p-0.5 border border-border">
@@ -644,8 +722,8 @@ function Toolbar({
                 'h-[26px] px-2.5 rounded-[4px] text-[11px] font-medium flex items-center gap-1.5 transition-colors',
                 warnHighlight
                   ? active
-                    ? 'bg-amber-500/15 text-amber-600 dark:text-amber-400'
-                    : 'text-amber-600 dark:text-amber-400 hover:bg-amber-500/10'
+                    ? 'bg-warning/15 text-warning'
+                    : 'text-warning hover:bg-warning/10'
                   : active
                     ? 'bg-primary/15 text-primary'
                     : 'text-foreground/80 hover:text-foreground hover:bg-foreground/5',
@@ -654,9 +732,9 @@ function Toolbar({
               {it.label}
               <span
                 className={cn(
-                  'font-mono text-[10px] tabular-nums',
+                  'font-mono text-[10.5px] tabular-nums',
                   warnHighlight
-                    ? 'text-amber-600 dark:text-amber-400'
+                    ? 'text-warning'
                     : active
                       ? 'text-primary/80'
                       : 'text-muted-foreground/70',
@@ -668,30 +746,6 @@ function Toolbar({
           );
         })}
       </div>
-      <div className="flex-1" />
-      <Button variant="outline" size="sm" className="h-8 gap-1.5" onClick={onRefresh}>
-        <RefreshCw className="w-3.5 h-3.5" />
-      </Button>
-      {canCreate && (
-        <>
-          <Button
-            asChild
-            variant="outline"
-            size="sm"
-            className="h-8 gap-1.5 text-[12px]"
-            data-testid="log-sources-quick-connect"
-          >
-            <Link to={`${ADD_DATA_PATH}?mode=quick`}>
-              <Zap className="w-3.5 h-3.5" strokeWidth={1.5} />
-              Quick connect
-            </Link>
-          </Button>
-          <Button size="sm" className="h-8 gap-1.5" onClick={onNew}>
-            <Plus className="w-3.5 h-3.5" />
-            Add source
-          </Button>
-        </>
-      )}
     </div>
   );
 }
@@ -727,25 +781,25 @@ function LogSourceTable({
 }) {
   return (
     <div className="@container/table">
-      <table className="w-full text-[12px]">
+      <table className="w-full table-fixed text-[12px]">
         <thead>
           <tr className="border-b border-border bg-card/40">
-            <th className="text-left font-medium text-[10px] font-mono uppercase tracking-[0.12em] text-muted-foreground pl-4 py-2">
+            <th className="text-left font-medium text-[11px] text-muted-foreground pl-4 py-2">
               Feed
             </th>
-            <th className="text-left font-medium text-[10px] font-mono uppercase tracking-[0.12em] text-muted-foreground py-2 w-[120px] @max-[900px]/table:hidden">
+            <th className="text-left font-medium text-[11px] text-muted-foreground py-2 w-[110px] @max-[900px]/table:hidden">
               Type
             </th>
-            <th className="text-left font-medium text-[10px] font-mono uppercase tracking-[0.12em] text-muted-foreground py-2 w-[200px] @max-[1100px]/table:hidden">
+            <th className="text-left font-medium text-[11px] text-muted-foreground py-2 w-[180px] @max-[1100px]/table:hidden">
               Vendor / Product
             </th>
-            <th className="text-left font-medium text-[10px] font-mono uppercase tracking-[0.12em] text-muted-foreground py-2 w-[170px] @max-[760px]/table:hidden">
+            <th className="text-left font-medium text-[11px] text-muted-foreground py-2 w-[165px] @max-[760px]/table:hidden">
               Ingest 24h
             </th>
-            <th className="text-left font-medium text-[10px] font-mono uppercase tracking-[0.12em] text-muted-foreground py-2 w-[140px]">
+            <th className="text-left font-medium text-[11px] text-muted-foreground py-2 w-[150px]">
               <Term id="source-status">Status</Term>
             </th>
-            <th className="text-left font-medium text-[10px] font-mono uppercase tracking-[0.12em] text-muted-foreground py-2 w-[130px] @max-[640px]/table:w-[60px]">
+            <th className="text-left font-medium text-[11px] text-muted-foreground py-2 w-[120px] @max-[640px]/table:w-[56px]">
               Enabled
             </th>
             <th className="w-[44px] py-2"></th>
@@ -814,127 +868,130 @@ function LogSourceRow({
   const transportLabel = logSourceTransportLabel(source);
   const notParsed = receivingWithoutParser(source, connect);
 
+  const slugLabel = logSourceSlugLabel(source, connect);
+  const summaryText = source.description ? descriptionSummary(source.description) : '';
+
   return (
     <tr
       data-highlighted={highlighted || undefined}
       className={cn('border-b border-border cursor-pointer group hover:bg-foreground/[0.03]', highlighted && 'bg-accent outline outline-1 outline-primary -outline-offset-1')}
       onClick={() => navigate(`/ingestion/log-sources/${source.id}`)}
     >
-      {/* Feed */}
-      <td className="pl-4 py-3 align-top">
-        <div className="flex items-start gap-3">
-          <div className="w-[30px] h-[30px] rounded-md border border-border bg-foreground/[0.03] flex items-center justify-center shrink-0 mt-0.5">
-            <Rss className="w-[13px] h-[13px] text-muted-foreground" />
-          </div>
-          <div className="min-w-0">
-            <div className="flex items-center gap-2 flex-wrap">
-              <span className="text-[12.5px] font-medium text-foreground truncate group-hover:text-primary transition-colors">
-                {source.name}
-              </span>
-              {attention && attention.length > 0 && <DeliveryAttentionBadge items={attention} />}
-              {warn && (
-                <Tooltip>
-                  <TooltipTrigger asChild>
-                    <button
-                      type="button"
-                      onClick={(e) => e.stopPropagation()}
-                      className="shrink-0 inline-flex items-center text-amber-500"
-                    >
-                      <AlertTriangle className="w-3 h-3" />
-                    </button>
-                  </TooltipTrigger>
-                  <TooltipContent side="top" sideOffset={6} collisionPadding={8} className="text-[11px]">
-                    Edits since the last deploy haven't been applied to the ingest pipeline yet.
-                  </TooltipContent>
-                </Tooltip>
-              )}
-              {/* Inline transport surfaces when Type col hidden */}
-              <span className="hidden @max-[900px]/table:inline-flex items-center gap-1 h-[15px] px-1 rounded-[3px] border border-border bg-foreground/[0.03]">
-                <Globe className="w-[8px] h-[8px]" style={{ color: TRANSPORT_COLOR }} />
-                <span className="text-[9.5px] font-mono uppercase tracking-wider text-foreground/80">{transportLabel}</span>
-              </span>
-            </div>
-            {source.description && (
-              <div className="text-[11px] text-muted-foreground truncate mt-0.5 leading-relaxed max-w-[620px]">
-                {descriptionSummary(source.description)}
-              </div>
+      {/* Feed — compact 2-line row (no repeated decorative icon box) */}
+      <td className="pl-4 pr-3 py-2 align-top">
+        <div className="min-w-0">
+          <div className="flex items-center gap-2 flex-wrap">
+            <span className="text-[12.5px] font-medium text-foreground truncate group-hover:text-primary transition-colors">
+              {source.name}
+            </span>
+            {attention && attention.length > 0 && <DeliveryAttentionBadge items={attention} />}
+            {warn && (
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <button
+                    type="button"
+                    onClick={(e) => e.stopPropagation()}
+                    aria-label="Unapplied edits"
+                    className="shrink-0 inline-flex items-center text-warning"
+                  >
+                    <AlertTriangle className="w-3 h-3" />
+                  </button>
+                </TooltipTrigger>
+                <TooltipContent side="top" sideOffset={6} collisionPadding={8} className="text-[11px]">
+                  Edits since the last deploy haven't been applied to the ingest pipeline yet.
+                </TooltipContent>
+              </Tooltip>
             )}
-            <div className="flex items-center gap-1.5 mt-1.5 flex-wrap">
-              <span className="text-[10px] font-mono text-muted-foreground" data-testid="log-source-slugs">
-                {logSourceSlugLabel(source, connect)}
-              </span>
-              <span className="text-[10px] font-mono text-muted-foreground">{source.source_type}</span>
-              {restricted && (
-                <Tooltip>
-                  <TooltipTrigger asChild>
-                    <button
-                      type="button"
-                      onClick={(e) => e.stopPropagation()}
-                      className="shrink-0 inline-flex items-center gap-1 h-[15px] px-1 rounded-[3px] bg-amber-500/12 text-amber-500 font-mono text-[9px] uppercase tracking-wider"
-                    >
-                      <EyeOff className="w-[9px] h-[9px]" />
-                      Restricted
-                    </button>
-                  </TooltipTrigger>
-                  <TooltipContent side="top" sideOffset={6} collisionPadding={8} className="text-[11px] max-w-[280px]">
-                    Only admins and groups granted this source type can see its events.
-                    Manage in Settings → Source Visibility.
-                  </TooltipContent>
-                </Tooltip>
-              )}
-              {source.namespace && source.namespace !== 'default' && (
-                <>
-                  <span className="w-px h-2.5 bg-border" />
-                  <span className="text-[10px] font-mono text-muted-foreground">{source.namespace}</span>
-                </>
-              )}
-              {/* Vendor/product inline when that column is hidden */}
-              {(source.vendor || source.product) && (
-                <span className="hidden @max-[1100px]/table:flex items-center gap-1.5">
-                  <span className="w-px h-2.5 bg-border" />
-                  <span className="text-[10px] font-mono text-muted-foreground">{source.vendor}</span>
-                  {source.product && (
-                    <span className="text-[10px] font-mono text-muted-foreground/70">· {source.product}</span>
-                  )}
-                </span>
-              )}
-            </div>
+            {restricted && (
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <button
+                    type="button"
+                    onClick={(e) => e.stopPropagation()}
+                    className="shrink-0 inline-flex items-center gap-1 rounded-sm border border-warning/30 bg-warning/10 px-1.5 py-px text-[10.5px] font-medium text-warning"
+                  >
+                    <EyeOff className="w-[10px] h-[10px]" />
+                    Restricted
+                  </button>
+                </TooltipTrigger>
+                <TooltipContent side="top" sideOffset={6} collisionPadding={8} className="text-[11px] max-w-[280px]">
+                  Only admins and groups granted this source type can see its events.
+                  Manage in Settings → Source Visibility.
+                </TooltipContent>
+              </Tooltip>
+            )}
+            {/* Inline transport when Type col hidden */}
+            <span className="hidden @max-[900px]/table:inline font-mono text-[10.5px] text-muted-foreground">
+              {transportLabel}
+            </span>
           </div>
+          <div className="mt-0.5 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] text-muted-foreground min-w-0">
+            <span className="shrink-0 font-mono text-[10.5px]" data-testid="log-source-slugs">
+              {slugLabel}
+            </span>
+            {source.source_type && source.source_type !== slugLabel && (
+              <span className="shrink-0 font-mono text-[10.5px] text-muted-foreground/80">
+                {source.source_type}
+              </span>
+            )}
+            {source.namespace && source.namespace !== 'default' && (
+              <span className="shrink-0 font-mono text-[10.5px] text-muted-foreground/80">
+                {source.namespace}
+              </span>
+            )}
+            {(source.vendor || source.product) && (
+              <span className="hidden @max-[1100px]/table:inline-flex shrink-0 items-center gap-1.5 text-[11px]">
+                {source.vendor && <span>{source.vendor}</span>}
+                {source.product && <span className="text-muted-foreground/75">{source.product}</span>}
+              </span>
+            )}
+          </div>
+          {summaryText && (
+            <p
+              className="mt-1 line-clamp-2 break-words text-[11px] leading-snug text-muted-foreground/80"
+              title={source.description || summaryText}
+            >
+              {summaryText}
+            </p>
+          )}
         </div>
       </td>
 
       {/* Type */}
-      <td className="py-3 align-top @max-[900px]/table:hidden">
-        <div className="inline-flex items-center gap-1.5 h-[22px] px-1.5 rounded-[4px] border border-border bg-foreground/[0.03]">
-          <Globe className="w-3 h-3" style={{ color: TRANSPORT_COLOR }} />
-          <span className="text-[10.5px] font-mono text-foreground/80">{transportLabel}</span>
-        </div>
+      <td className="py-2 align-top @max-[900px]/table:hidden">
+        <span className="font-mono text-[11px] text-muted-foreground">{transportLabel}</span>
       </td>
 
       {/* Vendor / Product */}
-      <td className="py-3 align-top @max-[1100px]/table:hidden">
+      <td className="py-2 pr-3 align-top @max-[1100px]/table:hidden">
         {source.vendor || source.product ? (
-          <>
-            <div className="text-[11.5px] text-foreground">{source.vendor || '—'}</div>
-            <div className="text-[10.5px] text-muted-foreground">{source.product || ''}</div>
-          </>
+          <div className="min-w-0">
+            <div className="truncate text-[11.5px] text-foreground">{source.vendor || '-'}</div>
+            {source.product && <div className="truncate text-[10.5px] text-muted-foreground">{source.product}</div>}
+          </div>
         ) : (
-          <div className="text-[10.5px] text-muted-foreground/70">—</div>
+          <div className="text-[11px] text-muted-foreground/70">-</div>
         )}
       </td>
 
       {/* Ingest 24h (from the per-source connect status) */}
-      <td className="py-3 align-top @max-[760px]/table:hidden">
+      <td className="py-2 align-top @max-[760px]/table:hidden">
         <IngestSummaryCell connect={connect ?? null} />
       </td>
 
       {/* Status */}
-      <td className="py-3 align-top">
-        <StatusBadge notParsed={notParsed} status={status} validated={source.validated} validationError={source.validation_error} />
+      <td className="py-2 align-top">
+        <StatusBadge
+          notParsed={notParsed}
+          status={status}
+          validated={source.validated}
+          validationError={source.validation_error}
+          stale={connect?.state === 'no_recent_data'}
+        />
         {deployJob && (
           <span
             data-testid="row-deploy-job"
-            className="block mt-1 text-[10.5px] font-mono text-muted-foreground truncate"
+            className="block mt-0.5 text-[10.5px] font-mono text-muted-foreground truncate"
             title={deployJob.message ?? undefined}
           >
             {isTerminal(deployJob) ? stateLabel(deployJob) : phaseLabel(deployJob.phase)}
@@ -949,7 +1006,7 @@ function LogSourceRow({
                 : `/ingestion/log-sources/new?source_id=${encodeURIComponent(source.id)}&stage_hint=${connect && connect.events_24h > 0 ? 'parse' : 'connect'}`
             }
             onClick={(e) => e.stopPropagation()}
-            className="block mt-1 text-[10.5px] text-primary hover:underline"
+            className="block mt-0.5 text-[11px] text-primary hover:underline"
             data-testid="continue-setup"
           >
             Finish setup →
@@ -958,7 +1015,7 @@ function LogSourceRow({
       </td>
 
       {/* Enabled */}
-      <td className="py-3 align-top">
+      <td className="py-2 align-top">
         <div className="flex items-center gap-2" onClick={(e) => e.stopPropagation()}>
           <EnabledToggle
             checked={source.enabled}
@@ -968,10 +1025,10 @@ function LogSourceRow({
           />
           <span
             className={cn(
-              'text-[10px] font-mono uppercase tracking-wider @max-[640px]/table:hidden',
+              'text-[11px] font-medium @max-[640px]/table:hidden',
               source.enabled
                 ? warn
-                  ? 'text-amber-500'
+                  ? 'text-warning'
                   : 'text-foreground/80'
                 : 'text-muted-foreground',
             )}
@@ -982,7 +1039,7 @@ function LogSourceRow({
       </td>
 
       {/* Overflow */}
-      <td className="pr-3 py-3 align-top">
+      <td className="pr-3 py-2 align-top">
         <div className="flex items-center gap-2" onClick={(e) => e.stopPropagation()}>
           {canEdit && notParsed && status !== 'draft' && (
             <Button variant="outline" size="sm" className="h-7 text-[11px]" asChild>
@@ -993,6 +1050,7 @@ function LogSourceRow({
             <DropdownMenuTrigger asChild>
               <button
                 type="button"
+                aria-label={`Actions for ${source.name}`}
                 className="w-7 h-7 rounded-md flex items-center justify-center text-muted-foreground hover:text-foreground hover:bg-foreground/5 transition-colors"
               >
                 <MoreHorizontal className="w-4 h-4" />
@@ -1018,7 +1076,7 @@ function LogSourceRow({
                   <DropdownMenuSeparator />
                   {source.deployed ? (
                     <DropdownMenuItem
-                      className="cursor-pointer text-[11.5px] text-amber-600 focus:text-amber-700 focus:bg-amber-500/10 dark:text-amber-400"
+                      className="cursor-pointer text-[11.5px] text-warning focus:text-warning focus:bg-warning/10"
                       onClick={() => onUndeploy(source)}
                     >
                       <Power className="w-3.5 h-3.5 mr-2" />
@@ -1040,7 +1098,7 @@ function LogSourceRow({
                 <>
                   <DropdownMenuSeparator />
                   <DropdownMenuItem
-                    className="cursor-pointer text-[11.5px] text-red-500 focus:text-red-500 focus:bg-red-500/10"
+                    className="cursor-pointer text-[11.5px] text-destructive focus:text-destructive focus:bg-destructive/10"
                     onClick={() => onDelete(source)}
                   >
                     <Trash2 className="w-3.5 h-3.5 mr-2" />
@@ -1057,9 +1115,9 @@ function LogSourceRow({
 }
 
 const INGEST_HEALTH_DOT: Record<string, string> = {
-  receiving: 'bg-emerald-500',
-  receiving_unparsed: 'bg-amber-500',
-  no_recent_data: 'bg-amber-500',
+  receiving: 'bg-success',
+  receiving_unparsed: 'bg-warning',
+  no_recent_data: 'bg-warning',
   awaiting_data: 'bg-muted-foreground/40',
   disabled: 'bg-muted-foreground/40',
 };
@@ -1067,36 +1125,42 @@ const INGEST_HEALTH_DOT: Record<string, string> = {
 /** Main's "Ingest 24h" column, from the connect status (rollup counts, any token). */
 function IngestSummaryCell({ connect }: { connect: LogSourceConnectStatus | null }) {
   if (!connect) {
-    return <div className="text-[10.5px] text-muted-foreground/70">—</div>;
+    return <div className="text-[11px] text-muted-foreground/70">—</div>;
   }
   return (
     <div className="min-w-0" data-testid="ingest-summary">
       <div className="flex items-center gap-1.5">
         <span className={cn('w-1.5 h-1.5 rounded-full shrink-0', INGEST_HEALTH_DOT[connect.state] ?? 'bg-muted-foreground/40')} />
         <span className="text-[11.5px] font-mono text-foreground tabular-nums">{formatCompactNumber(connect.events_24h)}</span>
-        <span className="text-[10px] font-mono text-muted-foreground">ev</span>
+        <span className="text-[10.5px] text-muted-foreground">ev</span>
       </div>
-      <div className="text-[10.5px] font-mono text-muted-foreground">
-        {connect.last_seen ? `Receiving · last ${formatRelativeCompact(connect.last_seen)}` : 'Waiting for first event'}
+      <div className="text-[10.5px] text-muted-foreground">
+        {connect.last_seen ? (
+          <>
+            Last <span className="font-mono tabular-nums">{formatRelativeCompact(connect.last_seen)}</span>
+          </>
+        ) : (
+          'Waiting for first event'
+        )}
       </div>
     </div>
   );
 }
 
-/** NAN-4912: the source's connect state under its status badge. */
+/** NAN-4912: the source's connect state under its status. */
 function ConnectLine({ connect }: { connect: LogSourceConnectStatus }) {
   const tone =
-    connect.state === 'receiving_unparsed'
-      ? 'text-amber-500'
+    connect.state === 'receiving_unparsed' || connect.state === 'no_recent_data'
+      ? 'text-warning'
       : connect.state === 'receiving'
         ? 'text-foreground/80'
         : 'text-muted-foreground';
   const count =
     connect.events_24h >= 1000 ? `${(connect.events_24h / 1000).toFixed(1)}k` : String(connect.events_24h);
   return (
-    <div className={cn('mt-1 font-mono text-[10.5px] tabular-nums', tone)} data-testid="connect-line" data-state={connect.state}>
-      {CONNECT_STATE_LABEL[connect.state]}
-      {connect.events_24h > 0 && <span className="text-muted-foreground"> · {count}/24h</span>}
+    <div className={cn('mt-0.5 flex items-center gap-2 text-[10.5px]', tone)} data-testid="connect-line" data-state={connect.state}>
+      <span>{CONNECT_STATE_LABEL[connect.state]}</span>
+      {connect.events_24h > 0 && <span className="font-mono tabular-nums text-muted-foreground">{count}/24h</span>}
     </div>
   );
 }
@@ -1106,19 +1170,27 @@ function StatusBadge({
   validated,
   validationError,
   notParsed,
+  stale,
 }: {
   notParsed?: boolean;
   status: DerivedStatus;
   validated: boolean;
   validationError?: string;
+  stale?: boolean;
 }) {
-  if (notParsed && status !== 'draft') return <Badge variant="warning" className="whitespace-nowrap text-[10.5px] font-medium px-1.5">Receiving · <Term id="raw-passthrough">not parsed</Term></Badge>;
+  if (notParsed && status !== 'draft') {
+    return (
+      <span className="inline-flex items-center gap-1 whitespace-nowrap rounded-sm border border-warning/30 bg-warning/10 px-1.5 py-0.5 text-[10.5px] font-medium text-warning">
+        Receiving (<Term id="raw-passthrough">not parsed</Term>)
+      </span>
+    );
+  }
   // NAN-1920: a wizard draft (onboarded, not yet deployed) is its own first-
   // class state and wins over every other badge — a draft is typically also
   // unvalidated, but we surface the more meaningful "in progress" signal.
   if (status === 'draft') {
     return (
-      <span className="inline-flex items-center gap-1.5 h-[22px] px-2 rounded-[4px] bg-foreground/[0.04] text-foreground/70 text-[10.5px] font-medium border border-dashed border-border">
+      <span className="inline-flex items-center gap-1 rounded-sm border border-dashed border-border px-1.5 py-0.5 text-[10.5px] font-medium text-muted-foreground">
         <Pencil className="w-3 h-3" />
         Draft
       </span>
@@ -1133,7 +1205,7 @@ function StatusBadge({
           <button
             type="button"
             onClick={(e) => e.stopPropagation()}
-            className="inline-flex items-center gap-1.5 h-[22px] px-2 rounded-[4px] bg-amber-500/15 text-amber-500 text-[10.5px] font-medium"
+            className="inline-flex items-center gap-1 rounded-sm border border-warning/30 bg-warning/10 px-1.5 py-0.5 text-[10.5px] font-medium text-warning"
           >
             <AlertTriangle className="w-3 h-3" />
             Unvalidated
@@ -1148,22 +1220,24 @@ function StatusBadge({
     );
   }
   if (status === 'deployed') {
-    return (
-      <span className="inline-flex items-center gap-1.5 h-[22px] px-2 rounded-[4px] bg-emerald-500/15 text-emerald-500 text-[10.5px] font-medium">
-        <Check className="w-3 h-3" />
-        Deployed
-      </span>
-    );
+    if (stale) {
+      return (
+        <span className="inline-flex items-center gap-1 rounded-sm border border-warning/30 bg-warning/10 px-1.5 py-0.5 text-[10.5px] font-medium text-warning">
+          Stale
+        </span>
+      );
+    }
+    return <span className="text-[11px] text-muted-foreground">Deployed</span>;
   }
   if (status === 'paused') {
     return (
-      <span className="inline-flex items-center gap-1.5 h-[22px] px-2 rounded-[4px] bg-foreground/[0.05] text-muted-foreground text-[10.5px] font-medium border border-border">
+      <span className="inline-flex items-center rounded-sm border border-border px-1.5 py-0.5 text-[10.5px] font-medium text-muted-foreground">
         Paused
       </span>
     );
   }
   return (
-    <span className="inline-flex items-center gap-1.5 h-[22px] px-2 rounded-[4px] bg-foreground/[0.03] text-foreground/80 text-[10.5px] font-medium border border-border">
+    <span className="inline-flex items-center rounded-sm border border-border px-1.5 py-0.5 text-[10.5px] font-medium text-foreground/80">
       Ready
     </span>
   );
@@ -1188,7 +1262,7 @@ function EnabledToggle({
       aria-pressed={checked}
       className={cn(
         'w-[30px] h-[17px] rounded-full flex items-center transition-colors relative shrink-0',
-        checked ? (warn ? 'bg-amber-500' : 'bg-primary') : 'bg-foreground/[0.05] border border-border',
+        checked ? (warn ? 'bg-warning' : 'bg-primary') : 'bg-foreground/[0.05] border border-border',
         disabled && 'opacity-50 cursor-not-allowed',
       )}
     >
@@ -1267,7 +1341,7 @@ function ConfirmDialog({
       <AlertDialogContent className="max-w-md gap-0 p-0 bg-card border-border text-foreground">
         <AlertDialogHeader className="border-b border-border px-5 py-4">
           <AlertDialogTitle className="text-[14px] font-semibold">{title}</AlertDialogTitle>
-          <AlertDialogDescription className="font-mono text-[11px] text-muted-foreground">
+          <AlertDialogDescription className="text-[12px] text-muted-foreground">
             {description}
           </AlertDialogDescription>
         </AlertDialogHeader>
@@ -1276,8 +1350,8 @@ function ConfirmDialog({
           <AlertDialogAction
             className={cn(
               'h-8 text-[11.5px]',
-              confirmTone === 'warn' && 'bg-amber-600 hover:bg-amber-700 text-white',
-              confirmTone === 'danger' && 'bg-red-600 hover:bg-red-700 text-white',
+              confirmTone === 'warn' && 'bg-warning hover:bg-warning/90 text-warning-foreground',
+              confirmTone === 'danger' && 'bg-destructive hover:bg-destructive/90 text-destructive-foreground',
             )}
             onClick={onConfirm}
           >
@@ -1310,14 +1384,14 @@ function DeleteDialog({
         <AlertDialogHeader className="border-b border-border px-5 py-4">
           <AlertDialogTitle className="text-[14px] font-semibold">Delete log source</AlertDialogTitle>
           <AlertDialogDescription asChild>
-            <div className="font-mono text-[11px] text-muted-foreground">
+            <div className="text-[12px] text-muted-foreground">
               Delete "{logSource?.name}"? This action cannot be undone.
             </div>
           </AlertDialogDescription>
         </AlertDialogHeader>
         <div className="px-5 py-4 space-y-3">
           {logSource?.deployed && (
-            <div className="text-[11.5px] text-amber-500">
+            <div className="text-[11.5px] text-warning">
               This log source is currently deployed. It will be undeployed first.
             </div>
           )}
@@ -1357,7 +1431,7 @@ function DeleteDialog({
           <AlertDialogAction
             disabled={checking}
             onClick={onConfirm}
-            className="h-8 text-[11.5px] bg-red-600 hover:bg-red-700 text-white"
+            className="h-8 text-[11.5px] bg-destructive hover:bg-destructive/90 text-destructive-foreground"
           >
             Delete
           </AlertDialogAction>

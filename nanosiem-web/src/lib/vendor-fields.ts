@@ -107,6 +107,7 @@ const RESERVED_ROOTS: ReadonlySet<string> = new Set([
   'unmapped',
   'ext',
   'metadata',
+  'deviation',
   'network',
   'endpoint',
   'auth_factor',

@@ -37,8 +37,10 @@ export interface SearchRequest {
 /**
  * Dataset a search runs against (NAN-1534, NAN-1805). `signals` (NAN-5612) is
  * the detections that fired: real-time signals plus scheduled findings.
+ * `deviations` (2.7.3-rc.1) is `nano/spool`'s queryable behavioral measurements
+ * dataset (observed, expected, surprise_bits, coverage).
  */
-export type SearchDataset = 'logs' | 'spans' | 'metrics' | 'risk' | 'signals';
+export type SearchDataset = 'logs' | 'spans' | 'metrics' | 'risk' | 'signals' | 'deviations';
 
 /**
  * The datasets a detection rule may query. Rules cannot read `signals` (a
@@ -48,8 +50,35 @@ export type RuleDataset = Exclude<SearchDataset, 'signals'>;
 
 /** A `dataset` URL / response value as a SearchDataset; anything else is logs. */
 export function parseSearchDataset(value: string | null | undefined): SearchDataset {
-  return value === 'spans' || value === 'metrics' || value === 'risk' || value === 'signals' ? value : 'logs';
+  return value === 'spans' || value === 'metrics' || value === 'risk' || value === 'signals' || value === 'deviations'
+    ? value
+    : 'logs';
 }
+
+export type {
+  BaselineCoverage,
+  BaselineTriageStatus,
+  BenignCheckOutcome,
+  BenignCheckType,
+  BaselineBenignCheck,
+  BaselineMeasurementSummary,
+  BaselineEpisodeSummary,
+  BaselineEpisodesListResponse,
+  BaselineEpisodesQuery,
+  BaselineHydratedExemplar,
+  BaselineEpisodeDetailResponse,
+  PromoteBaselineEpisodeRequest,
+  PromoteBaselineEpisodeResponse,
+  DraftBaselineRuleRequest,
+  DraftBaselineRuleResponse,
+  RecordBaselineRulingRequest,
+  RecordBaselineRulingResponse,
+  MergedBehaviorEdge,
+  EntityBaselineSummary,
+  SpaCatchAllView,
+  RouteBaselineView,
+  HostRoutesBaselineSummary,
+} from './baselines';
 
 // ============================================================================
 // Async Search Types
@@ -1159,9 +1188,11 @@ export interface DetectionRule {
   schedule_cron?: string;
   lookback_minutes?: number;
   // NAN-1561/NAN-1805: dataset this rule queries ('logs' default; non-logs
-  // datasets — spans/metrics/risk — are scheduled-only). Mirrors the search
-  // dataset selector.
+  // datasets — spans/metrics/risk/deviations — are scheduled-only). Mirrors the
+  // search dataset selector.
   dataset?: RuleDataset;
+  /** Pinned continuous-baseline semantics version for `dataset="deviations"` rules. */
+  baseline_version?: number;
   mitre_tactics: string[];
   mitre_techniques: string[];
   narrative?: string;
@@ -1277,8 +1308,10 @@ export interface CreateDetectionRequest {
   schedule_cron?: string;
   lookback_minutes?: number; // Custom lookback period in minutes
   // NAN-1561/NAN-1805: dataset this rule queries ('logs' default; non-logs
-  // datasets — spans/metrics/risk — are scheduled-only).
+  // datasets — spans/metrics/risk/deviations — are scheduled-only).
   dataset?: RuleDataset;
+  /** Optional pinned continuous-baseline semantics version for `dataset="deviations"` rules. */
+  baseline_version?: number;
   mitre_tactics?: string[];
   mitre_techniques?: string[];
   narrative?: string;
@@ -6801,6 +6834,7 @@ export type NotificationType =
   | 'report_ready'
   | 'model_deprecated'
   | 'stuck_query_detected'
+  | 'baseline_episode_escalated'
   // NAN-3230: the internal DNS suffix list changed (admins only).
   | 'internal_domains_changed';
 

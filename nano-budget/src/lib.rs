@@ -41,6 +41,7 @@ use std::fmt;
 use std::path::Path;
 use std::sync::OnceLock;
 
+pub use caps::BehaviorLedgerBudget;
 pub use cgroup::{
     cgroup_controller_candidate_paths, cgroup_memory_limit_candidate_paths,
     cgroup_memory_usage_candidate_paths, read_cgroup_cpu_limit, read_cgroup_memory_limit_bytes,
@@ -319,6 +320,7 @@ impl RuntimeResourceBudget {
 
     /// Emit the unified startup log (`runtime_resource_budget_resolved`) for `service`.
     pub fn log_resolved(&self, service: &str) {
+        let bl = self.behavior_ledger_budget();
         tracing::info!(
             service,
             memory_source = ?self.memory_source,
@@ -333,6 +335,11 @@ impl RuntimeResourceBudget {
             prevalence_max_entities = self.prevalence_max_entities(),
             prevalence_snapshot_wire_budget_bytes = self.prevalence_snapshot_wire_budget_bytes(),
             prevalence_builder_state_max_bytes = self.prevalence_builder_state_max_bytes(),
+            behavior_ledger_ram_bytes = bl.total_ram_bytes,
+            behavior_ledger_hot_profiles_bytes = bl.hot_profiles_bytes,
+            behavior_ledger_route_hll_capacity = bl.route_hll_capacity,
+            behavior_ledger_reducer_bytes = bl.reducer_bytes,
+            behavior_ledger_disk_cap_bytes = bl.disk_cap_bytes,
             view_memory_global_bytes = self.view_memory_global_bytes(),
             view_memory_request_bytes = self.view_memory_request_bytes(),
             compactor_workers = self.compactor_workers(),

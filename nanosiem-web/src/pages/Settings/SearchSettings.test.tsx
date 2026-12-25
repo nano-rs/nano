@@ -21,6 +21,7 @@ const mock = vi.hoisted(() => ({
   updateAdmission: vi.fn(),
   updateLimits: vi.fn(),
   toast: vi.fn(),
+  storageEngine: 'clickhouse' as string | undefined,
 }));
 
 vi.mock('@/hooks/use-api', () => ({
@@ -28,6 +29,9 @@ vi.mock('@/hooks/use-api', () => ({
   useUpdateSearchAdmissionConfig: () => ({ mutate: mock.updateAdmission, loading: false }),
   useSearchQueryLimits: () => mock.limits,
   useUpdateSearchQueryLimits: () => ({ mutate: mock.updateLimits, loading: false }),
+}));
+vi.mock('@/hooks/use-air-gap', () => ({
+  useDeploymentFlags: () => ({ storageEngine: mock.storageEngine, managed: false, airGap: false }),
 }));
 vi.mock('@/hooks/use-toast', () => ({ useToast: () => ({ toast: mock.toast }) }));
 vi.mock('@/hooks/useDocumentTitle', () => ({ useDocumentTitle: () => {} }));
@@ -62,6 +66,7 @@ const defaultLimits = (): SearchQueryLimitsConfig => ({
 
 beforeEach(() => {
   vi.clearAllMocks();
+  mock.storageEngine = 'clickhouse';
   mock.admission = { data: defaultAdmission(), loading: false, error: null, refetch: vi.fn() };
   mock.limits = { data: defaultLimits(), loading: false, error: null, refetch: vi.fn() };
   mock.updateAdmission.mockResolvedValue(defaultAdmission());
@@ -101,5 +106,31 @@ test('omits dead Resource budgets controls, labels ClickHouse-only cost toggle, 
       title: 'Admission settings saved',
       description: expect.stringContaining('within 60 seconds'),
     }),
+  );
+});
+
+test('hides ClickHouse-only cost-analysis toggle on nano/spool while preserving its value on save', async () => {
+  mock.storageEngine = 'nanostore';
+  mock.limits = {
+    data: { ...defaultLimits(), block_on_cost_errors: true },
+    loading: false,
+    error: null,
+    refetch: vi.fn(),
+  };
+
+  render(<SearchSettings />);
+  expect(screen.queryByLabelText('Block queries with cost-analysis errors')).toBeNull();
+  expect(screen.queryByText('ClickHouse only')).toBeNull();
+
+  fireEvent.change(screen.getByLabelText('Max array aggregation size'), { target: { value: '250' } });
+  fireEvent.click(screen.getByRole('button', { name: /Save query limits/i }));
+
+  await waitFor(() =>
+    expect(mock.updateLimits).toHaveBeenCalledWith(
+      expect.objectContaining({
+        max_group_array_size: 250,
+        block_on_cost_errors: true,
+      }),
+    ),
   );
 });

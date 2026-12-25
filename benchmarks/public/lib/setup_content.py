@@ -48,6 +48,14 @@ SOURCES = {
     "bench_marker": ["json_generic"],
 }
 
+# Additional sources imported when `--realistic-baselines` is set (2.7.3
+# Continuous Baselines & 20 TB/day OOM stress benchmarks).
+REALISTIC_BASELINES_SOURCES = {
+    "cloudflare": ["cloudflare"],
+    "okta": ["okta"],
+    "linux_sysmon": ["sysmon_linux_xml", "linux_sysmon"],
+}
+
 SEARCH_KEY_PERMS = ["search:view", "search:execute", "dashboards:view", "detections:view", "alerts:view"]
 
 
@@ -143,13 +151,13 @@ def catalog(api: Api, rid: str) -> list:
     return data if isinstance(data, list) else (data or {}).get("parsers", [])
 
 
-def ensure_source(api: Api, rid: str, parsers: list, source_type: str, profile: str) -> dict:
+def ensure_source(api: Api, rid: str, parsers: list, source_type: str, profile: str, sources_map: dict) -> dict:
     root = "parsers-ocsf" if profile == "ocsf" else "parsers"
     by_path = {(p.get("parser") or p).get("file_path"): p for p in parsers}
-    path = next((f"{root}/{d}/parser.yaml" for d in SOURCES[source_type]
+    path = next((f"{root}/{d}/parser.yaml" for d in sources_map[source_type]
                  if f"{root}/{d}/parser.yaml" in by_path), None)
     if path is None:
-        raise SystemExit(f"{source_type}: none of {SOURCES[source_type]} under {root}/ in the catalog")
+        raise SystemExit(f"{source_type}: none of {sources_map[source_type]} under {root}/ in the catalog")
     entry = by_path[path]
     ls_id = entry.get("linked_log_source_id")
     if not ls_id:
@@ -197,6 +205,11 @@ def main() -> int:
     ap.add_argument("--rule-mode", default="alerting", choices=["staging", "live", "alerting"])
     ap.add_argument("--agentlane", type=int, default=0, help="mint N Agent Lane tokens (enterprise)")
     ap.add_argument("--rules-only", action="store_true", help="only (re)load the detection set")
+    ap.add_argument(
+        "--realistic-baselines",
+        action="store_true",
+        help="also import cloudflare, okta, and linux_sysmon parsers/tokens for 2.7.3 realistic 20TB/day baseline blasts",
+    )
     ap.add_argument("--run-tag", default=dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d%H%M"))
     a = ap.parse_args()
 
@@ -217,11 +230,14 @@ def main() -> int:
     if a.rules_only:
         content["sources"] = None
     # 2-3. parsers, log sources, ingest tokens
+    active_sources = dict(SOURCES)
+    if a.realistic_baselines:
+        active_sources.update(REALISTIC_BASELINES_SOURCES)
     rid = None if a.rules_only else find_repo(api)
     parsers = catalog(api, rid) if rid else []
     tokens = {}
-    for source_type in ([] if a.rules_only else SOURCES):
-        rec = ensure_source(api, rid, parsers, source_type, profile)
+    for source_type in ([] if a.rules_only else active_sources):
+        rec = ensure_source(api, rid, parsers, source_type, profile, active_sources)
         st, data, raw = api.call("POST", "/api/ingest-tokens",
                                  {"name": f"bench-{a.run_tag}-{source_type}", "source_id": rec["log_source_id"]})
         tok = (data or {}).get("token") if isinstance(data, dict) else None

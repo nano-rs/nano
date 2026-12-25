@@ -39,10 +39,606 @@ impl DetectionService {
     // Detection Rule CRUD Operations
     // ========================================================================
 
+    /// Resolve the effective `(parseable_query, Dataset)` for a detection rule
+    /// using the canonical [`resolve_dataset_selector`](crate::search::query_processing::resolve_dataset_selector)
+    /// and [`Dataset::parse_optional`](crate::query::Dataset::parse_optional)
+    /// rules (normalizing singular `dataset=deviation` and plural
+    /// `dataset=deviations` identically to `SearchService`).
+    pub(crate) fn resolve_effective_rule_dataset(
+        dataset: Option<&str>,
+        query: &str,
+    ) -> Result<(String, crate::query::Dataset, bool), DetectionError> {
+        let (stripped, resolved_ds) =
+            crate::search::query_processing::resolve_dataset_selector(query, dataset)
+                .map_err(|e| DetectionError::InvalidQuery(e.to_string()))?;
+        let inline_selected = stripped != query
+            && dataset
+                .map(str::trim)
+                .filter(|d| !d.is_empty())
+                .is_none();
+        let effective_ds = crate::query::Dataset::parse_optional(resolved_ds.as_deref())
+            .map_err(|e| DetectionError::InvalidQuery(e.to_string()))?;
+        let parseable = if stripped.trim_start().starts_with('|') {
+            format!("* {stripped}")
+        } else {
+            stripped
+        };
+        Ok((parseable, effective_ds, inline_selected))
+    }
+
+    /// Whether a rule or inline query (or any subsearch) targets
+    /// `Dataset::Deviations` (`dataset=deviations` or singular `dataset=deviation`).
+    pub fn query_targets_deviations(dataset: Option<&str>, query: &str) -> bool {
+        use crate::query::Dataset;
+        let explicit = dataset.map(str::trim).filter(|d| !d.is_empty());
+        if explicit.and_then(|d| Dataset::from_selector(d).ok()) == Some(Dataset::Deviations) {
+            return true;
+        }
+        if let Ok((parseable, effective_ds, _)) =
+            Self::resolve_effective_rule_dataset(dataset, query)
+        {
+            if effective_ds == Dataset::Deviations {
+                return true;
+            }
+            if let Ok(parsed) = crate::query::parse_query(&parseable) {
+                if crate::search::service::query_selects_dataset(&parsed, Dataset::Deviations) {
+                    return true;
+                }
+            } else {
+                // Unparseable query: fail closed on a token-boundary `dataset=deviation[s]` token.
+                static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+                if RE
+                    .get_or_init(|| {
+                        regex::Regex::new(r"(?i)(^|[\s\[|(])dataset=deviations?($|[\s\]|)])")
+                            .expect("static regex")
+                    })
+                    .is_match(query)
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// AST walker over a parsed nPL [`Query`](crate::query::Query) that rejects
+    /// ANY reference to banned relative-rank fields (`rank`, `priority_score`,
+    /// `deviation.rank`, `deviation.priority_score`) case-insensitively across
+    /// all `SearchExpr`, `EvalExpression`, `SortField`, `TableField`,
+    /// `FieldRename`, `Aggregation`, `Where`, `Fields`, and subsearch nodes.
+    ///
+    /// When `in_deviations` is `false`, still descends into subsearches that
+    /// explicitly select `Dataset::Deviations`.
+    pub(crate) fn find_banned_deviations_field_in_ast(
+        query: &crate::query::Query,
+        in_deviations: bool,
+    ) -> Option<&'static str> {
+        use crate::query::{
+            Aggregation, Command, Dataset, EvalExpression, Query, RiskScoreExpr, SearchExpr,
+        };
+
+        fn check_name(raw: &str) -> Option<&'static str> {
+            let norm = raw
+                .trim()
+                .trim_matches(|c| c == '"' || c == '\'' || c == '`')
+                .trim()
+                .to_ascii_lowercase();
+            for &banned in crate::schema::DEVIATIONS_BANNED_RULE_FIELDS {
+                if norm == banned {
+                    return Some(banned);
+                }
+            }
+            None
+        }
+
+        fn check_eval(expr: &EvalExpression) -> Option<&'static str> {
+            match expr {
+                EvalExpression::Field(name) => check_name(name),
+                EvalExpression::Literal(_) => None,
+                EvalExpression::BinaryOp { left, right, .. } => {
+                    check_eval(left).or_else(|| check_eval(right))
+                }
+                EvalExpression::FunctionCall { args, .. } => args.iter().find_map(check_eval),
+            }
+        }
+
+        fn check_agg(agg: &Aggregation) -> Option<&'static str> {
+            agg.field
+                .as_deref()
+                .and_then(check_name)
+                .or_else(|| agg.alias.as_deref().and_then(check_name))
+                .or_else(|| agg.condition.as_ref().and_then(check_eval))
+                .or_else(|| agg.field_expr.as_ref().and_then(check_eval))
+        }
+
+        fn check_search(expr: &SearchExpr, in_dev: bool) -> Option<&'static str> {
+            match expr {
+                SearchExpr::Keyword(_)
+                | SearchExpr::LiteralComparison { .. }
+                | SearchExpr::IocMatch { .. } => None,
+                SearchExpr::FieldFilter { field, .. } | SearchExpr::InList { field, .. } => {
+                    if in_dev {
+                        check_name(field)
+                    } else {
+                        None
+                    }
+                }
+                SearchExpr::FunctionFilter { function, .. }
+                | SearchExpr::BooleanFunction(function)
+                | SearchExpr::EvalPredicate(function) => {
+                    if in_dev {
+                        check_eval(function)
+                    } else {
+                        None
+                    }
+                }
+                SearchExpr::FieldFunctionFilter {
+                    field, function, ..
+                } => {
+                    if in_dev {
+                        check_name(field).or_else(|| check_eval(function))
+                    } else {
+                        None
+                    }
+                }
+                SearchExpr::And(l, r) | SearchExpr::Or(l, r) => {
+                    check_search(l, in_dev).or_else(|| check_search(r, in_dev))
+                }
+                SearchExpr::Not(inner) | SearchExpr::Group(inner) => check_search(inner, in_dev),
+                SearchExpr::InSubsearch {
+                    field,
+                    subsearch,
+                    subsearch_dataset,
+                    ..
+                } => {
+                    if in_dev {
+                        if let Some(b) = check_name(field) {
+                            return Some(b);
+                        }
+                    }
+                    let sub_dev = match subsearch_dataset {
+                        Some(ds) => *ds == Dataset::Deviations,
+                        None => in_dev,
+                    };
+                    walk_query(subsearch, sub_dev)
+                }
+            }
+        }
+
+        fn check_command(cmd: &Command, in_dev: bool) -> Option<&'static str> {
+            match cmd {
+                Command::Stats {
+                    aggregations,
+                    group_by,
+                }
+                | Command::Chart {
+                    aggregations,
+                    group_by,
+                }
+                | Command::StreamStats {
+                    aggregations,
+                    group_by,
+                    ..
+                }
+                | Command::EventStats {
+                    aggregations,
+                    group_by,
+                } => {
+                    if !in_dev {
+                        return None;
+                    }
+                    aggregations
+                        .iter()
+                        .find_map(check_agg)
+                        .or_else(|| group_by.as_deref().and_then(|g| g.iter().find_map(|f| check_name(f))))
+                }
+                Command::Timechart {
+                    aggregations,
+                    split_by,
+                    ..
+                } => {
+                    if !in_dev {
+                        return None;
+                    }
+                    aggregations
+                        .iter()
+                        .find_map(check_agg)
+                        .or_else(|| split_by.iter().find_map(|f| check_name(f)))
+                }
+                Command::Where { condition } => check_search(condition, in_dev),
+                Command::Sort { fields, .. } => {
+                    if in_dev {
+                        fields.iter().find_map(|sf| check_name(&sf.field))
+                    } else {
+                        None
+                    }
+                }
+                Command::Table { fields } => {
+                    if in_dev {
+                        fields.iter().find_map(|tf| {
+                            check_name(&tf.name)
+                                .or_else(|| tf.alias.as_deref().and_then(check_name))
+                        })
+                    } else {
+                        None
+                    }
+                }
+                Command::Rename { mappings } => {
+                    if in_dev {
+                        mappings
+                            .iter()
+                            .find_map(|m| check_name(&m.from).or_else(|| check_name(&m.to)))
+                    } else {
+                        None
+                    }
+                }
+                Command::Fields { fields, .. }
+                | Command::Dedup { fields, .. }
+                | Command::Return { fields, .. } => {
+                    if in_dev {
+                        fields.iter().find_map(|f| check_name(f))
+                    } else {
+                        None
+                    }
+                }
+                Command::Eval { assignments } => {
+                    if in_dev {
+                        assignments.iter().find_map(|a| {
+                            check_name(&a.field).or_else(|| check_eval(&a.expression))
+                        })
+                    } else {
+                        None
+                    }
+                }
+                Command::Lookup {
+                    event_field,
+                    key_field,
+                    output_fields,
+                    output_renames,
+                    ..
+                } => {
+                    if !in_dev {
+                        return None;
+                    }
+                    check_name(event_field)
+                        .or_else(|| check_name(key_field))
+                        .or_else(|| {
+                            output_fields
+                                .as_deref()
+                                .and_then(|fs| fs.iter().find_map(|f| check_name(f)))
+                        })
+                        .or_else(|| {
+                            output_renames
+                                .iter()
+                                .find_map(|r| check_name(&r.from).or_else(|| check_name(&r.to)))
+                        })
+                }
+                Command::Bin { field, alias, .. } => {
+                    if in_dev {
+                        field
+                            .as_deref()
+                            .and_then(check_name)
+                            .or_else(|| alias.as_deref().and_then(check_name))
+                    } else {
+                        None
+                    }
+                }
+                Command::Rex { field, pattern, .. } => {
+                    if !in_dev {
+                        return None;
+                    }
+                    field.as_deref().and_then(check_name).or_else(|| {
+                        crate::query::clickhouse_sql_gen::extract_named_groups(pattern)
+                            .iter()
+                            .find_map(|g| check_name(g))
+                    })
+                }
+                Command::Top {
+                    field, by_fields, ..
+                }
+                | Command::Rare {
+                    field, by_fields, ..
+                }
+                | Command::Anomaly {
+                    field, by_fields, ..
+                } => {
+                    if in_dev {
+                        check_name(field)
+                            .or_else(|| by_fields.iter().find_map(|f| check_name(f)))
+                    } else {
+                        None
+                    }
+                }
+                Command::Transaction {
+                    fields,
+                    startswith,
+                    endswith,
+                    ..
+                } => {
+                    if in_dev {
+                        if let Some(b) = fields.iter().find_map(|f| check_name(f)) {
+                            return Some(b);
+                        }
+                    }
+                    startswith
+                        .as_ref()
+                        .and_then(|e| check_search(e, in_dev))
+                        .or_else(|| endswith.as_ref().and_then(|e| check_search(e, in_dev)))
+                }
+                Command::Fillnull { fields, .. } => {
+                    if in_dev {
+                        fields
+                            .as_deref()
+                            .and_then(|fs| fs.iter().find_map(|f| check_name(f)))
+                    } else {
+                        None
+                    }
+                }
+                Command::Mvexpand { field, .. } | Command::ResolveIdentity { field, .. } => {
+                    if in_dev {
+                        check_name(field)
+                    } else {
+                        None
+                    }
+                }
+                Command::Spath {
+                    input,
+                    output,
+                    path,
+                } => {
+                    if !in_dev {
+                        return None;
+                    }
+                    input
+                        .as_deref()
+                        .and_then(check_name)
+                        .or_else(|| output.as_deref().and_then(check_name))
+                        .or_else(|| path.as_deref().and_then(check_name))
+                        .or_else(|| {
+                            path.as_deref()
+                                .and_then(|p| p.rsplit(['.', '/', '{', '}']).find(|s| !s.is_empty()))
+                                .and_then(check_name)
+                        })
+                }
+                Command::Append { subsearch, .. } => walk_query(subsearch, in_dev),
+                Command::Join {
+                    fields,
+                    subsearch,
+                    subsearch_dataset,
+                    ..
+                } => {
+                    if in_dev {
+                        if let Some(b) = fields.iter().find_map(|f| check_name(f)) {
+                            return Some(b);
+                        }
+                    }
+                    let sub_dev = match subsearch_dataset {
+                        Some(ds) => *ds == Dataset::Deviations,
+                        None => in_dev,
+                    };
+                    walk_query(subsearch, sub_dev)
+                }
+                Command::Risk {
+                    score,
+                    entity_field,
+                    factor,
+                    ..
+                } => {
+                    if !in_dev {
+                        return None;
+                    }
+                    entity_field
+                        .as_deref()
+                        .and_then(check_name)
+                        .or_else(|| match score {
+                            RiskScoreExpr::Literal(_) => None,
+                            RiskScoreExpr::Dynamic(e) => check_eval(e),
+                        })
+                        .or_else(|| factor.as_ref().and_then(check_eval))
+                }
+                Command::Sequence {
+                    group_by,
+                    conditions,
+                    capture_fields,
+                    ..
+                } => {
+                    if in_dev {
+                        if let Some(b) = group_by
+                            .iter()
+                            .chain(capture_fields.iter())
+                            .find_map(|f| check_name(f))
+                        {
+                            return Some(b);
+                        }
+                    }
+                    conditions.iter().find_map(|c| check_search(c, in_dev))
+                }
+                Command::Funnel {
+                    group_by, steps, ..
+                } => {
+                    if in_dev {
+                        if let Some(b) = group_by.iter().find_map(|f| check_name(f)) {
+                            return Some(b);
+                        }
+                    }
+                    steps.iter().find_map(|(_, c)| check_search(c, in_dev))
+                }
+                Command::InputLookup { url, key_field, .. } => {
+                    if !in_dev {
+                        return None;
+                    }
+                    key_field
+                        .as_deref()
+                        .and_then(check_name)
+                        .or_else(|| url.fields.iter().find_map(|f| check_name(f)))
+                }
+                Command::Tree {
+                    parent_field,
+                    child_field,
+                    label_field,
+                    detail_field,
+                    prevalence_field,
+                    ..
+                } => {
+                    if !in_dev {
+                        return None;
+                    }
+                    check_name(parent_field)
+                        .or_else(|| check_name(child_field))
+                        .or_else(|| check_name(label_field))
+                        .or_else(|| detail_field.as_deref().and_then(check_name))
+                        .or_else(|| prevalence_field.as_deref().and_then(check_name))
+                }
+                Command::Asset {
+                    identifier_field, ..
+                } => {
+                    if in_dev {
+                        identifier_field.as_deref().and_then(check_name)
+                    } else {
+                        None
+                    }
+                }
+                Command::Lateral { entity_field, .. } => {
+                    if in_dev {
+                        entity_field.as_deref().and_then(check_name)
+                    } else {
+                        None
+                    }
+                }
+                Command::Baseline { dims, .. } => {
+                    if in_dev {
+                        dims.as_deref()
+                            .and_then(|ds| ds.iter().find_map(|f| check_name(f)))
+                    } else {
+                        None
+                    }
+                }
+                Command::Head { .. }
+                | Command::Tail { .. }
+                | Command::Sample { .. }
+                | Command::Reverse
+                | Command::Format { .. }
+                | Command::Prevalence { .. }
+                | Command::Cloud { .. }
+                | Command::Ai { .. }
+                | Command::Output { .. }
+                | Command::Services
+                | Command::Service { .. }
+                | Command::Trace { .. }
+                | Command::Metric { .. }
+                | Command::Retro { .. } => None,
+            }
+        }
+
+        fn walk_query(q: &Query, in_dev: bool) -> Option<&'static str> {
+            match q {
+                Query::Search(expr) => check_search(expr, in_dev),
+                Query::Piped { source, command } => {
+                    walk_query(source, in_dev).or_else(|| check_command(command, in_dev))
+                }
+            }
+        }
+
+        walk_query(query, in_deviations)
+    }
+
+    /// Inspect a parsed nPL query AST for banned relative-rank identifiers
+    /// (`rank`, `priority_score`, `deviation.rank`, `deviation.priority_score`).
+    pub fn find_banned_deviations_field(query: &str) -> Option<&'static str> {
+        let (parseable, _, _) =
+            Self::resolve_effective_rule_dataset(Some("deviations"), query).ok()?;
+        let parsed = crate::query::parse_query(&parseable).ok()?;
+        Self::find_banned_deviations_field_in_ast(&parsed, true)
+    }
+
+    /// Compile-time / save-time guard for behavioral detection rules on
+    /// `dataset="deviations"` (`2.7.3-rc.1`): rules MUST consume reproducible
+    /// statistical measurements only and are forbidden from referencing relative
+    /// queue fields (`rank`, `priority_score`, `deviation.rank`,
+    /// `deviation.priority_score`).
+    pub fn validate_deviations_rule_query(
+        dataset: Option<&str>,
+        query: &str,
+    ) -> Result<(), DetectionError> {
+        let (parseable, effective_ds, _) = Self::resolve_effective_rule_dataset(dataset, query)?;
+        let targets_deviations = effective_ds == crate::query::Dataset::Deviations
+            || Self::query_targets_deviations(dataset, query);
+        if !targets_deviations {
+            return Ok(());
+        }
+        let parsed = crate::query::parse_query(&parseable)
+            .map_err(|e| DetectionError::QueryParseError(e.to_string()))?;
+        Self::validate_deviations_rule_query_ast(effective_ds, &parsed)
+    }
+
+    pub(crate) fn validate_deviations_rule_query_ast(
+        effective_ds: crate::query::Dataset,
+        parsed: &crate::query::Query,
+    ) -> Result<(), DetectionError> {
+        let in_deviations = effective_ds == crate::query::Dataset::Deviations;
+        if let Some(banned) = Self::find_banned_deviations_field_in_ast(parsed, in_deviations) {
+            return Err(DetectionError::InvalidQuery(format!(
+                "Behavioral detection rules on dataset=deviations cannot reference '{banned}': \
+                 rules must consume reproducible statistical measurements only \
+                 (e.g., deviation.surprise_bits, deviation.observed, deviation.expected, \
+                 deviation.peer_expected, deviation.active_days), never relative queue rank \
+                 or composite priority_score."
+            )));
+        }
+        Ok(())
+    }
+
+    /// Pin `baseline_version` on `dataset="deviations"` rules if not explicitly provided.
+    fn pin_deviations_baseline_version(rule: &mut NewDetectionRule) {
+        if Self::query_targets_deviations(rule.dataset.as_deref(), &rule.query)
+            && rule.baseline_version.is_none()
+        {
+            rule.baseline_version = Some(crate::behavior::BEHAVIOR_BASELINE_VERSION as i32);
+        }
+    }
+
+    /// Enforce the `2.7.3` mode cap on `dataset="deviations"` behavioral rules:
+    /// rules targeting `Dataset::Deviations` (explicitly or via inline
+    /// `dataset=deviations` / `dataset=deviation`) support `Staging`, `Live`,
+    /// or `Paused` and may NEVER be created, updated, or promoted into `Alerting`.
+    pub fn validate_deviations_rule_mode(
+        dataset: Option<&str>,
+        query: &str,
+        mode: RuleMode,
+    ) -> Result<(), DetectionError> {
+        if mode == RuleMode::Alerting && Self::query_targets_deviations(dataset, query) {
+            return Err(DetectionError::InvalidQuery(
+                "Behavioral detection rules on dataset=deviations support 'staging' and 'live' \
+                 modes in nano 2.7.3 (not 'alerting') to prevent alert fatigue before baseline \
+                 bake-in."
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Detect when a `dataset="deviations"` rule is pinned to a `baseline_version`
+    /// that does not match the running [`crate::behavior::BEHAVIOR_BASELINE_VERSION`].
+    /// Returns `Some((pinned_version, current_version))` when mismatched.
+    pub fn deviations_baseline_version_mismatch(
+        dataset: Option<&str>,
+        query: &str,
+        baseline_version: Option<i32>,
+    ) -> Option<(i32, i32)> {
+        if !Self::query_targets_deviations(dataset, query) {
+            return None;
+        }
+        let current = crate::behavior::BEHAVIOR_BASELINE_VERSION as i32;
+        match baseline_version {
+            Some(pinned) if pinned != current => Some((pinned, current)),
+            _ => None,
+        }
+    }
+
     /// Whether a rule targets the derived `risk` dataset (NAN-1805).
     pub(crate) fn is_risk_dataset_rule(rule: &DetectionRule) -> bool {
-        crate::query::Dataset::from_selector(rule.dataset.as_deref().unwrap_or("logs"))
-            == crate::query::Dataset::Risk
+        crate::query::Dataset::parse_optional(rule.dataset.as_deref()).ok()
+            == Some(crate::query::Dataset::Risk)
     }
 
     /// Feedback-loop guard for `dataset=risk` rules (NAN-1805), enforced at
@@ -68,9 +664,9 @@ impl DetectionService {
         // NAN-5612: every save path runs this guard, so the signals refusal
         // rides along (see `reject_signals_dataset_rule`).
         Self::reject_signals_dataset_rule(dataset, query)?;
-        if crate::query::Dataset::from_selector(dataset.unwrap_or("logs"))
-            != crate::query::Dataset::Risk
-        {
+        let parsed_dataset = crate::query::Dataset::parse_optional(dataset)
+            .map_err(|e| DetectionError::InvalidQuery(e.to_string()))?;
+        if parsed_dataset != crate::query::Dataset::Risk {
             return Ok(());
         }
         if risk_score != Some(0) {
@@ -113,7 +709,7 @@ impl DetectionService {
     /// loop with no fixed point. Correlating detections is the risk dataset's
     /// job (`dataset=risk` rules, with their own loop guard). Refused at save
     /// time; execution refuses it again.
-    pub(crate) fn reject_signals_dataset_rule(
+    pub fn reject_signals_dataset_rule(
         dataset: Option<&str>,
         query: &str,
     ) -> Result<(), DetectionError> {
@@ -137,6 +733,24 @@ impl DetectionService {
     ) -> Result<DetectionRule, DetectionError> {
         // Validate the query syntax and its fields (NAN-5348)
         self.validate_rule_query(&rule.query, rule.dataset.as_deref())?;
+        Self::validate_deviations_rule_mode(
+            rule.dataset.as_deref(),
+            &rule.query,
+            rule.mode.unwrap_or(RuleMode::Staging),
+        )?;
+        Self::pin_deviations_baseline_version(&mut rule);
+        if let Some((pinned, current)) = Self::deviations_baseline_version_mismatch(
+            rule.dataset.as_deref(),
+            &rule.query,
+            rule.baseline_version,
+        ) {
+            warn!(
+                rule_name = %rule.name,
+                pinned_baseline_version = pinned,
+                current_baseline_version = current,
+                "Creating dataset=deviations rule pinned to non-current baseline_version"
+            );
+        }
 
         Self::default_new_rule_cron(&mut rule);
 
@@ -154,12 +768,14 @@ impl DetectionService {
             use crate::models::detection_rule::DetectionMode;
             let effective_mode = rule.detection_mode.unwrap_or(DetectionMode::Scheduled);
             if effective_mode == DetectionMode::RealTime {
-                if let Some(ds) = rule.dataset.as_deref() {
-                    if crate::query::Dataset::from_selector(ds) != crate::query::Dataset::Logs {
-                        return Err(DetectionError::InvalidRealtimeRule(format!(
-                            "dataset '{ds}' is scheduled-only (only logs rules can use real-time materialized views)"
-                        )));
-                    }
+                let (_, parsed_ds, _) =
+                    Self::resolve_effective_rule_dataset(rule.dataset.as_deref(), &rule.query)
+                        .map_err(|e| DetectionError::InvalidRealtimeRule(e.to_string()))?;
+                if parsed_ds != crate::query::Dataset::Logs {
+                    return Err(DetectionError::InvalidRealtimeRule(format!(
+                        "dataset '{}' is scheduled-only (only logs rules can use real-time materialized views)",
+                        parsed_ds.selector()
+                    )));
                 }
             }
         }
@@ -303,6 +919,24 @@ impl DetectionService {
 
         // Validate the query syntax and its fields (NAN-5348)
         self.validate_rule_query(&rule.query, rule.dataset.as_deref())?;
+        Self::validate_deviations_rule_mode(
+            rule.dataset.as_deref(),
+            &rule.query,
+            rule.mode.unwrap_or(RuleMode::Staging),
+        )?;
+        Self::pin_deviations_baseline_version(&mut rule);
+        if let Some((pinned, current)) = Self::deviations_baseline_version_mismatch(
+            rule.dataset.as_deref(),
+            &rule.query,
+            rule.baseline_version,
+        ) {
+            warn!(
+                rule_name = %rule.name,
+                pinned_baseline_version = pinned,
+                current_baseline_version = current,
+                "Creating dataset=deviations rule pinned to non-current baseline_version"
+            );
+        }
 
         Self::default_new_rule_cron(&mut rule);
 
@@ -336,12 +970,14 @@ impl DetectionService {
                 // reads FROM the logs table and assumes UDM/OCSF columns. Reject
                 // before persisting so the user sees the error up front (belt-and-
                 // suspenders to the generate_view_ddl guard).
-                if let Some(ds) = rule.dataset.as_deref() {
-                    if crate::query::Dataset::from_selector(ds) != crate::query::Dataset::Logs {
-                        return Err(DetectionError::InvalidRealtimeRule(format!(
-                            "dataset '{ds}' is scheduled-only (spans/metrics cannot use real-time materialized views)"
-                        )));
-                    }
+                let (_, parsed_ds, _) =
+                    Self::resolve_effective_rule_dataset(rule.dataset.as_deref(), &rule.query)
+                        .map_err(|e| DetectionError::InvalidRealtimeRule(e.to_string()))?;
+                if parsed_ds != crate::query::Dataset::Logs {
+                    return Err(DetectionError::InvalidRealtimeRule(format!(
+                        "dataset '{}' is scheduled-only (spans/metrics/deviations cannot use real-time materialized views)",
+                        parsed_ds.selector()
+                    )));
                 }
 
                 // Real-time rules must be simple filters (no aggregations, no joins)
@@ -547,11 +1183,33 @@ impl DetectionService {
             }
         }
 
-        // Validate the query (syntax + fields, NAN-5348) if it's being
-        // updated, under the post-patch dataset.
-        if let Some(ref query) = update.query {
-            let dataset = update.dataset.as_deref().or(existing_rule.dataset.as_deref());
-            self.validate_rule_query(query, dataset)?;
+        // Validate the query (syntax + fields, NAN-5348) if query or dataset
+        // changed, under the post-patch dataset.
+        let effective_query = update.query.as_deref().unwrap_or(&existing_rule.query);
+        let effective_dataset = update.dataset.as_deref().or(existing_rule.dataset.as_deref());
+        let effective_mode = update.mode.unwrap_or(existing_rule.mode);
+        Self::validate_deviations_rule_mode(effective_dataset, effective_query, effective_mode)?;
+
+        if update.query.is_some() || update.dataset.is_some() {
+            self.validate_rule_query(effective_query, effective_dataset)?;
+            if Self::query_targets_deviations(effective_dataset, effective_query)
+                && update.baseline_version.is_none()
+                && existing_rule.baseline_version.is_none()
+            {
+                update.baseline_version = Some(crate::behavior::BEHAVIOR_BASELINE_VERSION as i32);
+            }
+        }
+        if let Some((pinned, current)) = Self::deviations_baseline_version_mismatch(
+            effective_dataset,
+            effective_query,
+            update.baseline_version.or(existing_rule.baseline_version),
+        ) {
+            warn!(
+                rule_id = %id,
+                pinned_baseline_version = pinned,
+                current_baseline_version = current,
+                "Updated dataset=deviations rule has mismatched baseline_version"
+            );
         }
 
         // Validate cron expression if it's being updated
@@ -636,11 +1294,37 @@ impl DetectionService {
             self.validate_cron(cron)?;
         }
 
-        // Validate the query (syntax + fields, NAN-5348) if it's being updated,
-        // under the post-patch dataset.
-        if let Some(ref query) = update.query {
-            let dataset = update.dataset.as_deref().or(existing_rule.dataset.as_deref());
-            self.validate_rule_query(query, dataset)?;
+        // Validate the query (syntax + fields, NAN-5348) if query or dataset
+        // changed, under the post-patch dataset.
+        let effective_query = update.query.as_deref().unwrap_or(&existing_rule.query);
+        let effective_dataset = update.dataset.as_deref().or(existing_rule.dataset.as_deref());
+        let effective_rule_mode = update.mode.unwrap_or(existing_rule.mode);
+        Self::validate_deviations_rule_mode(
+            effective_dataset,
+            effective_query,
+            effective_rule_mode,
+        )?;
+
+        if update.query.is_some() || update.dataset.is_some() {
+            self.validate_rule_query(effective_query, effective_dataset)?;
+            if Self::query_targets_deviations(effective_dataset, effective_query)
+                && update.baseline_version.is_none()
+                && existing_rule.baseline_version.is_none()
+            {
+                update.baseline_version = Some(crate::behavior::BEHAVIOR_BASELINE_VERSION as i32);
+            }
+        }
+        if let Some((pinned, current)) = Self::deviations_baseline_version_mismatch(
+            effective_dataset,
+            effective_query,
+            update.baseline_version.or(existing_rule.baseline_version),
+        ) {
+            warn!(
+                rule_id = %id,
+                pinned_baseline_version = pinned,
+                current_baseline_version = current,
+                "Updated dataset=deviations rule has mismatched baseline_version"
+            );
         }
         let old_mode = existing_rule.detection_mode;
         let new_mode = update.detection_mode.unwrap_or(old_mode);
@@ -659,12 +1343,15 @@ impl DetectionService {
                 .dataset
                 .clone()
                 .or_else(|| existing_rule.dataset.clone());
-            if let Some(ds) = effective_dataset.as_deref() {
-                if crate::query::Dataset::from_selector(ds) != crate::query::Dataset::Logs {
-                    return Err(DetectionError::InvalidRealtimeRule(format!(
-                        "dataset '{ds}' is scheduled-only (only logs rules can use real-time materialized views)"
-                    )));
-                }
+            let effective_query = update.query.as_deref().unwrap_or(&existing_rule.query);
+            let (_, parsed_ds, _) =
+                Self::resolve_effective_rule_dataset(effective_dataset.as_deref(), effective_query)
+                    .map_err(|e| DetectionError::InvalidRealtimeRule(e.to_string()))?;
+            if parsed_ds != crate::query::Dataset::Logs {
+                return Err(DetectionError::InvalidRealtimeRule(format!(
+                    "dataset '{}' is scheduled-only (only logs rules can use real-time materialized views)",
+                    parsed_ds.selector()
+                )));
             }
         }
 
@@ -749,6 +1436,7 @@ impl DetectionService {
                     .or(Some(existing_rule.playbook_selector_mode.clone())),
                 playbook_id: update.playbook_id.or(existing_rule.playbook_id),
                 dataset: update.dataset.clone().or(existing_rule.dataset.clone()),
+                baseline_version: update.baseline_version.or(existing_rule.baseline_version),
                 // Provenance doesn't affect realtime validation; carry it faithfully.
                 source_path: existing_rule.source_path.clone(),
                 source_repo_url: existing_rule.source_repo_url.clone(),
@@ -1162,6 +1850,19 @@ impl DetectionService {
         id: Uuid,
         expected_mode: Option<RuleMode>,
     ) -> Result<(Option<RuleMode>, DetectionRule), DetectionError> {
+        let existing = self.get_rule(id).await?;
+        let target_is_alerting = matches!(expected_mode, Some(RuleMode::Live))
+            || (expected_mode.is_none() && existing.mode == RuleMode::Live);
+        if target_is_alerting
+            && Self::query_targets_deviations(existing.dataset.as_deref(), &existing.query)
+        {
+            return Err(DetectionError::InvalidStateTransition(
+                "Behavioral detection rules on dataset=deviations cannot be promoted to \
+                 'alerting' mode in nano 2.7.3; keep them in 'staging' or 'live' mode to \
+                 validate precision before bake-in."
+                    .to_string(),
+            ));
+        }
         let Some(source_mode) = expected_mode else {
             return self.rule_repo.promote_legacy(id).await.map_err(Into::into);
         };
@@ -1207,6 +1908,14 @@ impl DetectionService {
     /// Set a rule's mode directly (used by bulk operations)
     #[instrument(skip(self))]
     pub async fn set_mode(&self, id: Uuid, mode: &str) -> Result<DetectionRule, DetectionError> {
+        if mode.trim().eq_ignore_ascii_case("alerting") {
+            let existing = self.get_rule(id).await?;
+            Self::validate_deviations_rule_mode(
+                existing.dataset.as_deref(),
+                &existing.query,
+                RuleMode::Alerting,
+            )?;
+        }
         info!("Setting rule {} mode to {}", id, mode);
         let rule = self.rule_repo.set_mode(id, mode).await?;
         Ok(rule)
@@ -1285,5 +1994,103 @@ impl DetectionService {
                 e
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod deviations_rule_guard_tests {
+    use super::*;
+
+    #[test]
+    fn deviations_rule_mode_cap_rejects_alerting_and_allows_staging_or_live() {
+        for (ds, q) in [
+            (Some("deviations"), "deviation.surprise_bits>=8.0"),
+            (Some("deviation"), "deviation.surprise_bits>=8.0"),
+            (None, "dataset=deviations deviation.surprise_bits>=8.0"),
+            (None, "dataset=deviation deviation.surprise_bits>=8.0"),
+        ] {
+            assert!(
+                DetectionService::validate_deviations_rule_mode(ds, q, RuleMode::Staging).is_ok(),
+                "staging must be allowed for ({ds:?}, {q})"
+            );
+            assert!(
+                DetectionService::validate_deviations_rule_mode(ds, q, RuleMode::Live).is_ok(),
+                "live must be allowed for ({ds:?}, {q})"
+            );
+            assert!(
+                DetectionService::validate_deviations_rule_mode(ds, q, RuleMode::Paused).is_ok(),
+                "paused must be allowed for ({ds:?}, {q})"
+            );
+            let err = DetectionService::validate_deviations_rule_mode(ds, q, RuleMode::Alerting)
+                .expect_err("alerting must be rejected for dataset=deviations rules");
+            assert!(matches!(err, DetectionError::InvalidQuery(_)));
+            let msg = err.to_string();
+            assert!(
+                msg.contains("2.7.3"),
+                "rejection copy must reference nano 2.7.3, got: {msg}"
+            );
+            assert!(
+                !msg.contains("2.7.3-rc.1"),
+                "rejection copy must not mention stale rc.1 tag, got: {msg}"
+            );
+            assert!(
+                msg.contains("staging") && msg.contains("live"),
+                "rejection copy must mention staging and live modes, got: {msg}"
+            );
+        }
+
+        // Standard logs rules are unaffected and may enter Alerting normally.
+        assert!(DetectionService::validate_deviations_rule_mode(
+            Some("logs"),
+            "class_uid=1007",
+            RuleMode::Alerting
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn deviations_baseline_version_mismatch_detects_stale_or_future_versions() {
+        let cur = crate::behavior::BEHAVIOR_BASELINE_VERSION as i32;
+        assert_eq!(
+            DetectionService::deviations_baseline_version_mismatch(
+                Some("deviations"),
+                "deviation.surprise_bits>=8.0",
+                Some(cur),
+            ),
+            None
+        );
+        assert_eq!(
+            DetectionService::deviations_baseline_version_mismatch(
+                Some("deviations"),
+                "deviation.surprise_bits>=8.0",
+                None,
+            ),
+            None
+        );
+        assert_eq!(
+            DetectionService::deviations_baseline_version_mismatch(
+                Some("deviations"),
+                "deviation.surprise_bits>=8.0",
+                Some(cur + 1),
+            ),
+            Some((cur + 1, cur))
+        );
+        assert_eq!(
+            DetectionService::deviations_baseline_version_mismatch(
+                None,
+                "dataset=deviations deviation.surprise_bits>=8.0",
+                Some(0),
+            ),
+            Some((0, cur))
+        );
+        // Non-deviations rules ignore baseline_version.
+        assert_eq!(
+            DetectionService::deviations_baseline_version_mismatch(
+                Some("logs"),
+                "class_uid=1007",
+                Some(99),
+            ),
+            None
+        );
     }
 }

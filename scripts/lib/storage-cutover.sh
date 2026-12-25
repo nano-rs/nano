@@ -1045,8 +1045,10 @@ nano_storage_cutover() {
         printf '  Historical backfill: %s — watch live progress in the Search UI.\n' "$backfill_summary"
         printf '  ClickHouse stays running read-only while draining (Vector is stopped; zero new writes go to ClickHouse).\n'
         printf '  Once backfill reaches 100%% verified, stop ClickHouse to reclaim RAM: docker compose --env-file .env -f %s stop clickhouse clickhouse-netns\n' "$NANO_CUTOVER_BASE_COMPOSE"
+        printf '  Or permanently remove ClickHouse containers & volume: cd %s && ./install.sh --decommission-clickhouse\n' "${NANO_INSTALL_DIR:-$PWD}"
     else
         printf '  ClickHouse data is kept in its volume (stopped). Events from now on go to nanostore only.\n'
+        printf '  To reclaim ClickHouse disk space permanently once you no longer need rollback: cd %s && ./install.sh --decommission-clickhouse --force\n' "${NANO_INSTALL_DIR:-$PWD}"
     fi
     if [[ -x "${NANO_INSTALL_DIR:-$PWD}/.nano-generated/nanostore-backup-cron.sh" ]]; then
         printf '  Snapshot backup: cd %s && ./.nano-generated/nanostore-backup-cron.sh --include-events\n' "${NANO_INSTALL_DIR:-$PWD}"
@@ -1063,6 +1065,11 @@ nano_storage_rollback() {
     command -v docker >/dev/null 2>&1 || fail "--rollback-to-clickhouse needs docker."
     nano_cutover_lock_acquire
     nano_cutover_journal_check
+    if [[ "$(nano_cutover_env_value NANO_CLICKHOUSE_DECOMMISSIONED)" == "1" \
+        || "$(nano_cutover_journal_get note)" == "clickhouse_decommissioned" ]]; then
+        nano_cutover_lock_release
+        fail "ClickHouse was permanently decommissioned on this install (its containers and data volume were removed); --rollback-to-clickhouse is no longer available."
+    fi
     action=$(nano_cutover_journal_get action)
     step=$(nano_cutover_journal_get step)
     if [[ -z "$action" && "$(nano_cutover_env_value NANO_STORAGE_INPLACE)" != 1 ]]; then
@@ -1143,4 +1150,262 @@ nano_storage_rollback() {
     nano_cutover_lock_release
     ok "Rolled back to ClickHouse and Vector (NANO_STORAGE_ENGINE=clickhouse in .env)"
     printf '  The nanostore_data volume is kept. Events ingested while nanostore served stay there; they were not copied to ClickHouse.\n'
+}
+
+# --- decommission ClickHouse ---------------------------------------------------------------
+# ClickHouse-era services stopped & removed by --decommission-clickhouse.
+# vector-netns is intentionally EXCLUDED because nanostore-edge shares service:vector-netns.
+NANO_DECOMMISSION_CH_SERVICES=(
+    clickhouse
+    clickhouse-netns
+    clickhouse-preflight
+    clickhouse-migrate
+    vector
+    vector-tap
+    agentlane-gate
+    agentlane-gate-tls
+)
+
+# Resolve this install's Compose project name (prefer live container label, else .env / dir).
+nano_cutover_project_name() {
+    local svc id proj=""
+    for svc in nano-spool nano-api postgres; do
+        id=$(nano_cutover_dc nanostore ps -q "$svc" 2>/dev/null | sed -n 1p)
+        if [[ -n "$id" ]]; then
+            proj=$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' "$id" 2>/dev/null || true)
+            [[ -n "$proj" ]] && break
+        fi
+    done
+    if [[ -z "$proj" ]]; then
+        proj="${COMPOSE_PROJECT_NAME:-$(nano_cutover_env_value COMPOSE_PROJECT_NAME)}"
+    fi
+    if [[ -z "$proj" ]]; then
+        proj=$(basename "${NANO_INSTALL_DIR:-$PWD}")
+    fi
+    printf '%s' "$proj" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9_-]//g; s/^[_-]*//'
+}
+
+# Strict allowlist + denylist guard: ONLY ClickHouse data/log volumes may ever be removed.
+nano_cutover_is_safe_ch_volume() {
+    local v="${1:-}"
+    [[ -n "$v" ]] || return 1
+    case "$v" in
+        *postgres*|*dragonfly*|*redis*|*nanostore*|*witness*|*api-data*|*vector-dynamic*|*vector-validation*|*prometheus*|*grafana*)
+            return 1 ;;
+    esac
+    [[ "$v" =~ (^|_)nano-clickhouse-(data|logs)$ ]]
+}
+
+# Discover ClickHouse volumes owned by this install's Compose project.
+nano_cutover_discover_ch_volumes() {
+    local proj ch_cid v seen=" "
+    proj=$(nano_cutover_project_name)
+    ch_cid=$(nano_cutover_dc clickhouse ps -aq clickhouse 2>/dev/null | sed -n 1p)
+    if [[ -n "$ch_cid" ]]; then
+        while IFS= read -r v; do
+            v="${v//$'\r'/}"
+            [[ -n "$v" ]] || continue
+            nano_cutover_is_safe_ch_volume "$v" || continue
+            [[ "$seen" == *" $v "* ]] && continue
+            seen+="$v "
+            printf '%s\n' "$v"
+        done < <(docker inspect -f '{{range .Mounts}}{{if eq .Type "volume"}}{{.Name}}{{println}}{{end}}{{end}}' "$ch_cid" 2>/dev/null || true)
+    fi
+    if [[ -n "$proj" ]]; then
+        while IFS= read -r v; do
+            v="${v//$'\r'/}"
+            [[ -n "$v" ]] || continue
+            nano_cutover_is_safe_ch_volume "$v" || continue
+            [[ "$seen" == *" $v "* ]] && continue
+            seen+="$v "
+            printf '%s\n' "$v"
+        done < <(docker volume ls --filter "label=com.docker.compose.project=${proj}" --format '{{.Name}}' 2>/dev/null || true)
+        for v in "${proj}_nano-clickhouse-data" "${proj}_nano-clickhouse-logs"; do
+            [[ "$seen" == *" $v "* ]] && continue
+            if docker volume inspect "$v" >/dev/null 2>&1; then
+                seen+="$v "
+                printf '%s\n' "$v"
+            fi
+        done
+    fi
+}
+
+# Query PostgreSQL storage_migration_jobs to verify historical backfill finished with
+# decommission_verified = true. Prints human-readable status and exits 0 ONLY when verified.
+nano_cutover_check_backfill_decommission_ready() {
+    local pg_user pg_db sql out rc=0 status verified tbl rows est
+    pg_user=$(nano_cutover_env_value POSTGRES_USER)
+    pg_db=$(nano_cutover_env_value POSTGRES_DB)
+    [[ "$pg_user" =~ ^[A-Za-z_][A-Za-z0-9_-]*$ ]] || pg_user="nanosiem"
+    [[ "$pg_db" =~ ^[A-Za-z_][A-Za-z0-9_-]*$ ]] || pg_db="nanosiem"
+    sql="SELECT CASE WHEN to_regclass('public.storage_migration_jobs') IS NULL THEN 'no_table' ELSE COALESCE((SELECT status || '|' || CASE WHEN decommission_verified THEN 'true' ELSE 'false' END || '|' || source_table || '|' || rows_migrated || '|' || total_estimated_rows FROM storage_migration_jobs ORDER BY updated_at DESC LIMIT 1), 'no_jobs') END;"
+    out=$(nano_cutover_dc nanostore exec -T postgres \
+        psql -X --set ON_ERROR_STOP=1 --username="$pg_user" --dbname="$pg_db" \
+        --tuples-only --no-align -c "$sql" 2>/dev/null) || rc=$?
+    out=$(printf '%s\n' "$out" | tr -d '\r' | sed -n '/[^[:space:]]/ { s/^[[:space:]]*//; s/[[:space:]]*$//; p; q; }')
+    if (( rc != 0 )) || [[ -z "$out" ]]; then
+        printf 'could not query PostgreSQL storage_migration_jobs (postgres container unreachable or query failed)'
+        return 1
+    fi
+    case "$out" in
+        no_table)
+            printf 'storage_migration_jobs table is not present in PostgreSQL'
+            return 1 ;;
+        no_jobs)
+            printf 'no completed verified backfill job recorded in storage_migration_jobs (e.g. cutover ran with --no-backfill or ClickHouse had no rows)'
+            return 1 ;;
+    esac
+    IFS='|' read -r status verified tbl rows est <<<"$out"
+    if [[ "$status" == "completed" && "$verified" == "true" ]]; then
+        printf 'completed (%s: %s/%s rows migrated, decommission_verified=true)' "${tbl:-ocsf_logs}" "${rows:-0}" "${est:-0}"
+        return 0
+    fi
+    printf 'backfill job for %s has status=%s, decommission_verified=%s (%s/%s rows migrated)' \
+        "${tbl:-ocsf_logs}" "${status:-unknown}" "${verified:-false}" "${rows:-0}" "${est:-0}"
+    return 1
+}
+
+# Fail-closed decommission of retired ClickHouse-era containers and (by default) ClickHouse
+# data volume after a committed in-place ClickHouse -> nano/spool cutover.
+nano_storage_decommission_clickhouse() {
+    local eng inplace action step spool_state remove_volumes force_flag yes_flag
+    local svc cid vol bf_msg="" bf_rc=0 reply=""
+    local -a found_services=() found_volumes=()
+
+    [[ -f .env ]] || fail "--decommission-clickhouse needs this install's .env in ${NANO_INSTALL_DIR:-$PWD}. Nothing was changed."
+    [[ -f "$NANO_CUTOVER_BASE_COMPOSE" ]] \
+        || fail "--decommission-clickhouse works on a single-host install made from $NANO_CUTOVER_BASE_COMPOSE; it is not in ${NANO_INSTALL_DIR:-$PWD}. Nothing was changed."
+    command -v docker >/dev/null 2>&1 || fail "--decommission-clickhouse needs docker. Nothing was changed."
+
+    remove_volumes="${NANO_DECOMMISSION_REMOVE_VOLUMES:-1}"
+    force_flag="${NANO_DECOMMISSION_FORCE:-0}"
+    yes_flag="${NANO_DECOMMISSION_YES:-0}"
+
+    nano_cutover_lock_acquire
+    nano_cutover_journal_check
+
+    eng=$(nano_cutover_env_value NANO_STORAGE_ENGINE | tr '[:upper:]' '[:lower:]')
+    inplace=$(nano_cutover_env_value NANO_STORAGE_INPLACE)
+    action=$(nano_cutover_journal_get action)
+    step=$(nano_cutover_journal_get step)
+
+    if [[ "$eng" != "nanostore" && "$eng" != "spool" ]]; then
+        nano_cutover_lock_release
+        fail "Refusing to decommission ClickHouse: NANO_STORAGE_ENGINE is '${eng:-unset}', not nanostore/spool. Cut over first with ./install.sh --cutover-to-nanostore. Nothing was changed."
+    fi
+    if [[ "$inplace" != "1" ]]; then
+        nano_cutover_lock_release
+        fail "Refusing to decommission ClickHouse: NANO_STORAGE_INPLACE is '${inplace:-unset}', not 1 (this install is not a committed in-place ClickHouse -> nano/spool cutover). Nothing was changed."
+    fi
+    if [[ "$action:$step" != "cutover:committed" ]]; then
+        nano_cutover_lock_release
+        fail "Refusing to decommission ClickHouse: cutover journal is '${action:-none}:${step:-none}', not 'cutover:committed'. Complete the cutover first (./install.sh --cutover-to-nanostore). Nothing was changed."
+    fi
+
+    spool_state=$(nano_cutover_service_state nanostore nano-spool)
+    if [[ "$spool_state" != "healthy" && "$spool_state" != "running" ]]; then
+        if [[ "$force_flag" == "1" ]]; then
+            warn "nano-spool state is '${spool_state}' (bypassed with --force)."
+        else
+            nano_cutover_lock_release
+            fail "Refusing to decommission ClickHouse while nano-spool is not running/healthy (state=${spool_state}). Ensure nano/spool is healthy first (or pass --force to override). Nothing was changed."
+        fi
+    fi
+
+    for svc in "${NANO_DECOMMISSION_CH_SERVICES[@]}"; do
+        cid=$(nano_cutover_dc clickhouse ps -aq "$svc" 2>/dev/null | sed -n 1p)
+        [[ -n "$cid" ]] && found_services+=("$svc")
+    done
+    if [[ "$remove_volumes" == "1" ]]; then
+        while IFS= read -r vol; do
+            [[ -n "$vol" ]] && found_volumes+=("$vol")
+        done < <(nano_cutover_discover_ch_volumes)
+    fi
+
+    if [[ "$(nano_cutover_env_value NANO_CLICKHOUSE_DECOMMISSIONED)" == "1" \
+        && ${#found_services[@]} -eq 0 && ${#found_volumes[@]} -eq 0 ]]; then
+        ok "ClickHouse is already decommissioned on this install (no ClickHouse-era containers or volumes remain)."
+        nano_cutover_lock_release
+        return 0
+    fi
+
+    bf_msg=$(nano_cutover_check_backfill_decommission_ready) || bf_rc=$?
+    if (( bf_rc == 0 )); then
+        ok "Historical backfill verified complete: ${bf_msg}"
+    elif [[ "$force_flag" == "1" ]]; then
+        warn "Bypassing historical backfill verification (--force): ${bf_msg}"
+    else
+        nano_cutover_lock_release
+        fail "Refusing to decommission ClickHouse: ${bf_msg}. Wait until backfill completes (decommission_verified=true in GET /api/admin/storage-migration/status), or re-run with --force to override. Nothing was changed."
+    fi
+
+    warn "ClickHouse decommission targets:"
+    if (( ${#found_services[@]} > 0 )); then
+        printf '  Containers to stop and remove: %s\n' "${found_services[*]}" >&2
+    else
+        printf '  Containers to stop and remove: (none found)\n' >&2
+    fi
+    if [[ "$remove_volumes" == "1" ]]; then
+        if (( ${#found_volumes[@]} > 0 )); then
+            printf '  Volumes to DELETE permanently: %s\n' "${found_volumes[*]}" >&2
+        else
+            printf '  Volumes to DELETE permanently: (none found)\n' >&2
+        fi
+        warn "IRREVERSIBLE: removing ClickHouse containers and data volume(s) permanently deletes ClickHouse data and disables ./install.sh --rollback-to-clickhouse."
+    else
+        printf '  Volumes: KEPT (--keep-volumes requested; nano-clickhouse-data will not be deleted)\n' >&2
+        warn "Stopping and removing ClickHouse-era containers (data volumes kept via --keep-volumes)."
+    fi
+    printf '  Untouched: PostgreSQL, Dragonfly, nanostore_data, vector-netns, and all active nano/spool services.\n' >&2
+
+    if [[ "$yes_flag" == "1" ]]; then
+        log "Confirmation accepted via --yes"
+    elif [[ "${NANO_NONINTERACTIVE:-0}" == "1" ]] || [[ ! -t 0 ]]; then
+        nano_cutover_lock_release
+        fail "Refusing to decommission ClickHouse without confirmation. Pass --yes (or run interactively on a terminal) to confirm irreversible removal. Nothing was changed."
+    else
+        printf "Type 'decommission' (or 'yes') to proceed [N]: " >&2
+        IFS= read -r reply || reply=""
+        reply=$(printf '%s' "$reply" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')
+        if [[ "$reply" != "decommission" && "$reply" != "yes" ]]; then
+            nano_cutover_lock_release
+            fail "ClickHouse decommission cancelled. Nothing was changed."
+        fi
+    fi
+
+    if [[ "$force_flag" == "1" ]]; then
+        nano_cutover_pause_backfill
+    fi
+
+    for svc in "${found_services[@]}"; do
+        log "Stopping and removing retired service: ${svc}"
+        nano_cutover_dc clickhouse stop "$svc" >/dev/null 2>&1 || true
+        nano_cutover_dc clickhouse rm -f -s "$svc" >/dev/null 2>&1 \
+            || fail "Could not remove container for retired service '${svc}'. Inspect with: docker ps -a"
+    done
+
+    if [[ "$remove_volumes" == "1" ]]; then
+        for vol in "${found_volumes[@]}"; do
+            nano_cutover_is_safe_ch_volume "$vol" \
+                || fail "Refusing to remove volume '${vol}' (failed ClickHouse volume safety check)."
+            log "Removing ClickHouse volume: ${vol}"
+            docker volume rm "$vol" >/dev/null 2>&1 \
+                || fail "Could not remove ClickHouse volume '${vol}' (verify no container is still mounting it)."
+        done
+        nano_cutover_env_set "NANO_CLICKHOUSE_DECOMMISSIONED=1" "NANO_CUTOVER_SAVED_CH_OVERLAYS=" \
+            || fail "ClickHouse containers/volumes were removed, but .env could not record NANO_CLICKHOUSE_DECOMMISSIONED=1."
+        nano_cutover_journal_write cutover committed clickhouse_decommissioned
+    fi
+
+    nano_cutover_lock_release
+    ok "ClickHouse decommissioned cleanly."
+    if [[ "$remove_volumes" == "1" ]]; then
+        printf '  Removed containers: %s\n' "${found_services[*]:-none}"
+        printf '  Removed volumes:    %s\n' "${found_volumes[*]:-none}"
+        printf '  Rollback disabled:  ./install.sh --rollback-to-clickhouse is no longer available.\n'
+    else
+        printf '  Removed containers: %s\n' "${found_services[*]:-none}"
+        printf '  Volumes kept:       nano-clickhouse-data preserved (--keep-volumes).\n'
+    fi
+    printf '  Upgrades safe:      scripts/nano upgrade and scripts/nano restart will never restart ClickHouse or Vector.\n'
 }

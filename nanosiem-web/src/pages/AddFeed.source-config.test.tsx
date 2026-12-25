@@ -535,7 +535,7 @@ it('custom Cloud Pull routes straight into Step 4 Pull & auto-parse and binds de
   fireEvent.click(screen.getByTestId('transport-pull-gcp_pubsub'));
   await screen.findByTestId('source-config-sc_gcp_live');
   const continueBtn = screen.getByTestId('transport-continue');
-  expect(continueBtn.textContent).toContain('Continue · pull & auto-parse');
+  expect(continueBtn.textContent).toContain('Continue to pull & auto-parse');
 
   fireEvent.click(continueBtn);
 

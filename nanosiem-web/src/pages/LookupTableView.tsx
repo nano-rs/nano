@@ -23,6 +23,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { ConfirmDialog } from '@/components/ui/confirm-dialog';
+import { SectionLabel } from '@/components/ui/section-label';
 import { Sheet, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from '@/components/ui/sheet';
 import {
   Database,
@@ -85,13 +86,13 @@ const CRON_PRESETS = [
 
 function StatusPill({ status }: { status?: string }) {
   const map: Record<string, { label: string; cls: string }> = {
-    success: { label: 'success', cls: 'text-[var(--success)] bg-[color-mix(in_srgb,var(--success)_10%,transparent)] border-[color-mix(in_srgb,var(--success)_30%,transparent)]' },
-    failed:  { label: 'failed',  cls: 'text-destructive bg-destructive/10 border-destructive/30' },
-    running: { label: 'running', cls: 'text-primary bg-primary/10 border-primary/30' },
+    success: { label: 'Success', cls: 'text-success bg-success/10 border-success/30' },
+    failed:  { label: 'Failed',  cls: 'text-destructive bg-destructive/10 border-destructive/30' },
+    running: { label: 'Running', cls: 'text-primary bg-primary/10 border-primary/30' },
   };
-  const meta = (status && map[status]) || { label: 'never run', cls: 'text-muted-foreground bg-foreground/[0.05] border-border' };
+  const meta = (status && map[status]) || { label: 'Never run', cls: 'text-muted-foreground bg-foreground/[0.05] border-border' };
   return (
-    <span className={`inline-flex items-center h-[18px] px-1.5 rounded-sm border font-mono text-[10.5px] ${meta.cls}`}>
+    <span className={`inline-flex items-center h-[18px] px-1.5 rounded-sm border text-[10.5px] font-medium ${meta.cls}`}>
       {meta.label}
     </span>
   );
@@ -100,13 +101,13 @@ function StatusPill({ status }: { status?: string }) {
 function getStatusIcon(status?: string) {
   switch (status) {
     case 'success':
-      return <CircleCheck className="w-3.5 h-3.5 text-[var(--success)]" strokeWidth={2} />;
+      return <CircleCheck className="w-3.5 h-3.5 text-success" strokeWidth={1.5} />;
     case 'failed':
-      return <XCircle className="w-3.5 h-3.5 text-destructive" strokeWidth={2} />;
+      return <XCircle className="w-3.5 h-3.5 text-destructive" strokeWidth={1.5} />;
     case 'running':
-      return <LoadingIcon className="w-3.5 h-3.5 text-primary" strokeWidth={2} />;
+      return <LoadingIcon className="w-3.5 h-3.5 text-primary" strokeWidth={1.5} />;
     default:
-      return <Clock className="w-3.5 h-3.5 text-muted-foreground" strokeWidth={2} />;
+      return <Clock className="w-3.5 h-3.5 text-muted-foreground" strokeWidth={1.5} />;
   }
 }
 
@@ -764,9 +765,9 @@ export function LookupTableView() {
   if (!table) {
     return (
       <div className="p-6">
-        <div className="rounded-lg border border-border bg-card py-12 text-center">
+        <div className="rounded-md border border-border bg-card py-12 text-center">
           <Database className="w-10 h-10 mx-auto text-muted-foreground mb-3" strokeWidth={1.5} />
-          <p className="text-[12px] font-mono text-muted-foreground">Lookup table not found</p>
+          <p className="text-[12px] text-muted-foreground">Lookup table not found</p>
         </div>
       </div>
     );
@@ -786,21 +787,18 @@ export function LookupTableView() {
   return (
     <div className="-m-3 flex h-[calc(100%+1.5rem)] overflow-hidden min-h-0 bg-background">
     <div className="flex-1 min-w-0 overflow-y-auto p-6 space-y-3">
-      {/* Header — icon tile / mono title / meta row / action rail.
+      {/* Header — mono table name / meta row / action rail.
           (Breadcrumb is rendered by the global TopBar via AppBreadcrumbs.) */}
       <div>
-        <div className="flex items-start gap-3">
-          <div className="w-[40px] h-[40px] rounded-lg bg-primary/10 border border-primary/20 flex items-center justify-center shrink-0">
-            <Database className="w-[18px] h-[18px] text-primary" strokeWidth={2} />
-          </div>
+        <div className="flex items-start justify-between gap-3">
           <div className="flex-1 min-w-0">
             <div className="flex items-center gap-2 flex-wrap">
               <h1 className="text-[20px] font-semibold tracking-[-0.015em] text-foreground font-mono truncate">
                 {table.name}
               </h1>
               {table.primary_key && (
-                <span className="inline-flex items-center gap-1 h-[18px] px-1.5 rounded-sm border border-[color-mix(in_srgb,var(--warning)_30%,transparent)] bg-[color-mix(in_srgb,var(--warning)_10%,transparent)] text-[var(--warning)] font-mono text-[10.5px]">
-                  <Key className="w-3 h-3" strokeWidth={2} />
+                <span className="inline-flex items-center gap-1 h-[18px] px-1.5 rounded-sm border border-warning/30 bg-warning/10 text-warning font-mono text-[10.5px]">
+                  <Key className="w-3 h-3" strokeWidth={1.5} />
                   pk: {table.primary_key}
                 </span>
               )}
@@ -808,16 +806,15 @@ export function LookupTableView() {
             {table.description && (
               <p className="text-[12px] text-muted-foreground mt-0.5">{table.description}</p>
             )}
-            <div className="mt-1.5 flex items-center gap-2 text-[10.5px] font-mono text-muted-foreground flex-wrap">
-              <span className="tabular-nums text-foreground/80">{total.toLocaleString()}</span>
-              <span>rows</span>
-              <span className="text-muted-foreground/50">·</span>
-              <span className="tabular-nums text-foreground/80">{displayColumns.length}</span>
-              <span>cols</span>
-              <span className="text-muted-foreground/50">·</span>
+            <div className="mt-1.5 flex items-center gap-x-3 gap-y-1 text-[11px] text-muted-foreground flex-wrap">
+              <span>
+                <span className="font-mono tabular-nums text-foreground/80">{total.toLocaleString()}</span> rows
+              </span>
+              <span>
+                <span className="font-mono tabular-nums text-foreground/80">{displayColumns.length}</span> cols
+              </span>
               <SourceTag source={source} />
-              <span className="text-muted-foreground/50">·</span>
-              <span>updated {formatUTC(table.updated_at)}</span>
+              <span className="font-mono text-[10.5px]">updated {formatUTC(table.updated_at)}</span>
             </div>
           </div>
           <div className="flex items-center gap-1.5 shrink-0">
@@ -825,9 +822,9 @@ export function LookupTableView() {
               <button
                 type="button"
                 onClick={() => navigate(`/rules/lookup-tables/new?update=${encodeURIComponent(table.name)}`)}
-                className="h-[30px] px-3 rounded-md border border-border text-[12px] font-mono text-foreground/80 hover:text-foreground hover:border-border/80 flex items-center gap-1.5"
+                className="h-[30px] px-3 rounded-md border border-border text-[12px] text-foreground/80 hover:text-foreground hover:border-border/80 flex items-center gap-1.5"
               >
-                <RefreshCw className="w-[12px] h-[12px]" strokeWidth={2} />
+                <RefreshCw className="w-[12px] h-[12px]" strokeWidth={1.5} />
                 Replace data
               </button>
             )}
@@ -842,7 +839,7 @@ export function LookupTableView() {
                   : 'border-border text-muted-foreground hover:text-foreground hover:border-border/80'
               }`}
             >
-              <PanelRight className="w-[14px] h-[14px]" strokeWidth={2} />
+              <PanelRight className="w-[14px] h-[14px]" strokeWidth={1.5} />
             </button>
           </div>
         </div>
@@ -851,30 +848,30 @@ export function LookupTableView() {
       {/* Ingestion Section */}
       {!ingestionLoading && (
         <Collapsible open={ingestionOpen} onOpenChange={setIngestionOpen}>
-          <Card className="rounded-lg border border-border bg-card shadow-none">
+          <Card className="rounded-md border border-border bg-card shadow-none">
             <CollapsibleTrigger asChild>
-              <button className="w-full flex items-center justify-between px-3 py-2.5 hover:bg-foreground/[0.02] rounded-lg transition-colors">
+              <button className="w-full flex items-center justify-between px-3 py-2.5 hover:bg-foreground/[0.02] rounded-md transition-colors">
                 <div className="flex items-center gap-2.5">
-                  <Download className="w-3.5 h-3.5 text-muted-foreground" strokeWidth={2} />
+                  <Download className="w-3.5 h-3.5 text-muted-foreground" strokeWidth={1.5} />
                   <span className="text-[12px] font-medium text-foreground">Automated ingestion</span>
                   {ingestion && (
                     <div className="flex items-center gap-1.5">
                       {getStatusIcon(ingestion.last_run_status)}
-                      <span className={`inline-flex items-center h-[18px] px-1.5 rounded-sm border font-mono text-[10.5px] ${ingestion.enabled ? 'text-[var(--success)] bg-[color-mix(in_srgb,var(--success)_10%,transparent)] border-[color-mix(in_srgb,var(--success)_30%,transparent)]' : 'text-muted-foreground bg-foreground/[0.05] border-border'}`}>
-                        {ingestion.enabled ? 'enabled' : 'disabled'}
+                      <span className={`inline-flex items-center h-[18px] px-1.5 rounded-sm border text-[10.5px] font-medium ${ingestion.enabled ? 'text-success bg-success/10 border-success/30' : 'text-muted-foreground bg-foreground/[0.05] border-border'}`}>
+                        {ingestion.enabled ? 'Enabled' : 'Disabled'}
                       </span>
                       {ingestion.connection_id && (
-                        <span className="inline-flex items-center h-[18px] px-1.5 rounded-sm border border-primary/30 bg-primary/10 text-primary font-mono text-[10.5px]">
-                          vault connection
+                        <span className="inline-flex items-center h-[18px] px-1.5 rounded-sm border border-primary/30 bg-primary/10 text-primary text-[10.5px] font-medium">
+                          Vault connection
                         </span>
                       )}
                     </div>
                   )}
                   {!ingestion && !ingestionForm && (
-                    <span className="text-[11px] font-mono text-muted-foreground">not configured</span>
+                    <span className="text-[11px] text-muted-foreground">Not configured</span>
                   )}
                 </div>
-                <ChevronDown className={`w-3.5 h-3.5 text-muted-foreground transition-transform ${ingestionOpen ? 'rotate-180' : ''}`} strokeWidth={2} />
+                <ChevronDown className={`w-3.5 h-3.5 text-muted-foreground transition-transform ${ingestionOpen ? 'rotate-180' : ''}`} strokeWidth={1.5} />
               </button>
             </CollapsibleTrigger>
             <CollapsibleContent>
@@ -901,18 +898,18 @@ export function LookupTableView() {
                     {ingestion && (
                       <div className="grid gap-3 md:grid-cols-3 pb-3 border-b border-border/50">
                         <div>
-                          <p className="text-[9.5px] font-mono uppercase tracking-wider text-muted-foreground/70 mb-1">Last run</p>
+                          <SectionLabel as="div" className="mb-1">Last run</SectionLabel>
                           <StatusPill status={ingestion.last_run_status} />
                           {ingestion.last_run_at && (
                             <p className="text-[10.5px] font-mono text-muted-foreground mt-1">{formatUTC(ingestion.last_run_at)}</p>
                           )}
                         </div>
                         <div>
-                          <p className="text-[9.5px] font-mono uppercase tracking-wider text-muted-foreground/70 mb-1">Next run</p>
+                          <SectionLabel as="div" className="mb-1">Next run</SectionLabel>
                           {ingestion.next_run_at ? (
                             <p className="text-[11px] font-mono text-foreground/80">{formatUTC(ingestion.next_run_at)}</p>
                           ) : (
-                            <p className="text-[11px] font-mono text-muted-foreground/70 italic">Not scheduled</p>
+                            <p className="text-[11px] text-muted-foreground/70 italic">Not scheduled</p>
                           )}
                         </div>
                         {canEdit && (
@@ -921,15 +918,15 @@ export function LookupTableView() {
                               type="button"
                               onClick={handleTriggerIngestion}
                               disabled={triggering}
-                              className="h-[26px] px-2 rounded-md border border-border text-[11px] font-mono text-foreground/80 hover:text-foreground hover:border-border/80 inline-flex items-center gap-1 disabled:opacity-50"
+                              className="h-[26px] px-2 rounded-md border border-border text-[11px] text-foreground/80 hover:text-foreground hover:border-border/80 inline-flex items-center gap-1 disabled:opacity-50"
                             >
-                              {triggering ? <LoadingIcon className="w-3 h-3" strokeWidth={2} /> : <Play className="w-3 h-3" strokeWidth={2} />}
+                              {triggering ? <LoadingIcon className="w-3 h-3" strokeWidth={1.5} /> : <Play className="w-3 h-3" strokeWidth={1.5} />}
                               Run now
                             </button>
                             <button
                               type="button"
                               onClick={handleToggleIngestion}
-                              className="h-[26px] px-2 rounded-md border border-border text-[11px] font-mono text-foreground/80 hover:text-foreground hover:border-border/80"
+                              className="h-[26px] px-2 rounded-md border border-border text-[11px] text-foreground/80 hover:text-foreground hover:border-border/80"
                             >
                               {ingestion.enabled ? 'Disable' : 'Enable'}
                             </button>
@@ -939,7 +936,7 @@ export function LookupTableView() {
                               className="h-[26px] w-[26px] rounded-md border border-border text-destructive hover:bg-destructive/10 inline-flex items-center justify-center"
                               aria-label="Remove ingestion"
                             >
-                              <Trash2 className="w-3 h-3" strokeWidth={2} />
+                              <Trash2 className="w-3 h-3" strokeWidth={1.5} />
                             </button>
                           </div>
                         )}
@@ -947,7 +944,7 @@ export function LookupTableView() {
                     )}
                     {ingestion?.last_run_error && (
                       <div className="flex items-start gap-2 p-2.5 bg-destructive/5 rounded-md border border-destructive/20">
-                        <CircleAlert className="w-3.5 h-3.5 text-destructive mt-0.5 shrink-0" strokeWidth={2} />
+                        <CircleAlert className="w-3.5 h-3.5 text-destructive mt-0.5 shrink-0" strokeWidth={1.5} />
                         <p className="text-[11px] font-mono text-destructive">{ingestion.last_run_error}</p>
                       </div>
                     )}
@@ -956,9 +953,9 @@ export function LookupTableView() {
                     {ingestionForm && (
                       <fieldset disabled={!canEdit} className="space-y-3 disabled:opacity-80">
                         <div className="space-y-1.5">
-                          <Label className="text-[10px] font-mono uppercase tracking-wider text-muted-foreground/70">Source URL</Label>
+                          <Label className="text-[11px] font-medium text-muted-foreground">Source URL</Label>
                           <div className="flex items-center gap-2">
-                            <Globe className="w-3.5 h-3.5 text-muted-foreground shrink-0" strokeWidth={2} />
+                            <Globe className="w-3.5 h-3.5 text-muted-foreground shrink-0" strokeWidth={1.5} />
                             <Input
                               value={ingestionForm.url}
                               onChange={(e) => {
@@ -972,7 +969,7 @@ export function LookupTableView() {
                         </div>
 
                         {/* Connection (saved vault credential) + legacy inline auth headers fallback */}
-                        <div className="space-y-2 rounded-md border border-border/70 bg-foreground/[0.015] p-2.5">
+                        <div className="space-y-2.5 border-t border-border/60 pt-3">
                           <VaultConnectionSelect
                             label="Connection"
                             value={ingestionForm.connection_id || undefined}
@@ -991,9 +988,9 @@ export function LookupTableView() {
                           {!ingestionForm.connection_id && ingestionForm.auth_headers.length > 0 && (
                             <div
                               data-testid="legacy-inline-headers-hint"
-                              className="flex items-start gap-2 rounded-md border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-700 dark:text-amber-300"
+                              className="flex items-start gap-2 rounded-sm bg-warning/10 px-2.5 py-1.5 text-[11px] text-warning"
                             >
-                              <CircleAlert className="w-3.5 h-3.5 mt-0.5 shrink-0" strokeWidth={1.75} />
+                              <CircleAlert className="w-3.5 h-3.5 mt-0.5 shrink-0" strokeWidth={1.5} />
                               <span>
                                 Using legacy inline auth headers. Select a saved Connection above to migrate outbound credentials to the vault.
                               </span>
@@ -1001,7 +998,7 @@ export function LookupTableView() {
                           )}
 
                           {ingestionForm.connection_id && ingestionForm.auth_headers.length > 0 && canEdit && (
-                            <div className="flex items-center justify-between gap-2 rounded-md border border-border/60 bg-background/60 px-2.5 py-1.5 text-[10.5px] font-mono text-muted-foreground">
+                            <div className="flex items-center justify-between gap-2 rounded-sm bg-muted/40 px-2.5 py-1.5 text-[11px] text-muted-foreground">
                               <span>
                                 {ingestionForm.auth_headers.length} inline header{ingestionForm.auth_headers.length === 1 ? '' : 's'} will overlay the connection.
                               </span>
@@ -1017,9 +1014,9 @@ export function LookupTableView() {
 
                           {ingestionForm.auth_headers.length > 0 && (
                             <div className="space-y-1.5" data-testid="lookup-inline-auth-headers">
-                              <div className="text-[10px] font-mono uppercase tracking-wider text-muted-foreground/70">
+                              <SectionLabel as="div">
                                 Inline auth headers {ingestionForm.connection_id ? '(optional override)' : '(legacy)'}
-                              </div>
+                              </SectionLabel>
                               {ingestionForm.auth_headers.map((row, idx) => {
                                 const isRedacted = row.value === '***REDACTED***';
                                 return (
@@ -1063,7 +1060,7 @@ export function LookupTableView() {
                                         className="h-[28px] w-[28px] shrink-0 rounded-md border border-border text-muted-foreground hover:text-destructive inline-flex items-center justify-center"
                                         aria-label={`Remove header ${row.key || idx + 1}`}
                                       >
-                                        <X className="w-3 h-3" strokeWidth={2} />
+                                        <X className="w-3 h-3" strokeWidth={1.5} />
                                       </button>
                                     )}
                                   </div>
@@ -1076,16 +1073,16 @@ export function LookupTableView() {
                             <button
                               type="button"
                               onClick={() => updateInlineAuthHeaders([...ingestionForm.auth_headers, { key: '', value: '' }])}
-                              className="inline-flex items-center gap-1 text-[10.5px] font-mono text-muted-foreground hover:text-foreground"
+                              className="inline-flex items-center gap-1 text-[11px] text-muted-foreground hover:text-foreground"
                             >
-                              <Plus className="w-3 h-3" strokeWidth={2} />
+                              <Plus className="w-3 h-3" strokeWidth={1.5} />
                               {ingestionForm.auth_headers.length > 0 ? 'Add another header' : 'Add inline auth header (optional)'}
                             </button>
                           )}
                         </div>
 
-                        <div className="space-y-1.5">
-                          <Label className="text-[10px] font-mono uppercase tracking-wider text-muted-foreground/70">Schedule</Label>
+                        <div className="space-y-1.5 border-t border-border/60 pt-3">
+                          <Label className="text-[11px] font-medium text-muted-foreground">Schedule</Label>
                           <div className="flex gap-2">
                             <Input
                               value={ingestionForm.cron_expression}
@@ -1106,13 +1103,13 @@ export function LookupTableView() {
                               </SelectContent>
                             </Select>
                           </div>
-                          {cronDescription && <p className="text-[10.5px] font-mono text-[var(--success)]">{cronDescription}</p>}
-                          {cronError && <p className="text-[10.5px] font-mono text-destructive">{cronError}</p>}
+                          {cronDescription && <p className="text-[11px] text-success">{cronDescription}</p>}
+                          {cronError && <p className="text-[11px] text-destructive">{cronError}</p>}
                         </div>
 
                         <div className="grid grid-cols-2 gap-3">
                           <div className="space-y-1.5">
-                            <Label className="text-[10px] font-mono uppercase tracking-wider text-muted-foreground/70">Format</Label>
+                            <Label className="text-[11px] font-medium text-muted-foreground">Format</Label>
                             <Select value={ingestionForm.format} onValueChange={(v) => updateIngestionField('format', v as FileFormat)}>
                               <SelectTrigger className="border-border rounded-md h-[30px] text-[12px]">
                                 <SelectValue />
@@ -1125,7 +1122,7 @@ export function LookupTableView() {
                             </Select>
                           </div>
                           <div className="space-y-1.5">
-                            <Label className="text-[10px] font-mono uppercase tracking-wider text-muted-foreground/70">Mode</Label>
+                            <Label className="text-[11px] font-medium text-muted-foreground">Mode</Label>
                             <Select value={ingestionForm.mode} onValueChange={(v) => updateIngestionField('mode', v as 'replace' | 'append')}>
                               <SelectTrigger className="border-border rounded-md h-[30px] text-[12px]">
                                 <SelectValue />
@@ -1178,7 +1175,7 @@ export function LookupTableView() {
                                 setCronDescription('');
                                 setCronError('');
                               }}
-                              className="flex-1 h-[30px] px-3 rounded-md border border-border text-[12px] font-mono text-foreground/80 hover:text-foreground hover:border-border/80"
+                              className="flex-1 h-[30px] px-3 rounded-md border border-border text-[12px] text-foreground/80 hover:text-foreground hover:border-border/80"
                             >
                               {ingestion ? 'Discard changes' : 'Cancel'}
                             </button>
@@ -1188,7 +1185,7 @@ export function LookupTableView() {
                               disabled={savingIngestion || !ingestionForm.url || !ingestionForm.cron_expression}
                               className="flex-1 h-[30px] px-3 rounded-md bg-primary text-[var(--brand-ink)] hover:bg-primary/90 text-[12px] font-semibold inline-flex items-center justify-center gap-1.5 disabled:opacity-50"
                             >
-                              {savingIngestion ? <LoadingIcon className="w-3.5 h-3.5" strokeWidth={2} /> : <Save className="w-3.5 h-3.5" strokeWidth={2} />}
+                              {savingIngestion ? <LoadingIcon className="w-3.5 h-3.5" strokeWidth={1.5} /> : <Save className="w-3.5 h-3.5" strokeWidth={1.5} />}
                               Save
                             </button>
                           </div>
@@ -1217,7 +1214,7 @@ export function LookupTableView() {
       {/* Search bar — lookup by primary key */}
       <div className="flex items-center gap-2">
         <div className="relative flex-1 max-w-md">
-          <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 w-3 h-3 text-muted-foreground" strokeWidth={2} />
+          <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 w-3 h-3 text-muted-foreground" strokeWidth={1.5} />
           <input
             type="search"
             placeholder={`lookup by ${keyField || 'value'}…`}
@@ -1233,13 +1230,13 @@ export function LookupTableView() {
           disabled={queryLoading || !searchValue.trim()}
           className="h-[30px] px-3 rounded-md bg-primary text-[var(--brand-ink)] hover:bg-primary/90 text-[12px] font-semibold inline-flex items-center disabled:opacity-50"
         >
-          {queryLoading ? <LoadingIcon className="w-3.5 h-3.5" strokeWidth={2} /> : 'Search'}
+          {queryLoading ? <LoadingIcon className="w-3.5 h-3.5" strokeWidth={1.5} /> : 'Search'}
         </button>
         {searched && (
           <button
             type="button"
             onClick={clearSearch}
-            className="h-[30px] px-3 rounded-md border border-border text-[12px] font-mono text-muted-foreground hover:text-foreground hover:border-border/80"
+            className="h-[30px] px-3 rounded-md border border-border text-[12px] text-muted-foreground hover:text-foreground hover:border-border/80"
           >
             Clear
           </button>
@@ -1249,9 +1246,9 @@ export function LookupTableView() {
           <button
             type="button"
             onClick={() => setPasteDialogOpen(true)}
-            className="h-[30px] px-3 rounded-md border border-border text-[12px] font-mono text-foreground/80 hover:text-foreground hover:border-border/80 inline-flex items-center gap-1.5"
+            className="h-[30px] px-3 rounded-md border border-border text-[12px] text-foreground/80 hover:text-foreground hover:border-border/80 inline-flex items-center gap-1.5"
           >
-            <ClipboardPaste className="w-3.5 h-3.5" strokeWidth={2} />
+            <ClipboardPaste className="w-3.5 h-3.5" strokeWidth={1.5} />
             Paste
           </button>
         )}
@@ -1261,17 +1258,17 @@ export function LookupTableView() {
       {searched && (
         <div>
           {notFound ? (
-            <div className="flex items-center gap-2 text-muted-foreground py-2 text-[11.5px] font-mono">
-              <CircleAlert className="w-3.5 h-3.5" strokeWidth={2} />
-              <span>No match found for &quot;{searchValue}&quot;</span>
+            <div className="flex items-center gap-2 text-muted-foreground py-2 text-[11.5px]">
+              <CircleAlert className="w-3.5 h-3.5" strokeWidth={1.5} />
+              <span>No match found for <span className="font-mono text-foreground/80">&quot;{searchValue}&quot;</span></span>
             </div>
           ) : searchResult ? (
-            <div className="rounded-lg border border-border bg-card overflow-hidden">
+            <div className="rounded-md border border-border bg-card overflow-hidden">
               <Table>
                 <TableHeader>
                   <TableRow className="border-border hover:bg-transparent">
-                    <TableHead className="text-muted-foreground font-mono text-[10px] uppercase tracking-wider w-1/3 h-[28px]">Field</TableHead>
-                    <TableHead className="text-muted-foreground font-mono text-[10px] uppercase tracking-wider h-[28px]">Value</TableHead>
+                    <TableHead className="text-muted-foreground text-[11px] font-medium w-1/3 h-[28px]">Field</TableHead>
+                    <TableHead className="text-muted-foreground text-[11px] font-medium h-[28px]">Value</TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
@@ -1293,27 +1290,27 @@ export function LookupTableView() {
       {/* Spreadsheet Grid */}
       <div
         ref={gridRef}
-        className="rounded-lg border border-border overflow-x-auto bg-card"
+        className="rounded-md border border-border overflow-x-auto bg-card"
         onPaste={handleGridPaste}
       >
         <table className="w-full border-collapse font-mono text-[11px]">
           <thead>
             <tr className="border-b border-border">
               {/* Row number header */}
-              <th className="w-10 min-w-[40px] h-[28px] px-2 py-0 bg-foreground/[0.02] border-r border-border text-center text-[9px] text-muted-foreground font-normal select-none" />
+              <th className="w-10 min-w-[40px] h-[28px] px-2 py-0 bg-foreground/[0.02] border-r border-border text-center text-[10.5px] text-muted-foreground font-normal select-none" />
               {displayColumns.map((col) => (
                 <th
                   key={col.name}
                   className="min-w-[140px] h-[28px] border-r border-border bg-foreground/[0.02] px-2.5 py-1.5 text-left select-none"
                 >
                   <div className="flex items-center gap-1.5">
-                    <span className="text-[10.5px] text-foreground truncate">
+                    <span className="text-[11px] font-medium text-foreground truncate">
                       {col.name}
                     </span>
                     {col.name === table.primary_key && (
-                      <Key className="w-3 h-3 text-[var(--warning)] shrink-0" strokeWidth={2} />
+                      <Key className="w-3 h-3 text-warning shrink-0" strokeWidth={1.5} />
                     )}
-                    <span className="text-[9.5px] text-muted-foreground/70 ml-auto shrink-0 uppercase tracking-wider">
+                    <span className="text-[10.5px] font-normal text-muted-foreground/70 ml-auto shrink-0">
                       {col.data_type}
                     </span>
                   </div>
@@ -1328,16 +1325,17 @@ export function LookupTableView() {
               return (
                 <tr key={rowId} className="border-b border-border/40 group/row hover:bg-foreground/[0.02]">
                   {/* Row number / delete */}
-                  <td className="w-10 min-w-[40px] h-[24px] px-2 py-0 bg-foreground/[0.02] border-r border-border/50 text-center text-[9.5px] text-muted-foreground select-none relative tabular-nums">
+                  <td className="w-10 min-w-[40px] h-[24px] px-2 py-0 bg-foreground/[0.02] border-r border-border/50 text-center text-[10.5px] text-muted-foreground select-none relative tabular-nums">
                     {canEdit ? (
                       <>
-                        <span className="group-hover/row:hidden">{rowNum}</span>
+                        <span className="group-hover/row:hidden group-focus-within/row:hidden">{rowNum}</span>
                         <button
                           onClick={() => confirmDelete(rowId)}
-                          className="hidden group-hover/row:flex items-center justify-center w-full text-muted-foreground hover:text-destructive transition-colors"
+                          className="hidden group-hover/row:flex group-focus-within/row:flex items-center justify-center w-full text-muted-foreground hover:text-destructive transition-colors"
                           title="Delete row"
+                          aria-label={`Delete row ${rowNum}`}
                         >
-                          <X className="w-3 h-3" strokeWidth={2} />
+                          <X className="w-3 h-3" strokeWidth={1.5} />
                         </button>
                       </>
                     ) : (
@@ -1389,7 +1387,7 @@ export function LookupTableView() {
                     className="text-muted-foreground hover:text-destructive transition-colors"
                     title="Cancel"
                   >
-                    <X className="w-3 h-3" strokeWidth={2} />
+                    <X className="w-3 h-3" strokeWidth={1.5} />
                   </button>
                 </td>
                 {displayColumns.map((col, colIdx) => (
@@ -1422,15 +1420,15 @@ export function LookupTableView() {
                     data-testid="lookup-add-row"
                     disabled={addingRow}
                   >
-                    <Plus className="w-3 h-3" strokeWidth={2} />
+                    <Plus className="w-3 h-3" strokeWidth={1.5} />
                   </button>
                 </td>
                 <td
                   colSpan={displayColumns.length}
-                  className="text-[10.5px] text-muted-foreground px-2.5 py-1.5 h-[26px] cursor-pointer hover:text-foreground transition-colors"
+                  className="font-sans text-[11px] text-muted-foreground px-2.5 py-1.5 h-[26px] cursor-pointer hover:text-foreground transition-colors"
                   onClick={() => !addingRow && startAddRow()}
                 >
-                  {addingRow ? 'type values and press Enter to save' : 'click to add a row, or paste data (Ctrl+V)'}
+                  {addingRow ? 'Type values and press Enter to save' : 'Click to add a row, or paste data (Ctrl+V)'}
                 </td>
               </tr>
             )}
@@ -1441,27 +1439,27 @@ export function LookupTableView() {
       {/* Pagination */}
       {totalPages > 1 && (
         <div className="flex items-center justify-between">
-          <p className="text-[11px] font-mono text-muted-foreground">
-            Page <span className="tabular-nums text-foreground/80">{page}</span> of <span className="tabular-nums text-foreground/80">{totalPages}</span>
+          <p className="text-[11px] text-muted-foreground">
+            Page <span className="font-mono tabular-nums text-foreground/80">{page}</span> of <span className="font-mono tabular-nums text-foreground/80">{totalPages}</span>
           </p>
           <div className="flex items-center gap-1.5">
             <button
               type="button"
               onClick={() => setPage((p) => Math.max(1, p - 1))}
               disabled={page <= 1}
-              className="h-[28px] px-2.5 rounded-md border border-border text-[11.5px] font-mono text-foreground/80 hover:text-foreground hover:border-border/80 inline-flex items-center gap-1 disabled:opacity-40"
+              className="h-[28px] px-2.5 rounded-md border border-border text-[11.5px] text-foreground/80 hover:text-foreground hover:border-border/80 inline-flex items-center gap-1 disabled:opacity-40"
             >
-              <ChevronLeft className="w-3 h-3" strokeWidth={2} />
+              <ChevronLeft className="w-3 h-3" strokeWidth={1.5} />
               Previous
             </button>
             <button
               type="button"
               onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
               disabled={page >= totalPages}
-              className="h-[28px] px-2.5 rounded-md border border-border text-[11.5px] font-mono text-foreground/80 hover:text-foreground hover:border-border/80 inline-flex items-center gap-1 disabled:opacity-40"
+              className="h-[28px] px-2.5 rounded-md border border-border text-[11.5px] text-foreground/80 hover:text-foreground hover:border-border/80 inline-flex items-center gap-1 disabled:opacity-40"
             >
               Next
-              <ChevronRight className="w-3 h-3" strokeWidth={2} />
+              <ChevronRight className="w-3 h-3" strokeWidth={1.5} />
             </button>
           </div>
         </div>
@@ -1503,15 +1501,18 @@ export function LookupTableView() {
 
             {parsedPasteRows.length > 0 && (
               <div>
-                <p className="text-[10.5px] font-mono uppercase tracking-wider text-muted-foreground/70 mb-1.5">
-                  Preview · <span className="tabular-nums text-foreground/80">{parsedPasteRows.length}</span> row{parsedPasteRows.length !== 1 ? 's' : ''} parsed
-                </p>
+                <div className="flex items-center gap-2 text-[11px] text-muted-foreground mb-1.5">
+                  <SectionLabel as="div">Preview</SectionLabel>
+                  <span>
+                    <span className="font-mono tabular-nums text-foreground/80">{parsedPasteRows.length}</span> row{parsedPasteRows.length !== 1 ? 's' : ''} parsed
+                  </span>
+                </div>
                 <div className="rounded-md border border-border bg-card overflow-x-auto max-h-[200px]">
                   <Table>
                     <TableHeader>
                       <TableRow className="border-border hover:bg-transparent">
                         {displayColumns.map((col) => (
-                          <TableHead key={col.name} className="text-muted-foreground font-mono text-[10px] uppercase tracking-wider whitespace-nowrap h-[26px]">
+                          <TableHead key={col.name} className="text-muted-foreground font-mono text-[11px] font-medium whitespace-nowrap h-[26px]">
                             {col.name}
                           </TableHead>
                         ))}
@@ -1529,7 +1530,7 @@ export function LookupTableView() {
                       ))}
                       {parsedPasteRows.length > 10 && (
                         <TableRow className="border-border/40">
-                          <TableCell colSpan={displayColumns.length} className="text-center text-muted-foreground text-[10.5px] font-mono py-2">
+                          <TableCell colSpan={displayColumns.length} className="text-center text-muted-foreground text-[11px] py-2">
                             …and {parsedPasteRows.length - 10} more rows
                           </TableCell>
                         </TableRow>
@@ -1545,7 +1546,7 @@ export function LookupTableView() {
             <button
               type="button"
               onClick={() => { setPasteDialogOpen(false); setPasteText(''); setParsedPasteRows([]); }}
-              className="h-[30px] px-3 rounded-md border border-border text-[12px] font-mono text-foreground/80 hover:text-foreground hover:border-border/80"
+              className="h-[30px] px-3 rounded-md border border-border text-[12px] text-foreground/80 hover:text-foreground hover:border-border/80"
             >
               Cancel
             </button>
@@ -1629,13 +1630,13 @@ interface DetailInspectorProps {
 /**
  * Two-letter initials for an avatar — first letter of the first and last
  * whitespace-separated tokens of the display name. Falls back to the first
- * two letters of the name when there's only one token, and to `··` when no
+ * two letters of the name when there's only one token, and to `—` when no
  * name is available.
  */
 function ownerInitials(name: string | undefined): string {
-  if (!name) return '··';
+  if (!name) return '—';
   const parts = name.trim().split(/\s+/).filter(Boolean);
-  if (parts.length === 0) return '··';
+  if (parts.length === 0) return '—';
   if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
   const first = parts[0]?.[0] ?? '';
   const last = parts[parts.length - 1]?.[0] ?? '';
@@ -1661,13 +1662,13 @@ function DetailInspector({
   return (
     <aside className="w-[280px] shrink-0 border-l border-border flex flex-col overflow-hidden bg-card/30">
       <div className="shrink-0 h-[36px] px-3 flex items-center border-b border-border">
-        <span className="text-[10px] font-mono uppercase tracking-wider text-muted-foreground">Details</span>
+        <SectionLabel as="div">Details</SectionLabel>
       </div>
       <div className="flex-1 min-h-0 overflow-y-auto p-4 flex flex-col gap-4">
         <InspectorSection label="Source">
           <div className="flex items-center gap-2 mb-1">
             <SourceTag source={source} />
-            <span className="text-[11px] font-mono text-muted-foreground">· {SOURCE_LABELS[source]}</span>
+            <span className="text-[11px] text-muted-foreground">{SOURCE_LABELS[source]}</span>
           </div>
           <div className="text-[10.5px] font-mono text-muted-foreground/80 break-all">{sourceDetail}</div>
           {canEdit && source === 'url' && ingestion && (
@@ -1675,10 +1676,10 @@ function DetailInspector({
               type="button"
               onClick={onTrigger}
               disabled={triggering}
-              className="mt-2 w-full h-[26px] rounded-md border border-border text-[11px] font-mono text-foreground/80 hover:text-foreground hover:border-border/80 inline-flex items-center justify-center gap-1.5 disabled:opacity-50"
+              className="mt-2 w-full h-[26px] rounded-md border border-border text-[11px] text-foreground/80 hover:text-foreground hover:border-border/80 inline-flex items-center justify-center gap-1.5 disabled:opacity-50"
             >
-              {triggering ? <LoadingIcon className="w-3 h-3" strokeWidth={2} /> : <RefreshCw className="w-3 h-3" strokeWidth={2} />}
-              refresh now
+              {triggering ? <LoadingIcon className="w-3 h-3" strokeWidth={1.5} /> : <RefreshCw className="w-3 h-3" strokeWidth={1.5} />}
+              Refresh now
             </button>
           )}
         </InspectorSection>
@@ -1687,10 +1688,10 @@ function DetailInspector({
 
         <InspectorSection label="Stats">
           <div className="grid grid-cols-2 gap-y-2 gap-x-3">
-            <MetaPill label="rows" value={total.toLocaleString()} />
-            <MetaPill label="size" value={formatBytes(table.size_bytes)} />
-            <MetaPill label="cols" value={cols.length} />
-            <MetaPill label="format" value={format} />
+            <MetaPill label="Rows" value={total.toLocaleString()} />
+            <MetaPill label="Size" value={formatBytes(table.size_bytes)} />
+            <MetaPill label="Columns" value={cols.length} />
+            <MetaPill label="Format" value={format} />
           </div>
         </InspectorSection>
 
@@ -1702,13 +1703,13 @@ function DetailInspector({
               {table.created_by ? (
                 <>
                   <span
-                    className="w-[20px] h-[20px] rounded-full bg-primary/10 border border-primary/30 text-primary flex items-center justify-center font-mono font-semibold text-[9px] shrink-0"
+                    className="w-[20px] h-[20px] rounded-full bg-primary/10 border border-primary/30 text-primary flex items-center justify-center font-mono font-semibold text-[10px] shrink-0"
                     title={table.created_by.email}
                   >
                     {ownerInitials(table.created_by.name)}
                   </span>
                   <span
-                    className="text-[11.5px] font-mono text-foreground/90 truncate"
+                    className="text-[12px] text-foreground/90 truncate"
                     title={table.created_by.email}
                   >
                     {table.created_by.name || table.created_by.email}
@@ -1716,10 +1717,10 @@ function DetailInspector({
                 </>
               ) : (
                 <>
-                  <span className="w-[20px] h-[20px] rounded-full bg-foreground/[0.06] border border-border text-muted-foreground/60 flex items-center justify-center font-mono font-semibold text-[9px] shrink-0">
-                    ··
+                  <span className="w-[20px] h-[20px] rounded-full bg-foreground/[0.06] border border-border text-muted-foreground/60 flex items-center justify-center text-[10px] shrink-0">
+                    —
                   </span>
-                  <span className="text-[11.5px] font-mono text-muted-foreground/60 truncate">—</span>
+                  <span className="text-[12px] text-muted-foreground/60 truncate">—</span>
                 </>
               )}
             </div>
@@ -1732,18 +1733,17 @@ function DetailInspector({
             <div className="h-px bg-border" />
 
             <InspectorSection label="Usage">
-              <div className="rounded-md border border-border bg-card p-2.5">
-                <div className="flex items-baseline gap-1">
+              <div className="space-y-1">
+                <div className="flex items-baseline gap-1.5">
                   {usage == null ? (
                     <span className="text-[20px] font-semibold text-muted-foreground/40 tabular-nums leading-none">—</span>
                   ) : (
-                    <span className={`text-[20px] font-semibold tabular-nums leading-none ${usage.length === 0 ? 'text-muted-foreground/60' : 'text-foreground'}`}>
+                    <span className={`font-mono text-[20px] font-semibold tabular-nums leading-none ${usage.length === 0 ? 'text-muted-foreground/60' : 'text-foreground'}`}>
                       {usage.length}
                     </span>
                   )}
-                  <span className="text-[10.5px] font-mono text-muted-foreground">rule{usage?.length === 1 ? '' : 's'}</span>
+                  <span className="text-[11px] text-muted-foreground">rule{usage?.length === 1 ? '' : 's'} referencing this table</span>
                 </div>
-                <div className="text-[9.5px] font-mono text-muted-foreground/70 mt-0.5">reference this table</div>
                 {usage && usage.length > 0 && (
                   <ul className="mt-2 pt-2 border-t border-border/50 space-y-1">
                     {usage.map((u) => (
@@ -1772,9 +1772,9 @@ function DetailInspector({
               <button
                 type="button"
                 onClick={onDelete}
-                className="w-full h-[26px] px-2.5 rounded-md border border-destructive/30 text-[11px] font-mono text-destructive hover:bg-destructive/10 text-left"
+                className="w-full h-[26px] px-2.5 rounded-md border border-destructive/30 text-[11px] text-destructive hover:bg-destructive/10 text-left"
               >
-                delete permanently
+                Delete permanently
               </button>
             </InspectorSection>
           </>
@@ -1787,7 +1787,7 @@ function DetailInspector({
 function InspectorSection({ label, children }: { label: string; children: ReactNode }) {
   return (
     <div>
-      <div className="text-[9.5px] font-mono uppercase tracking-wider text-muted-foreground/70 mb-1.5">{label}</div>
+      <SectionLabel as="div" className="mb-1.5">{label}</SectionLabel>
       {children}
     </div>
   );
@@ -1796,8 +1796,8 @@ function InspectorSection({ label, children }: { label: string; children: ReactN
 function MetaPill({ label, value }: { label: string; value: ReactNode }) {
   return (
     <div className="flex flex-col gap-0.5">
-      <span className="text-[9.5px] font-mono uppercase tracking-wider text-muted-foreground/60">{label}</span>
-      <span className="text-[11.5px] font-mono text-foreground/90 truncate">{value}</span>
+      <span className="text-[10.5px] text-muted-foreground">{label}</span>
+      <span className="text-[11.5px] font-mono tabular-nums text-foreground/90 truncate">{value}</span>
     </div>
   );
 }
@@ -1811,7 +1811,7 @@ function formatBytes(bytes: number): string {
 
 function CellDisplay({ value }: { value: unknown }) {
   if (value === null || value === undefined) {
-    return <span className="text-muted-foreground/40">·</span>;
+    return <span className="text-muted-foreground/40">—</span>;
   }
 
   if (typeof value === 'object') {

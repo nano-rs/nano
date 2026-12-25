@@ -22,7 +22,8 @@ test('lists each removed source with its deleted log source and volumes', () => 
     />,
   );
   expect(screen.getByText('Removed sources')).toBeTruthy();
-  expect(screen.getByText('1 deleted source · data still in window, not monitored')).toBeTruthy();
+  expect(screen.getByText('1 deleted source')).toBeTruthy();
+  expect(screen.getByText('Data still in window, not monitored')).toBeTruthy();
   expect(screen.getByText('aws_cloudtrail')).toBeTruthy();
   expect(screen.getByText('AWS CloudTrail (OCSF)')).toBeTruthy();
   expect(screen.getByText('prior 5,000')).toBeTruthy();

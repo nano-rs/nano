@@ -42,6 +42,7 @@ const FALLBACK_CAPABILITIES: CapabilitiesContextValue = {
     complianceExport: false,
     hunts: false,
     storageTiering: false,
+    continuousBaselines: false,
   },
 };
 
@@ -62,6 +63,10 @@ async function fetchCapabilities(): Promise<CapabilitiesContextValue> {
   // Same for `threatIntel` (NAN-4931): an older API answers without it.
   if (typeof body.capabilities?.threatIntel !== 'boolean') {
     body.capabilities = { ...body.capabilities, threatIntel: false };
+  }
+  // `continuousBaselines` is true only on `nano/spool`; legacy ClickHouse / older APIs omit it.
+  if (typeof body.capabilities?.continuousBaselines !== 'boolean') {
+    body.capabilities = { ...body.capabilities, continuousBaselines: false };
   }
   return body;
 }

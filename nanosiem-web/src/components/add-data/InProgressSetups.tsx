@@ -11,6 +11,7 @@ import { Link } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Button } from '@/components/ui/button';
 import { ConfirmDialog } from '@/components/ui/confirm-dialog';
+import { SectionLabel } from '@/components/ui/section-label';
 import { useAuth } from '@/contexts/AuthContext';
 import { useToast } from '@/hooks/use-toast';
 import { STAGE_LABEL, isResumable } from '@/lib/add-feed-session';
@@ -61,7 +62,7 @@ export function InProgressSetups() {
 
   return (
     <div className="border-b border-border px-4 py-3" data-testid="in-progress-setups">
-      <div className="text-[10px] font-mono uppercase tracking-wider text-muted-foreground mb-1.5">In progress</div>
+      <SectionLabel as="div" className="mb-1.5">In progress</SectionLabel>
       <ul className="divide-y divide-border rounded-md border border-border">
         {own.map((s) => (
           <li key={s.id} className="flex items-center gap-3 px-3 h-7 text-[12px]" data-testid="in-progress-own">

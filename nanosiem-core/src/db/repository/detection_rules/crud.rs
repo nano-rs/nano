@@ -27,8 +27,8 @@ impl DetectionRuleRepository {
         let initial_mode = rule.mode.unwrap_or(RuleMode::Staging);
         let result = sqlx::query_as::<_, DetectionRule>(
             r#"
-            INSERT INTO detection_rules (name, description, query, severity, mitre_tactics, mitre_techniques, schedule_cron, mode, narrative, reference_url, author, tags, ai_generated, realtime_enabled, risk_score, risk_entity_field, risk_modifiers, detection_mode, lookback_minutes, auto_tuning_enabled, auto_tuning_min_confidence, auto_tuning_critical, ai_triage_hints, folder, case_visibility, alert_mode, case_assigned_group, playbook_selector_mode, playbook_id, dataset, source_path, source_repo_url, alert_cooldown_minutes, paused_from_mode)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34)
+            INSERT INTO detection_rules (name, description, query, severity, mitre_tactics, mitre_techniques, schedule_cron, mode, narrative, reference_url, author, tags, ai_generated, realtime_enabled, risk_score, risk_entity_field, risk_modifiers, detection_mode, lookback_minutes, auto_tuning_enabled, auto_tuning_min_confidence, auto_tuning_critical, ai_triage_hints, folder, case_visibility, alert_mode, case_assigned_group, playbook_selector_mode, playbook_id, dataset, source_path, source_repo_url, alert_cooldown_minutes, paused_from_mode, baseline_version)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35)
             RETURNING *
             "#,
         )
@@ -75,6 +75,7 @@ impl DetectionRuleRepository {
         // the historical resume-to-alerting behavior for that compatibility
         // case while all real pause transitions persist their exact origin.
         .bind((initial_mode == RuleMode::Paused).then_some("alerting"))
+        .bind(&rule.baseline_version)
         .fetch_one(&self.pool)
         .await
         .map_err(map_rule_write_error)?;
@@ -197,6 +198,7 @@ impl DetectionRuleRepository {
                 -- NAN-1805: COALESCE patch semantics — send 0 to disable the
                 -- cooldown; None leaves the stored value unchanged.
                 alert_cooldown_minutes = COALESCE($37, alert_cooldown_minutes),
+                baseline_version = COALESCE($38, baseline_version),
                 -- NAN-5424: an edited rule starts a fresh failure streak
                 -- (the old failures were about the old definition).
                 consecutive_failures = 0,
@@ -252,6 +254,7 @@ impl DetectionRuleRepository {
         .bind(&update.source_path) // $35
         .bind(&update.source_repo_url) // $36
         .bind(&update.alert_cooldown_minutes) // $37
+        .bind(&update.baseline_version) // $38
         .fetch_optional(&self.pool)
         .await
         .map_err(map_rule_write_error)?

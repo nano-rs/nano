@@ -556,9 +556,9 @@ pub async fn update_detection(
                 .as_deref()
                 .or(locked_old_rule.dataset.as_deref());
             if let Some(ds) = effective_dataset {
-                if nanosiem_core::query::Dataset::from_selector(ds)
-                    != nanosiem_core::query::Dataset::Logs
-                {
+                let parsed_ds = nanosiem_core::query::Dataset::from_selector(ds)
+                    .map_err(|e| ApiError::ValidationError(e.to_string()))?;
+                if parsed_ds != nanosiem_core::query::Dataset::Logs {
                     return Err(ApiError::ValidationError(format!(
                         "dataset '{ds}' is scheduled-only (only logs rules can use real-time evaluation)"
                     )));
@@ -940,7 +940,7 @@ pub(crate) fn ensure_caller_can_mutate_rule_scope(
 /// - Unscoped callers without `settings:system`: reject any reserved tenant tag.
 /// - Unscoped `settings:system` admins: allow valid non-conflicting tenant tags;
 ///   reject malformed/conflicting tags.
-pub(super) fn reconcile_rule_tags_for_create_caller(
+pub(crate) fn reconcile_rule_tags_for_create_caller(
     auth: &AuthContext,
     tags: Option<Vec<String>>,
 ) -> Result<Option<Vec<String>>, ApiError> {
@@ -1195,6 +1195,7 @@ mod tests {
             source_repo_url: None,
             kind: "standard".into(),
             alert_cooldown_minutes: None,
+            baseline_version: None,
             consecutive_failures: 0,
             failing_since: None,
             last_error: None,
@@ -1518,6 +1519,7 @@ mod tests {
             source_path: None,
             source_repo_url: None,
             alert_cooldown_minutes: None,
+            baseline_version: None,
         }
     }
 

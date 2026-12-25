@@ -6,6 +6,7 @@ import { useNavigate } from 'react-router-dom';
 import { formatDistanceToNow } from 'date-fns';
 import { toast } from 'sonner';
 import {
+  Activity,
   Bell,
   BookOpen,
   CheckCheck,
@@ -63,6 +64,7 @@ export const NOTIFICATION_ICONS: Record<NotificationType, typeof Bell> = {
   search_completed: Search,
   search_failed: XCircle,
   stuck_query_detected: Clock,
+  baseline_episode_escalated: Activity,
   notebook_mention: BookOpen,
   // NAN-1793: a scheduled report finished — link points at the /reports list.
   report_ready: FileText,
@@ -88,6 +90,7 @@ export const NOTIFICATION_TONE: Partial<Record<NotificationType, Tone>> = {
   search_completed: 'good',
   search_failed: 'danger',
   stuck_query_detected: 'warn',
+  baseline_episode_escalated: 'danger',
   search_access_removed: 'warn',
   case_access_removed: 'warn',
   report_ready: 'good',
@@ -191,6 +194,7 @@ const NOTIFICATION_LINK_GATES: LinkGate[] = [
   { prefix: '/automation/settings', permissions: ['settings:system', 'soar:view'], capability: 'soar' },
   { prefix: '/automation', permissions: 'soar:view', capability: 'soar' },
   { prefix: '/risk', permissions: 'risk:view', capability: 'risk' },
+  { prefix: '/baselines', permissions: 'prevalence:view' },
   { prefix: '/prevalence', permissions: 'prevalence:view' },
   { prefix: '/platform/health', permissions: 'settings:system' },
   { prefix: '/ingestion/log-sources/repositories', permissions: 'parsers:view' },

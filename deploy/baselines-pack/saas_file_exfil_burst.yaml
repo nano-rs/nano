@@ -1,0 +1,30 @@
+slug: saas_file_exfil_burst
+name: SaaS cloud drive download / share burst
+description: Detects sudden hourly bursts of SharePoint, OneDrive, or Google Drive file downloads and external sharing events outside a user's baseline.
+family: file
+mode: rate_burst
+privileged: false
+default_enabled: true
+default_shadow: true
+spec:
+  match:
+    class_uids: [6006]
+    source_types: [microsoft_365, google_workspace, gws_drive]
+    where:
+      - field: activity_id
+        op: in
+        values: ["2", "12"]
+  subject:
+    fields:
+      - actor.user.name
+      - actor.user.uid
+    kind: user
+    normalizer: lower
+  thresholds:
+    min_active_days: 3
+    surprise_floor_bits: 6.5
+    burst_multiplier: 4.0
+    burst_floor: 25.0
+    fleet_common_damping: true
+  limits:
+    max_edges_per_tenant: 50000

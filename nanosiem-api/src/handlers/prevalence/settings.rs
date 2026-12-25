@@ -196,11 +196,16 @@ pub async fn update_prevalence_settings(
         .await
         .map_err(prevalence_settings_error_to_response)?;
 
-    // Hot-reload (P0/P1): propagate the updated rarity_threshold immediately to BOTH the
-    // in-process ClickHouse PrevalenceService AND `state.nano_ocsf` (detections, retro-hunts,
-    // API `| prevalence`). Other pods/processes pick up the change within 60s via config polling.
+    // Hot-reload (P0/P1): propagate updated rarity_threshold + tracking toggles immediately to
+    // BOTH the in-process ClickHouse PrevalenceService AND `state.nano_ocsf` (Gear-1, pipes,
+    // detections, retro-hunts, API `| prevalence`). Other pods pick up changes within 60s.
     if let Some(ref nano) = state.nano_ocsf {
-        nano.set_rarity_threshold(updated.rarity_threshold);
+        nano.set_prevalence_settings(
+            updated.rarity_threshold,
+            updated.enable_hash_tracking,
+            updated.enable_domain_tracking,
+            updated.enable_ip_tracking,
+        );
     }
     state
         .prevalence_service

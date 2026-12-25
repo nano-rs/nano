@@ -31,6 +31,7 @@ import {
 import { Button } from '@/components/ui/button';
 import { Checkbox } from '@/components/ui/checkbox';
 import { NumberInput } from '@/components/ui/number-input';
+import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group';
 import { Switch } from '@/components/ui/switch';
 import { Term } from '@/components/ui/term';
 import { LoadingIcon } from '@/components/icons/LoadingIcon';
@@ -567,9 +568,16 @@ export function EtchSettings() {
               </div>
             </div>
 
-            <div
-              role="radiogroup"
+            <RadioGroup
+              name={policyGroupName}
               aria-label="Breaking Change Policy"
+              value={impactPolicy}
+              onValueChange={(next) => {
+                const policy = next as EtchImpactPolicy;
+                if (policy === 'pivt_auto_migrate' && !pivtAvailable) return;
+                handleSelectPolicy(policy);
+              }}
+              disabled={!canEdit || envLockedOff || !enabled}
               className="grid grid-cols-1 gap-2"
             >
               {IMPACT_POLICY_OPTIONS.map((option) => {
@@ -592,16 +600,12 @@ export function EtchSettings() {
                       optionDisabled ? 'opacity-65 cursor-not-allowed' : 'cursor-pointer',
                     )}
                   >
-                    <input
+                    <RadioGroupItem
                       id={radioId}
-                      type="radio"
-                      name={policyGroupName}
                       value={option.value}
                       data-testid={`etch-policy-radio-${option.value}`}
-                      checked={isSelected}
                       disabled={optionDisabled}
-                      onChange={() => handleSelectPolicy(option.value)}
-                      className="mt-0.5 h-3.5 w-3.5 accent-primary shrink-0"
+                      className="mt-0.5"
                     />
                     <div className="min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-2">
@@ -638,7 +642,7 @@ export function EtchSettings() {
                   </label>
                 );
               })}
-            </div>
+            </RadioGroup>
           </div>
 
           {showSurfaceCheckboxes && (

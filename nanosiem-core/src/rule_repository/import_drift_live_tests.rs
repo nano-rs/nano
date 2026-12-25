@@ -64,6 +64,7 @@ fn rule(name: &str) -> NewDetectionRule {
         source_path: None,
         source_repo_url: None,
         alert_cooldown_minutes: None,
+        baseline_version: None,
     }
 }
 

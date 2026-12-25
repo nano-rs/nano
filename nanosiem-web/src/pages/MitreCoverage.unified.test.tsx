@@ -112,7 +112,7 @@ describe('enterprise with hunts:view', () => {
     expect(screen.getByText('Default')).toBeTruthy();
     expect(screen.getByText('Relaxed')).toBeTruthy();
     expect(screen.getByText('Show IDs')).toBeTruthy();
-    expect(screen.getByText('Expand sub-techniques')).toBeTruthy();
+    expect(screen.getByTestId('coverage-display-subs').textContent).toContain('Expand sub-techniques');
   });
 
   it('hides Matrix-only controls and always shows gap-kind chips on the Gaps tab (UI-002)', () => {

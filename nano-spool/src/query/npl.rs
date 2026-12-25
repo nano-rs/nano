@@ -6370,6 +6370,17 @@ impl ClassUidSet {
         }
     }
 
+    /// Return a new set with `excluded` removed (used to enforce `dataset="logs"` isolation from
+    /// materialized deviation segments `class_uid = 2099` even when explicitly named in the query).
+    pub fn without(&self, excluded: u32) -> Self {
+        let s = self.as_slice();
+        if !self.matches(excluded) {
+            return self.clone();
+        }
+        let filtered: Vec<u32> = s.iter().copied().filter(|&u| u != excluded).collect();
+        Self::from_sorted_dedup(filtered)
+    }
+
     pub fn intersect(&self, other: &Self) -> Self {
         let a = self.as_slice();
         let b = other.as_slice();

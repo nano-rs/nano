@@ -135,6 +135,48 @@ pub fn compactor_chunk_shard_lock_key(
     masked as i64
 }
 
+/// Extract a chronological sort key `(trailing_ulid_or_stem, full_key)` from a `.bhd` delta
+/// object key (e.g. `.../g0_seg_nano-nanostore-ingest-3_01mahqf7ewq41mm0ha7gtc3rr2.bhd`) so
+/// multi-pod ingest fleets interleave fairly by flush time instead of starving higher-numbered
+/// `node_id` prefixes behind `ingest-0`!
+pub(crate) fn behavior_delta_chrono_sort_key(key: &str) -> (&str, &str) {
+    let fname = key.rsplit('/').next().unwrap_or(key);
+    let stem = fname.strip_suffix(".bhd").unwrap_or(fname);
+    // Strip optional sequential chunk suffix (`_part0000`) so chunked `.bhd` deltas still
+    // interleave chronologically by their segment's trailing ULID while preserving part order.
+    let base_stem = stem
+        .rsplit_once("_part")
+        .filter(|(_, suffix)| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()))
+        .map(|(head, _)| head)
+        .unwrap_or(stem);
+    let ulid_part = base_stem.rsplit('_').next().unwrap_or(base_stem);
+    (ulid_part, key)
+}
+
+/// Best-effort bounded-concurrency ObjectStore deletion for `.bhd` delta cleanup after
+/// checkpoint publish (turns 1,000 serial GCS RTTs into ~1s without unbounded thread fanout).
+fn delete_object_keys_parallel(
+    store: Arc<dyn ObjectStore>,
+    keys: Vec<String>,
+    max_concurrency: usize,
+) {
+    if keys.is_empty() {
+        return;
+    }
+    let workers = max_concurrency.max(1).min(keys.len());
+    let chunk_size = keys.len().div_ceil(workers).max(1);
+    std::thread::scope(|scope| {
+        for chunk in keys.chunks(chunk_size) {
+            let store_ref = Arc::clone(&store);
+            scope.spawn(move || {
+                for k in chunk {
+                    let _ = store_ref.delete(k);
+                }
+            });
+        }
+    });
+}
+
 /// Normalize a prevalence snapshot object key / namespace into a canonical lock & generation key.
 pub fn normalize_prevalence_namespace(prevalence_object_key: &str) -> String {
     let trimmed = prevalence_object_key.trim().trim_matches('/');
@@ -9113,6 +9155,14 @@ pub struct CompactorGcConfig {
     /// (env `NANO_OCSF_COMPACTION_CYCLE_BUDGET_SECS`, default `30s`; `0` = unlimited) so Phase 1b
     /// Cold Tiering, Prevalence, Retention, and GC never starve behind high-ingest bursts.
     pub compaction_cycle_budget_secs: u64,
+    /// Enable incremental Continuous Behavior Ledger reduction, `deviations` `.seg` emission, and
+    /// rate-limited checkpoint publishing (default `true`).
+    pub behavior_ledger_enabled: bool,
+    /// Minimum cadence in seconds between remote `.bhl` / checkpoint PUTs to ObjectStore
+    /// (default `60s` = at most 1 R2 PUT/min).
+    pub behavior_ledger_publish_min_interval_secs: u64,
+    /// Cgroup-scaled RAM/disk budget for the Continuous Behavior Ledger reducer.
+    pub behavior_ledger_budget: nano_budget::BehaviorLedgerBudget,
 }
 
 pub fn resolve_compactor_sharded_workers(raw: Option<&str>) -> bool {
@@ -9287,6 +9337,10 @@ impl CompactorGcConfig {
             compaction_workers: configured_distributed_compaction_workers(),
             sharded_workers_enabled: configured_compactor_sharded_workers(),
             compaction_cycle_budget_secs: configured_compaction_cycle_budget_secs(),
+            behavior_ledger_enabled: true,
+            behavior_ledger_publish_min_interval_secs:
+                crate::storage::behavior_ledger::DEFAULT_BEHAVIOR_CHECKPOINT_MIN_INTERVAL_SECS,
+            behavior_ledger_budget: crate::sizing::resolved_behavior_ledger_budget(),
         }
     }
 
@@ -9390,6 +9444,14 @@ pub struct CompactorCycleReport {
     pub prevalence_snapshots_uploaded: usize,
     #[serde(default)]
     pub entity_directory_snapshots_uploaded: usize,
+    #[serde(default)]
+    pub behavior_deltas_folded: usize,
+    #[serde(default)]
+    pub behavior_deviations_emitted: usize,
+    #[serde(default)]
+    pub behavior_ledger_checkpoints_uploaded: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub behavior_ledger_error: Option<String>,
     pub expired_segments_tombstoned: usize,
     pub tombstones_gc_deleted: usize,
     pub tombstones_gc_bytes_freed: u64,
@@ -10135,6 +10197,22 @@ pub struct DistributedCompactorGc {
     entity_dir_builder_erasure_gen: AtomicU64,
     entity_dir_remote_tag: Mutex<Option<Option<RemotePrevalenceVersion>>>,
     entity_dir_rev_seq: AtomicU64,
+    /// Incremental Continuous Behavior Ledger reducer & checkpoint state (runs inside both
+    /// `--role compactor` and hosted `--embedded-compactor`).
+    behavior_reducer: Arc<Mutex<crate::storage::behavior_ledger::BehaviorLedgerReducer>>,
+    behavior_bootstrapped_epoch: AtomicU64,
+    behavior_dirty: AtomicBool,
+    last_behavior_publish_ms: AtomicI64,
+    behavior_checkpoint_etag: Mutex<Option<String>>,
+    behavior_manifest_etag: Mutex<Option<String>>,
+    /// Segment IDs already persisted inside the LAST successfully published checkpoint (used to
+    /// prevent premature `.bhd` deletion before checkpoint publish!).
+    behavior_checkpointed_segment_ids: Arc<Mutex<HashSet<String>>>,
+    /// ObjectStore `.bhd` keys folded in RAM awaiting checkpoint publish before deletion.
+    behavior_pending_delete_deltas: Mutex<Vec<String>>,
+    /// Optional live `BehaviorLedgerHandle` (wired in `--embedded-compactor` mode so newly
+    /// published `.bhl` SSTables immediately refresh `GET /internal/baseline/{entity,routes}`).
+    behavior_ledger_handle: Option<Arc<crate::storage::behavior_ledger::BehaviorLedgerHandle>>,
     /// Dynamically reloaded effective hot-tier retention TTL in days (initialized from
     /// `cfg.retention_days` and refreshed from PostgreSQL `nanostore_retention_policy` on every
     /// leader cycle / control poll, WS3 P0-1). `0` = retention disabled.
@@ -10343,6 +10421,17 @@ impl DistributedCompactorGc {
             init_builder
                 .set_spill_sink(Some(Arc::clone(sd) as Arc<dyn crate::types::PrevalenceSpillSink>));
         }
+        let mut init_behavior_reducer = crate::storage::behavior_ledger::BehaviorLedgerReducer::new(
+            crate::storage::behavior_ledger::BehaviorLedgerConfig {
+                budget: cfg.behavior_ledger_budget,
+                ..Default::default()
+            },
+        );
+        if let Ok(bhl_spill) = crate::storage::behavior_ledger::BehaviorSpillDir::new(
+            cfg.scratch_dir.join("behavior_spill"),
+        ) {
+            init_behavior_reducer = init_behavior_reducer.with_fresh_spill_dir(bhl_spill);
+        }
         Self {
             cfg,
             catalog,
@@ -10399,6 +10488,15 @@ impl DistributedCompactorGc {
             entity_dir_builder_erasure_gen: AtomicU64::new(0),
             entity_dir_remote_tag: Mutex::new(None),
             entity_dir_rev_seq: AtomicU64::new(1),
+            behavior_reducer: Arc::new(Mutex::new(init_behavior_reducer)),
+            behavior_bootstrapped_epoch: AtomicU64::new(0),
+            behavior_dirty: AtomicBool::new(false),
+            last_behavior_publish_ms: AtomicI64::new(i64::MIN),
+            behavior_checkpoint_etag: Mutex::new(None),
+            behavior_manifest_etag: Mutex::new(None),
+            behavior_checkpointed_segment_ids: Arc::new(Mutex::new(HashSet::new())),
+            behavior_pending_delete_deltas: Mutex::new(Vec::new()),
+            behavior_ledger_handle: None,
             effective_retention_days: AtomicU32::new(init_retention_days),
             effective_cold_tier_retention_days: AtomicU32::new(encode_cold_retention_policy(
                 init_cold_policy,
@@ -10407,6 +10505,17 @@ impl DistributedCompactorGc {
             catalog_commit_lock: Arc::new(tokio::sync::Mutex::new(())),
             metrics: CompactorPrometheusMetrics::default(),
         }
+    }
+
+    /// Attach a local [`crate::storage::behavior_ledger::BehaviorLedgerHandle`] (used by hosted
+    /// `--embedded-compactor`) so every published `.bhl` generation immediately refreshes live
+    /// `/internal/baseline/{entity,routes}` queries without waiting for a remote sync poll.
+    pub fn with_behavior_ledger_handle(
+        mut self,
+        handle: Arc<crate::storage::behavior_ledger::BehaviorLedgerHandle>,
+    ) -> Self {
+        self.behavior_ledger_handle = Some(handle);
+        self
     }
 
     /// Signal graceful shutdown so an in-progress cycle aborts cleanly between chunks/segments
@@ -11155,6 +11264,992 @@ impl DistributedCompactorGc {
         }
     }
 
+    fn reset_behavior_on_leadership_loss(&self) {
+        if self.behavior_bootstrapped_epoch.swap(0, Ordering::SeqCst) != 0
+            || self.behavior_dirty.load(Ordering::Acquire)
+        {
+            if let Ok(mut r) = self.behavior_reducer.lock() {
+                let mut fresh = crate::storage::behavior_ledger::BehaviorLedgerReducer::new(
+                    crate::storage::behavior_ledger::BehaviorLedgerConfig {
+                        budget: self.cfg.behavior_ledger_budget,
+                        ..Default::default()
+                    },
+                );
+                if let Ok(sd) = crate::storage::behavior_ledger::BehaviorSpillDir::new(
+                    self.cfg.scratch_dir.join("behavior_spill"),
+                ) {
+                    fresh = fresh.with_fresh_spill_dir(
+                        sd.with_disk_cap_bytes(self.cfg.behavior_ledger_budget.disk_cap_bytes),
+                    );
+                }
+                *r = fresh;
+            }
+            self.behavior_dirty.store(false, Ordering::SeqCst);
+            self.last_behavior_publish_ms
+                .store(i64::MIN, Ordering::SeqCst);
+            if let Ok(mut etag) = self.behavior_checkpoint_etag.lock() {
+                *etag = None;
+            }
+            if let Ok(mut etag) = self.behavior_manifest_etag.lock() {
+                *etag = None;
+            }
+            if let Ok(mut ck) = self.behavior_checkpointed_segment_ids.lock() {
+                ck.clear();
+            }
+            if let Ok(mut pd) = self.behavior_pending_delete_deltas.lock() {
+                pd.clear();
+            }
+        }
+    }
+
+    /// Derive the shared root object-store prefix for `behavior_ledger/*` artifacts matching
+    /// `MultiVmIngestFlusher`'s `key_prefix` (stripping any trailing `/segments` suffix).
+    fn behavior_ledger_root_prefix(&self) -> String {
+        let trimmed = self.cfg.object_prefix.trim().trim_matches('/');
+        if trimmed == "segments" {
+            String::new()
+        } else if let Some(parent) = trimmed.strip_suffix("/segments") {
+            parent.trim_matches('/').to_string()
+        } else {
+            trimmed.to_string()
+        }
+    }
+
+    /// Phase 1e: Bootstrap behavior ledger checkpoint on new leadership (fail-closed on transient
+    /// ObjectStore or decode errors!), fold pending `OCSFBHD1` segment deltas deterministically in
+    /// `(min_event_time_ms, segment_id)` order, persist crash-deduplicated single-source
+    /// `deviations` (`class_uid = 2099`) `.seg` segments to catalog, and publish checkpoint +
+    /// chunked `.bhl` SSTable under catalog namespace lock + ETag CAS at most once per
+    /// `behavior_ledger_publish_min_interval_secs` (default 60s = <= 1 R2 PUT/min).
+    async fn fold_and_publish_behavior_ledger_if_due(
+        &self,
+        now_ms: i64,
+        epoch: u64,
+        report: &mut CompactorCycleReport,
+    ) -> Result<()> {
+        use crate::storage::behavior_ledger::{
+            behavior_deltas_object_prefix, behavior_ledger_checkpoint_object_key,
+            behavior_ledger_manifest_object_key, behavior_ledger_parts_prefix,
+            decode_behavior_delta_zstd, is_unsupported_future_delta_error,
+            sync_behavior_ledger_from_store, upload_behavior_ledger_chunked, BehaviorLedgerConfig,
+            BehaviorLedgerDiskIndex, BehaviorLedgerReducer, SegmentBehaviorDelta,
+            BEHAVIOR_LEDGER_FILE_NAME, DEFAULT_BEHAVIOR_LEDGER_CHUNK_BYTES, DEVIATION_CLASS_UID,
+        };
+        use crate::storage::reader::{MemoryByteReader, SegmentReader};
+        use crate::storage::writer::{SegmentWriter, WriterConfig};
+
+        let root_prefix = self.behavior_ledger_root_prefix();
+        let bhl_ns = normalize_prevalence_namespace(&behavior_ledger_manifest_object_key(
+            &root_prefix,
+        ));
+        // Fail closed if catalog cannot report the authoritative GDPR erasure generation!
+        let current_gen = self
+            .catalog
+            .prevalence_erasure_generation(&bhl_ns)
+            .await
+            .context("query behavior ledger erasure generation from catalog")?;
+
+        // 1. Bootstrap remote checkpoint on new leadership epoch or after a GDPR erasure bump.
+        //    ONLY `Err(StorageError::NotFound)` starts an empty ledger; ALL transient I/O,
+        //    network, timeout, or corrupt-decode errors return `Err` BEFORE setting
+        //    `behavior_bootstrapped_epoch` so remote `.ckpt.zst`/`.bhl` is NEVER silently wiped!
+        let need_bootstrap = self.behavior_bootstrapped_epoch.load(Ordering::Acquire) != epoch
+            || self
+                .behavior_reducer
+                .lock()
+                .map(|r| r.erasure_generation() < current_gen)
+                .unwrap_or(true);
+        if need_bootstrap {
+            let ckpt_key = behavior_ledger_checkpoint_object_key(&root_prefix);
+            let manifest_key = behavior_ledger_manifest_object_key(&root_prefix);
+            let store_cl = Arc::clone(&self.store);
+            let cfg_budget = self.cfg.behavior_ledger_budget;
+            let scratch_spill = self.cfg.scratch_dir.join("behavior_spill");
+            let fallback_bhl_path = self
+                .cfg
+                .scratch_dir
+                .join(format!("{BEHAVIOR_LEDGER_FILE_NAME}.bootstrap.{epoch}"));
+            let root_prefix_boot = root_prefix.clone();
+            let (mut restored, ckpt_etag, manifest_etag, recovered_from_bhl_fallback) = tokio::task::spawn_blocking(
+                move || -> Result<(BehaviorLedgerReducer, Option<String>, Option<String>, bool)> {
+                    let try_bhl_fallback = |min_gen: u64| -> Result<Option<BehaviorLedgerReducer>> {
+                        let _ = std::fs::remove_file(&fallback_bhl_path);
+                        let res = sync_behavior_ledger_from_store(
+                            store_cl.as_ref(),
+                            &root_prefix_boot,
+                            &fallback_bhl_path,
+                            min_gen,
+                            cfg_budget.disk_cap_bytes,
+                        );
+                        let recovered = match res {
+                            Ok(Some(idx)) => Some(BehaviorLedgerReducer::from_disk_index(
+                                &idx,
+                                BehaviorLedgerConfig {
+                                    budget: cfg_budget,
+                                    ..Default::default()
+                                },
+                            )),
+                            Ok(None) => None,
+                            Err(err) => {
+                                let _ = std::fs::remove_file(&fallback_bhl_path);
+                                return Err(err);
+                            }
+                        };
+                        let _ = std::fs::remove_file(&fallback_bhl_path);
+                        Ok(recovered)
+                    };
+
+                    let mut recovered_via_bhl = false;
+                    let (mut reducer, ckpt_etag) = match store_cl.head(&ckpt_key) {
+                        Ok(meta) => {
+                            let bytes = store_cl.get_all(&ckpt_key).map_err(|e| {
+                                anyhow!("read remote behavior checkpoint {ckpt_key}: {e}")
+                            })?;
+                            match BehaviorLedgerReducer::from_checkpoint_zstd(
+                                &bytes,
+                                BehaviorLedgerConfig {
+                                    budget: cfg_budget,
+                                    ..Default::default()
+                                },
+                            ) {
+                                Ok(r) => (r, Some(meta.etag)),
+                                Err(ckpt_err) => {
+                                    // Match single-VM `open_or_create`: fall back to the immutable
+                                    // remote `.bhl` SSTable BEFORE failing closed!
+                                    tracing::error!(
+                                        key = %ckpt_key,
+                                        error = %ckpt_err,
+                                        "compactor failed to decode remote behavior checkpoint; attempting fallback to remote .bhl SSTable"
+                                    );
+                                    match try_bhl_fallback(current_gen) {
+                                        Ok(Some(r)) => {
+                                            recovered_via_bhl = true;
+                                            (r, Some(meta.etag))
+                                        }
+                                        Ok(None) => {
+                                            return Err(ckpt_err).with_context(|| {
+                                                format!(
+                                                    "decode remote behavior checkpoint {ckpt_key} (no remote .bhl fallback available)"
+                                                )
+                                            });
+                                        }
+                                        Err(bhl_err) => {
+                                            return Err(anyhow!(
+                                                "decode remote behavior checkpoint {ckpt_key} failed ({ckpt_err:#}) and .bhl fallback also failed ({bhl_err:#})"
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Err(StorageError::NotFound { .. }) => match try_bhl_fallback(0) {
+                            Ok(Some(r)) => {
+                                recovered_via_bhl = true;
+                                (r, None)
+                            }
+                            Ok(None) => (
+                                BehaviorLedgerReducer::new(BehaviorLedgerConfig {
+                                    budget: cfg_budget,
+                                    ..Default::default()
+                                }),
+                                None,
+                            ),
+                            Err(bhl_err) => {
+                                return Err(anyhow!(
+                                    "remote behavior checkpoint {ckpt_key} absent and remote .bhl fallback failed ({bhl_err:#}); failing closed to avoid wiping ledger"
+                                ));
+                            }
+                        },
+                        Err(e) => {
+                            return Err(anyhow!("head remote behavior checkpoint {ckpt_key}: {e}"));
+                        }
+                    };
+                    if reducer.erasure_generation() < current_gen {
+                        // Before resetting to empty, check whether the remote `.bhl` SSTable was
+                        // already published at `>= current_gen`!
+                        match try_bhl_fallback(current_gen) {
+                            Ok(Some(bhl_r)) if bhl_r.erasure_generation() >= current_gen => {
+                                tracing::warn!(
+                                    ckpt_gen = reducer.erasure_generation(),
+                                    bhl_gen = bhl_r.erasure_generation(),
+                                    current_gen,
+                                    "remote behavior checkpoint lagged behind GDPR erasure generation; recovered from remote .bhl SSTable"
+                                );
+                                recovered_via_bhl = true;
+                                reducer = bhl_r;
+                            }
+                            _ => {
+                                // Authoritative catalog GDPR generation advanced beyond both
+                                // checkpoint and `.bhl`: reset stale state at `current_gen` (keep
+                                // `ckpt_etag` for CAS!).
+                                tracing::warn!(
+                                    ckpt_gen = reducer.erasure_generation(),
+                                    current_gen,
+                                    "authoritative catalog GDPR generation advanced beyond remote behavior ledger; resetting at current_gen"
+                                );
+                                reducer = BehaviorLedgerReducer::new(BehaviorLedgerConfig {
+                                    budget: cfg_budget,
+                                    ..Default::default()
+                                });
+                                reducer.set_erasure_generation(current_gen);
+                            }
+                        }
+                    }
+                    if let Ok(sd) =
+                        crate::storage::behavior_ledger::BehaviorSpillDir::new(&scratch_spill)
+                    {
+                        // Remote checkpoint ALREADY includes every spilled edge: purge stale local
+                        // `.bhr` files so counts NEVER double and GDPR-erased subjects NEVER resurrect!
+                        reducer = reducer
+                            .with_fresh_spill_dir(sd.with_disk_cap_bytes(cfg_budget.disk_cap_bytes));
+                    }
+                    let manifest_etag = match store_cl.head(&manifest_key) {
+                        Ok(m) => Some(m.etag),
+                        Err(StorageError::NotFound { .. }) => None,
+                        Err(e) => {
+                            return Err(anyhow!(
+                                "head remote behavior ledger manifest {manifest_key}: {e}"
+                            ));
+                        }
+                    };
+                    Ok((reducer, ckpt_etag, manifest_etag, recovered_via_bhl))
+                },
+            )
+            .await
+            .context("join behavior ledger bootstrap")??;
+
+            if let Some(ref bhl) = self.behavior_ledger_handle {
+                restored.set_baseline_definitions_handle(bhl.baseline_definitions_handle());
+            }
+
+            let initial_ckpt_ids = restored.folded_segment_ids_snapshot();
+            if let Ok(mut g) = self.behavior_reducer.lock() {
+                *g = restored;
+            }
+            if let Ok(mut ck) = self.behavior_checkpointed_segment_ids.lock() {
+                *ck = initial_ckpt_ids;
+            }
+            if let Ok(mut ce) = self.behavior_checkpoint_etag.lock() {
+                *ce = ckpt_etag;
+            }
+            if let Ok(mut m) = self.behavior_manifest_etag.lock() {
+                *m = manifest_etag;
+            }
+            if let Ok(mut pd) = self.behavior_pending_delete_deltas.lock() {
+                pd.clear();
+            }
+            if recovered_from_bhl_fallback {
+                // Heal the corrupt/missing remote checkpoint on this cycle!
+                self.behavior_dirty.store(true, Ordering::Release);
+            }
+            self.behavior_bootstrapped_epoch
+                .store(epoch, Ordering::Release);
+        }
+
+        // 2. Fetch and decode pending `OCSFBHD1` deltas (bounded per cycle for <250ms small batches).
+        //    CRITICAL DURABILITY INVARIANT (P0-1):
+        //    - Skip any key already queued in `behavior_pending_delete_deltas`!
+        //    - ONLY add a key to `immediate_delete_keys` if it is corrupt, its
+        //      `erasure_generation < current_gen`, OR its `segment_id` is already inside
+        //      `behavior_checkpointed_segment_ids` (the LAST successfully published checkpoint!).
+        //    - NEVER delete an uncheckpointed delta that is merely folded in RAM!
+        // 2. Fetch pending `OCSFBHD1` deltas fairly across ALL ingest pods (chronological ULID
+        //    sort, filtering `already_pending_delete` BEFORE capping at 1024, and parallel 16-way
+        //    ObjectStore GETs so multi-TB/day ingest fleets never starve!).
+        const MAX_BEHAVIOR_DELTAS_PER_CYCLE: usize = 1024;
+        const BEHAVIOR_DELTA_IO_CONCURRENCY: usize = 16;
+
+        let deltas_prefix = behavior_deltas_object_prefix(&root_prefix);
+        let store_list = Arc::clone(&self.store);
+        let reducer_for_check = Arc::clone(&self.behavior_reducer);
+        let checkpointed_for_check = Arc::clone(&self.behavior_checkpointed_segment_ids);
+        let already_pending_delete: HashSet<String> = self
+            .behavior_pending_delete_deltas
+            .lock()
+            .map(|v| v.iter().cloned().collect())
+            .unwrap_or_default();
+        let (pending_deltas, defer_delete_keys, immediate_delete_keys) = tokio::task::spawn_blocking(
+            move || -> Result<(Vec<SegmentBehaviorDelta>, Vec<String>, Vec<String>)> {
+                let objs = match store_list.list_prefix(&deltas_prefix) {
+                    Ok(v) => v,
+                    Err(StorageError::NotFound { .. }) => {
+                        return Ok((Vec::new(), Vec::new(), Vec::new()));
+                    }
+                    Err(e) => return Err(e.into()),
+                };
+                // Filter `.bhd` and skip already-queued-for-delete keys BEFORE sorting & capping,
+                // sorting chronologically by trailing ULID so no ingest node is starved behind
+                // lexicographically earlier `node_id` prefixes!
+                let mut candidate_keys: Vec<String> = objs
+                    .into_iter()
+                    .filter(|obj| {
+                        obj.key.ends_with(".bhd") && !already_pending_delete.contains(&obj.key)
+                    })
+                    .map(|obj| obj.key)
+                    .collect();
+                candidate_keys.sort_unstable_by(|a, b| {
+                    behavior_delta_chrono_sort_key(a).cmp(&behavior_delta_chrono_sort_key(b))
+                });
+                candidate_keys.truncate(MAX_BEHAVIOR_DELTAS_PER_CYCLE);
+
+                // Parallel bounded GET + zstd decode across up to 16 threads.
+                enum FetchResult {
+                    Decoded(String, SegmentBehaviorDelta),
+                    UnsupportedFutureVersion(String, String),
+                    Corrupt(String, String),
+                    TransientErr,
+                }
+                let worker_count = BEHAVIOR_DELTA_IO_CONCURRENCY.min(candidate_keys.len()).max(1);
+                let chunk_size = candidate_keys.len().div_ceil(worker_count).max(1);
+                let mut fetched: Vec<FetchResult> = Vec::with_capacity(candidate_keys.len());
+                if !candidate_keys.is_empty() {
+                    let parts: Vec<Vec<FetchResult>> = std::thread::scope(|scope| {
+                        let handles: Vec<_> = candidate_keys
+                            .chunks(chunk_size)
+                            .map(|chunk| {
+                                let store_ref = Arc::clone(&store_list);
+                                scope.spawn(move || {
+                                    let mut local = Vec::with_capacity(chunk.len());
+                                    for key in chunk {
+                                        let raw = match store_ref.get_all(key) {
+                                            Ok(b) => b,
+                                            Err(_) => {
+                                                local.push(FetchResult::TransientErr);
+                                                continue;
+                                            }
+                                        };
+                                        match decode_behavior_delta_zstd(&raw) {
+                                            Ok(d) => local.push(FetchResult::Decoded(key.clone(), d)),
+                                            Err(err) if is_unsupported_future_delta_error(&err) => {
+                                                local.push(FetchResult::UnsupportedFutureVersion(
+                                                    key.clone(),
+                                                    err.to_string(),
+                                                ));
+                                            }
+                                            Err(err) => local.push(FetchResult::Corrupt(
+                                                key.clone(),
+                                                err.to_string(),
+                                            )),
+                                        }
+                                    }
+                                    local
+                                })
+                            })
+                            .collect();
+                        handles
+                            .into_iter()
+                            .filter_map(|h| h.join().ok())
+                            .collect()
+                    });
+                    for part in parts {
+                        fetched.extend(part);
+                    }
+                }
+
+                let checkpointed_snap: HashSet<String> = checkpointed_for_check
+                    .lock()
+                    .map(|s| s.clone())
+                    .unwrap_or_default();
+                let mut deltas = Vec::new();
+                let mut defer_keys = Vec::new();
+                let mut immediate_keys = Vec::new();
+                let mut future_skipped = 0usize;
+                for item in fetched {
+                    match item {
+                        FetchResult::TransientErr => continue,
+                        FetchResult::UnsupportedFutureVersion(k, reason) => {
+                            if future_skipped < 5 {
+                                tracing::warn!(
+                                    key = %k,
+                                    error = %reason,
+                                    "skipping unsupported future-version .bhd delta during rolling upgrade (preserving in ObjectStore)"
+                                );
+                            }
+                            future_skipped += 1;
+                            continue;
+                        }
+                        FetchResult::Corrupt(k, reason) => {
+                            tracing::warn!(
+                                key = %k,
+                                error = %reason,
+                                "deleting corrupt/undecodable .bhd behavior delta from ObjectStore"
+                            );
+                            immediate_keys.push(k);
+                        }
+                        FetchResult::Decoded(key, delta) => {
+                            if delta.erasure_generation < current_gen
+                                || checkpointed_snap.contains(&delta.segment_id)
+                            {
+                                immediate_keys.push(key);
+                                continue;
+                            }
+                            let already_folded_in_ram = reducer_for_check
+                                .lock()
+                                .map(|r| r.has_folded_segment(&delta.segment_id))
+                                .unwrap_or(false);
+                            if already_folded_in_ram {
+                                defer_keys.push(key);
+                                continue;
+                            }
+                            defer_keys.push(key);
+                            deltas.push(delta);
+                        }
+                    }
+                }
+                if future_skipped > 5 {
+                    tracing::warn!(
+                        skipped_count = future_skipped,
+                        "skipped additional unsupported future-version .bhd deltas during rolling upgrade"
+                    );
+                }
+                Ok((deltas, defer_keys, immediate_keys))
+            },
+        )
+        .await
+        .context("join behavior delta fetch")??;
+
+        // Safe immediate cleanup ONLY for corrupt, stale-generation, or already-checkpointed deltas
+        // (parallel 16-way ObjectStore DELETEs).
+        if !immediate_delete_keys.is_empty() {
+            let store_del = Arc::clone(&self.store);
+            let _ = tokio::task::spawn_blocking(move || {
+                delete_object_keys_parallel(store_del, immediate_delete_keys, BEHAVIOR_DELTA_IO_CONCURRENCY);
+            })
+            .await;
+        }
+
+        // 3. Fold deterministically in a blocking worker and materialize single-source `deviations` `.seg` segments!
+        //    CRITICAL DEVIATION DURABILITY INVARIANT:
+        //    Do NOT queue `defer_delete_keys` for deletion or mark `behavior_dirty = true` until
+        //    ALL emitted deviation `.seg` uploads + catalog registrations SUCCEED! If deviation
+        //    upload or catalog registration fails, force a clean re-bootstrap from the last
+        //    durable checkpoint (`behavior_bootstrapped_epoch = 0`) so `folded_segment_ids` is NOT
+        //    advanced for the failed cycle and the next cycle retries cleanly with ZERO lost alerts!
+        let delta_count = pending_deltas.len();
+        let deviations = if !pending_deltas.is_empty() {
+            let reducer_fold = Arc::clone(&self.behavior_reducer);
+            tokio::task::spawn_blocking(
+                move || -> Result<Vec<crate::storage::behavior_ledger::DeviationRecord>> {
+                    let mut g = reducer_fold
+                        .lock()
+                        .map_err(|_| anyhow!("behavior reducer mutex poisoned"))?;
+                    g.try_fold_deltas_deterministic(&pending_deltas)
+                },
+            )
+            .await
+            .context("join behavior delta fold")??
+        } else {
+            Vec::new()
+        };
+
+        if !deviations.is_empty() {
+            let dev_persist_res: Result<usize> = async {
+                // Crash-safe duplicate prevention (P0-1):
+                // Group emitted deviations by `(tenant_id, utc_day, source_segment_id)` and derive a
+                // deterministic `seg_id` + `obj_key` so replaying an uncheckpointed `.bhd` after a
+                // compactor crash NEVER emits duplicate `class_uid = 2099` `.seg` segments!
+                let existing_dev_seg_ids: HashSet<String> = self
+                    .catalog
+                    .list_active_segments(&CatalogFilter {
+                        class_uid: Some(DEVIATION_CLASS_UID),
+                        ..Default::default()
+                    })
+                    .await
+                    .context("list active deviation segments for crash dedup")?
+                    .into_iter()
+                    .map(|s| s.segment_id)
+                    .collect();
+
+                let publish_ms = chrono::Utc::now().timestamp_millis();
+                let mut by_bucket: BTreeMap<(String, i64, String), Vec<OcsfRecord>> = BTreeMap::new();
+                for dev in &deviations {
+                    let day = dev.event_time_ms.div_euclid(MS_PER_DAY);
+                    let src_seg = dev
+                        .source_segment_id
+                        .clone()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "batch".to_string());
+                    let bucket = by_bucket
+                        .entry((dev.tenant_id.clone(), day, src_seg))
+                        .or_default();
+                    bucket.push(dev.to_published_ocsf_record(publish_ms));
+                }
+                let seg_prefix = self.cfg.object_prefix.trim_matches('/').to_string();
+                let pending_buckets: Vec<(String, String, String, Vec<OcsfRecord>)> = by_bucket
+                    .into_iter()
+                    .filter_map(|((tenant, utc_day, src_seg_id), recs)| {
+                        if recs.is_empty() {
+                            return None;
+                        }
+                        let det_hash = xxhash_rust::xxh3::xxh3_64(
+                            format!("{tenant}|{utc_day}|{src_seg_id}").as_bytes(),
+                        );
+                        let safe_src = sanitize_key_component(&src_seg_id, "src");
+                        let short_src = &safe_src[..safe_src.len().min(32)];
+                        let seg_id = format!("dev_{short_src}_{det_hash:016x}");
+                        if existing_dev_seg_ids.contains(&seg_id) {
+                            // Already registered before crash: skip duplicate emission cleanly!
+                            return None;
+                        }
+                        let obj_key = format!(
+                            "{}/d={}/c={}/{}.seg",
+                            if seg_prefix.is_empty() {
+                                "segments"
+                            } else {
+                                &seg_prefix
+                            },
+                            utc_day,
+                            DEVIATION_CLASS_UID,
+                            seg_id
+                        );
+                        Some((tenant, seg_id, obj_key, recs))
+                    })
+                    .collect();
+
+                // Encode & upload deviation `.seg` files in bounded parallel chunks (16-way ObjectStore
+                // PUTs, 64 buckets per chunk) so high-throughput bursts never stall on serial GCS RTTs!
+                const DEV_UPLOAD_CHUNK: usize = 64;
+                let mut total_emitted = 0usize;
+                let mut bucket_iter = pending_buckets.into_iter();
+                loop {
+                    let chunk: Vec<(String, String, String, Vec<OcsfRecord>)> =
+                        bucket_iter.by_ref().take(DEV_UPLOAD_CHUNK).collect();
+                    if chunk.is_empty() {
+                        break;
+                    }
+                    let store_put = Arc::clone(&self.store);
+                    let holder_id = self.cfg.holder_id.clone();
+                    let uri_base = self.cfg.uri_base.clone();
+                    let uploaded: Vec<(CatalogSegmentRecord, usize)> = tokio::task::spawn_blocking(
+                        move || -> Result<Vec<(CatalogSegmentRecord, usize)>> {
+                            let workers = BEHAVIOR_DELTA_IO_CONCURRENCY.min(chunk.len()).max(1);
+                            let per_worker = chunk.len().div_ceil(workers).max(1);
+                            let mut batches: Vec<Vec<(String, String, String, Vec<OcsfRecord>)>> =
+                                Vec::with_capacity(workers);
+                            let mut iter = chunk.into_iter();
+                            loop {
+                                let part: Vec<_> = iter.by_ref().take(per_worker).collect();
+                                if part.is_empty() {
+                                    break;
+                                }
+                                batches.push(part);
+                            }
+                            let results: Vec<Result<Vec<(CatalogSegmentRecord, usize)>>> =
+                                std::thread::scope(|scope| {
+                                    let handles: Vec<_> = batches
+                                        .into_iter()
+                                        .map(|part| {
+                                            let store_ref = Arc::clone(&store_put);
+                                            let holder_ref = holder_id.clone();
+                                            let uri_ref = uri_base.clone();
+                                            scope.spawn(move || -> Result<Vec<(CatalogSegmentRecord, usize)>> {
+                                                let mut local = Vec::with_capacity(part.len());
+                                                for (tenant, seg_id, obj_key, mut recs) in part {
+                                                    let count = recs.len();
+                                                    for r in &mut recs {
+                                                        r.strip_internal_tenant_id();
+                                                    }
+                                                    let wcfg = WriterConfig {
+                                                        segment_id: seg_id.clone(),
+                                                        tenant_id: tenant.clone(),
+                                                        logical_path: Some(obj_key.clone()),
+                                                        ..Default::default()
+                                                    };
+                                                    let (bytes, meta) =
+                                                        SegmentWriter::write_to_vec(recs, wcfg)?;
+                                                    let (final_sha256, final_bytes, final_meta) =
+                                                        match store_ref.put_if_match(&obj_key, &bytes, None) {
+                                                            Ok(_) => {
+                                                                let sha = hex_encode(
+                                                                    &crate::storage::sha256(&bytes),
+                                                                );
+                                                                (sha, bytes.len() as u64, meta)
+                                                            }
+                                                            Err(StorageError::CasConflict { .. }) => {
+                                                                // Prior crash uploaded this exact deterministic segment before
+                                                                // catalog registration completed: register the already-uploaded
+                                                                // object's exact checksum & metadata cleanly!
+                                                                let existing_bytes =
+                                                                    store_ref.get_all(&obj_key)?;
+                                                                let sha = hex_encode(
+                                                                    &crate::storage::sha256(
+                                                                        &existing_bytes,
+                                                                    ),
+                                                                );
+                                                                let blen = existing_bytes.len() as u64;
+                                                                let reader = SegmentReader::open_header(
+                                                                    Arc::new(MemoryByteReader::new(
+                                                                        existing_bytes,
+                                                                    )),
+                                                                )
+                                                                .with_context(|| {
+                                                                    format!(
+                                                                        "open pre-existing deterministic deviation segment {seg_id}"
+                                                                    )
+                                                                })?;
+                                                                (
+                                                                    sha,
+                                                                    blen,
+                                                                    reader.footer().meta.clone(),
+                                                                )
+                                                            }
+                                                            Err(e) => return Err(e.into()),
+                                                        };
+                                                    local.push((
+                                                        CatalogSegmentRecord {
+                                                            segment_id: seg_id,
+                                                            node_id: holder_ref.clone(),
+                                                            object_key: obj_key.clone(),
+                                                            object_uri: build_object_uri(
+                                                                &uri_ref, &obj_key,
+                                                            ),
+                                                            format: SegmentFormat::Seg,
+                                                            sha256: final_sha256,
+                                                            class_uid: DEVIATION_CLASS_UID,
+                                                            ocsf_version: OcsfVersion::V1_10,
+                                                            min_event_time_ms: final_meta
+                                                                .min_event_time_ms,
+                                                            max_event_time_ms: final_meta
+                                                                .max_event_time_ms,
+                                                            row_count: final_meta.row_count,
+                                                            bytes: final_bytes,
+                                                            raw_wire_bytes: final_meta.raw_wire_bytes,
+                                                            source_type_ids: final_meta.source_type_ids,
+                                                            source_type_names: final_meta
+                                                                .source_type_names,
+                                                            tenant_ids: vec![tenant],
+                                                            tier: CatalogTier::Hot,
+                                                            compaction_level: 2,
+                                                            created_at_ms: now_ms,
+                                                            tombstoned_at_ms: None,
+                                                        },
+                                                        count,
+                                                    ));
+                                                }
+                                                Ok(local)
+                                            })
+                                        })
+                                        .collect();
+                                    handles
+                                        .into_iter()
+                                        .map(|h| {
+                                            h.join().map_err(|_| {
+                                                anyhow!("deviation segment upload worker panicked")
+                                            })?
+                                        })
+                                        .collect()
+                                });
+                            let mut out = Vec::new();
+                            for part in results {
+                                out.extend(part?);
+                            }
+                            Ok(out)
+                        },
+                    )
+                    .await
+                    .context("join deviation segment upload")??;
+                    for (cat_rec, count) in uploaded {
+                        self.catalog.register_segment(cat_rec).await?;
+                        total_emitted += count;
+                    }
+                }
+                Ok(total_emitted)
+            }
+            .await;
+
+            match dev_persist_res {
+                Ok(emitted) => {
+                    report.behavior_deviations_emitted += emitted;
+                }
+                Err(err) => {
+                    // Roll back in-RAM folded state by forcing clean re-bootstrap from the last
+                    // durable checkpoint on the next cycle. Pending `.bhd` deltas stay untouched
+                    // in ObjectStore so ZERO deviations are ever lost!
+                    self.behavior_bootstrapped_epoch.store(0, Ordering::Release);
+                    self.behavior_dirty.store(false, Ordering::Release);
+                    if let Ok(mut pd) = self.behavior_pending_delete_deltas.lock() {
+                        pd.clear();
+                    }
+                    return Err(err).context(
+                        "deviation segment upload/registration failed; rolling back behavior fold so deltas retry cleanly",
+                    );
+                }
+            }
+        }
+
+        // Only mark deltas as folded/pending-delete AFTER deviation upload & registration SUCCEEDED!
+        if delta_count > 0 {
+            report.behavior_deltas_folded += delta_count;
+            self.behavior_dirty.store(true, Ordering::Release);
+        }
+        if !defer_delete_keys.is_empty() {
+            if let Ok(mut pd) = self.behavior_pending_delete_deltas.lock() {
+                let mut seen: HashSet<String> = pd.iter().cloned().collect();
+                for k in defer_delete_keys {
+                    if seen.insert(k.clone()) {
+                        pd.push(k);
+                    }
+                }
+            }
+        }
+
+        // 4. Rate-limited checkpoint + `.bhl` SSTable publish (at most 1 R2 PUT/min by default!),
+        //    serialized under the catalog namespace lock + conditional ETag CAS so a stale
+        //    compactor can NEVER overwrite a GDPR-scrubbed checkpoint!
+        let min_interval_ms = self
+            .cfg
+            .behavior_ledger_publish_min_interval_secs
+            .saturating_mul(1_000) as i64;
+        let last_pub = self.last_behavior_publish_ms.load(Ordering::Acquire);
+        let due = last_pub == i64::MIN || now_ms.saturating_sub(last_pub) >= min_interval_ms;
+        if self.behavior_dirty.load(Ordering::Acquire) && due {
+            let lock_acquired = acquire_prevalence_namespace_lock(
+                self.catalog.as_ref(),
+                &bhl_ns,
+                &self.cfg.holder_id,
+                Duration::from_secs(2),
+            )
+            .await
+            .context("acquire behavior ledger namespace lock for publish")?;
+            if !lock_acquired {
+                tracing::warn!(
+                    namespace = %bhl_ns,
+                    holder_id = %self.cfg.holder_id,
+                    "behavior ledger namespace lock busy (concurrent GDPR scrub in progress); deferring publish"
+                );
+                return Ok(());
+            }
+
+            struct BhlLockDropGuard<'a> {
+                catalog: &'a dyn SegmentCatalog,
+                holder: String,
+                armed: bool,
+            }
+            impl Drop for BhlLockDropGuard<'_> {
+                fn drop(&mut self) {
+                    if self.armed {
+                        self.catalog.on_holder_dropped(&self.holder);
+                    }
+                }
+            }
+            let mut bhl_lock_guard = BhlLockDropGuard {
+                catalog: self.catalog.as_ref(),
+                holder: self.cfg.holder_id.clone(),
+                armed: true,
+            };
+
+            let publish_res: Result<()> = async {
+                self.assert_fencing_epoch(epoch).await?;
+                // Re-verify authoritative GDPR generation fail-closed under the lock!
+                let post_gen = self
+                    .catalog
+                    .prevalence_erasure_generation(&bhl_ns)
+                    .await
+                    .context("re-verify behavior ledger erasure generation under lock")?;
+                if post_gen != current_gen {
+                    self.behavior_bootstrapped_epoch.store(0, Ordering::Release);
+                    if let Ok(mut pd) = self.behavior_pending_delete_deltas.lock() {
+                        pd.clear();
+                    }
+                    return Ok(());
+                }
+
+                let bhl_tmp_path = self
+                    .cfg
+                    .scratch_dir
+                    .join(format!("{BEHAVIOR_LEDGER_FILE_NAME}.pub.{epoch}"));
+                let expected_ckpt_etag = self
+                    .behavior_checkpoint_etag
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone());
+                let expected_manifest_etag = self
+                    .behavior_manifest_etag
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone());
+                let ckpt_key = behavior_ledger_checkpoint_object_key(&root_prefix);
+                let parts_prefix = behavior_ledger_parts_prefix(&root_prefix);
+                let store_pub = Arc::clone(&self.store);
+                let reducer_pub = Arc::clone(&self.behavior_reducer);
+                let root_prefix_cl = root_prefix.clone();
+                let bhl_tmp_cl = bhl_tmp_path.clone();
+                let local_handle_opt = self.behavior_ledger_handle.clone();
+
+                enum BhlPublishOutcome {
+                    Published {
+                        ckpt_etag: String,
+                        manifest_etag: String,
+                        checkpointed_ids: HashSet<String>,
+                        reloaded_index: Option<Arc<BehaviorLedgerDiskIndex>>,
+                    },
+                    CasConflict,
+                }
+
+                let outcome = tokio::task::spawn_blocking(move || -> Result<BhlPublishOutcome> {
+                    let (ckpt_bytes, checkpointed_ids) = {
+                        let g = reducer_pub
+                            .lock()
+                            .map_err(|_| anyhow!("behavior reducer mutex poisoned"))?;
+                        let bytes = g.encode_checkpoint_zstd()?;
+                        let _ = g.write_sstable_atomic(&bhl_tmp_cl, now_ms)?;
+                        (bytes, g.folded_segment_ids_snapshot())
+                    };
+                    // Conditional CAS write on checkpoint: if a concurrent GDPR scrub updated
+                    // `ckpt_key`, abort without overwriting scrubbed state or deleting deltas!
+                    let ckpt_meta = match store_pub.put_if_match(
+                        &ckpt_key,
+                        &ckpt_bytes,
+                        expected_ckpt_etag.as_deref(),
+                    ) {
+                        Ok(m) => m,
+                        Err(StorageError::CasConflict { .. }) => {
+                            let _ = std::fs::remove_file(&bhl_tmp_cl);
+                            return Ok(BhlPublishOutcome::CasConflict);
+                        }
+                        Err(e) => {
+                            let _ = std::fs::remove_file(&bhl_tmp_cl);
+                            return Err(e.into());
+                        }
+                    };
+                    let prior_parts = store_pub.list_prefix(&parts_prefix).unwrap_or_default();
+                    let (manifest, manifest_etag) = match upload_behavior_ledger_chunked(
+                        store_pub.as_ref(),
+                        &root_prefix_cl,
+                        &bhl_tmp_cl,
+                        expected_manifest_etag.as_deref(),
+                        DEFAULT_BEHAVIOR_LEDGER_CHUNK_BYTES,
+                    ) {
+                        Ok(pair) => pair,
+                        Err(err)
+                            if err
+                                .downcast_ref::<StorageError>()
+                                .is_some_and(|se| matches!(se, StorageError::CasConflict { .. })) =>
+                        {
+                            let _ = std::fs::remove_file(&bhl_tmp_cl);
+                            return Ok(BhlPublishOutcome::CasConflict);
+                        }
+                        Err(err) => {
+                            let _ = std::fs::remove_file(&bhl_tmp_cl);
+                            return Err(err);
+                        }
+                    };
+                    // Best-effort GC of superseded `.bhl.zst` parts no longer referenced by manifest.
+                    let new_part_keys: HashSet<&str> = manifest
+                        .parts
+                        .iter()
+                        .map(|p| p.object_key.as_str())
+                        .collect();
+                    for old_part in prior_parts {
+                        if !new_part_keys.contains(old_part.key.as_str()) {
+                            let _ = store_pub.delete(&old_part.key);
+                        }
+                    }
+                    // Embedded compactor direct reload: install freshly built `.bhl` atomically!
+                    let reloaded_index = if let Some(ref handle) = local_handle_opt {
+                        let target_bhl = handle
+                            .data_dir()
+                            .map(|d| d.join(BEHAVIOR_LEDGER_FILE_NAME))
+                            .unwrap_or_else(|| bhl_tmp_cl.with_extension("bhl.live"));
+                        let copy_tmp = target_bhl.with_extension("bhl.reload.tmp");
+                        if std::fs::copy(&bhl_tmp_cl, &copy_tmp).is_ok()
+                            && std::fs::rename(&copy_tmp, &target_bhl).is_ok()
+                        {
+                            BehaviorLedgerDiskIndex::open(&target_bhl).ok().map(Arc::new)
+                        } else {
+                            let _ = std::fs::remove_file(&copy_tmp);
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    let _ = std::fs::remove_file(&bhl_tmp_cl);
+                    Ok(BhlPublishOutcome::Published {
+                        ckpt_etag: ckpt_meta.etag,
+                        manifest_etag,
+                        checkpointed_ids,
+                        reloaded_index,
+                    })
+                })
+                .await
+                .context("join behavior ledger publish")??;
+
+                match outcome {
+                    BhlPublishOutcome::CasConflict => {
+                        tracing::warn!(
+                            namespace = %bhl_ns,
+                            "behavior ledger publish hit CAS conflict (concurrent GDPR scrub or leader); forcing re-bootstrap"
+                        );
+                        self.behavior_bootstrapped_epoch.store(0, Ordering::Release);
+                        if let Ok(mut pd) = self.behavior_pending_delete_deltas.lock() {
+                            pd.clear();
+                        }
+                    }
+                    BhlPublishOutcome::Published {
+                        ckpt_etag,
+                        manifest_etag,
+                        checkpointed_ids,
+                        reloaded_index,
+                    } => {
+                        if let Ok(mut ce) = self.behavior_checkpoint_etag.lock() {
+                            *ce = Some(ckpt_etag);
+                        }
+                        if let Ok(mut m) = self.behavior_manifest_etag.lock() {
+                            *m = Some(manifest_etag);
+                        }
+                        if let Ok(mut ck) = self.behavior_checkpointed_segment_ids.lock() {
+                            *ck = checkpointed_ids;
+                        }
+                        if let (Some(ref handle), Some(idx)) =
+                            (&self.behavior_ledger_handle, reloaded_index)
+                        {
+                            handle.apply_synced_disk_index(idx);
+                        }
+                        self.last_behavior_publish_ms
+                            .store(now_ms, Ordering::Release);
+                        self.behavior_dirty.store(false, Ordering::Release);
+                        report.behavior_ledger_checkpoints_uploaded += 1;
+
+                        // Delete folded `.bhd` deltas ONLY after checkpoint publish succeeded!
+                        let to_delete = self
+                            .behavior_pending_delete_deltas
+                            .lock()
+                            .map(|mut v| std::mem::take(&mut *v))
+                            .unwrap_or_default();
+                        if !to_delete.is_empty() {
+                            let store_del = Arc::clone(&self.store);
+                            let _ = tokio::task::spawn_blocking(move || {
+                                delete_object_keys_parallel(store_del, to_delete, BEHAVIOR_DELTA_IO_CONCURRENCY);
+                            })
+                            .await;
+                        }
+                    }
+                }
+                Ok(())
+            }
+            .await;
+
+            if let Err(err) = release_prevalence_namespace_lock(
+                self.catalog.as_ref(),
+                &bhl_ns,
+                &self.cfg.holder_id,
+            )
+            .await
+            {
+                tracing::warn!(
+                    namespace = %bhl_ns,
+                    holder_id = %self.cfg.holder_id,
+                    error = %err,
+                    "failed releasing behavior ledger namespace lock"
+                );
+            } else {
+                bhl_lock_guard.armed = false;
+            }
+            publish_res?;
+        }
+        Ok(())
+    }
+
     fn reset_entity_dir_on_leadership_loss(&self) {
         if self.entity_dir_bootstrapped_epoch.swap(0, Ordering::SeqCst) != 0
             || self.entity_dir_dirty.load(Ordering::Acquire)
@@ -11197,6 +12292,10 @@ impl DistributedCompactorGc {
                 if ed_bootstrapped != 0 && ed_bootstrapped != epoch {
                     self.reset_entity_dir_on_leadership_loss();
                 }
+                let bhl_bootstrapped = self.behavior_bootstrapped_epoch.load(Ordering::SeqCst);
+                if bhl_bootstrapped != 0 && bhl_bootstrapped != epoch {
+                    self.reset_behavior_on_leadership_loss();
+                }
                 self.fencing_epoch.store(epoch, Ordering::SeqCst);
                 self.is_leader.store(true, Ordering::SeqCst);
                 self.has_held_any_lock.store(true, Ordering::SeqCst);
@@ -11207,6 +12306,7 @@ impl DistributedCompactorGc {
                 self.is_leader.store(false, Ordering::SeqCst);
                 self.reset_prevalence_on_leadership_loss();
                 self.reset_entity_dir_on_leadership_loss();
+                self.reset_behavior_on_leadership_loss();
                 Ok(None)
             }
         }
@@ -11227,6 +12327,7 @@ impl DistributedCompactorGc {
         self.is_leader.store(false, Ordering::SeqCst);
         self.reset_prevalence_on_leadership_loss();
         self.reset_entity_dir_on_leadership_loss();
+        self.reset_behavior_on_leadership_loss();
         Ok(released)
     }
 
@@ -11240,6 +12341,7 @@ impl DistributedCompactorGc {
             self.is_leader.store(false, Ordering::SeqCst);
             self.reset_prevalence_on_leadership_loss();
             self.reset_entity_dir_on_leadership_loss();
+            self.reset_behavior_on_leadership_loss();
             bail!(
                 "compactor leadership/fencing epoch {expected_epoch} lost for holder {:?}; aborting cycle to prevent split-brain",
                 self.cfg.holder_id
@@ -11806,6 +12908,7 @@ impl DistributedCompactorGc {
                     self.is_leader.store(false, Ordering::SeqCst);
                     self.reset_prevalence_on_leadership_loss();
                     self.reset_entity_dir_on_leadership_loss();
+                    self.reset_behavior_on_leadership_loss();
                     return Err(err);
                 }
             }
@@ -11848,6 +12951,29 @@ impl DistributedCompactorGc {
         }
         if !self.entity_dir_delta_wipe_pending.load(Ordering::Acquire) {
             let _ = self.bootstrap_entity_dir_from_store(epoch).await;
+        }
+        check_shutdown_and_finish!();
+
+        // Phase 1e: Continuous Behavior Ledger incremental reduction, native `deviations` `.seg`
+        // emission (`class_uid = 2099`), and rate-limited (<= 1 PUT/min) checkpoint/SSTable publish.
+        // Run BEFORE heavy L1->L2 compaction so multi-TB/day L2 compaction bursts never starve
+        // `.bhd` delta draining or baseline maturation!
+        if self.cfg.behavior_ledger_enabled {
+            if let Err(err) = self
+                .fold_and_publish_behavior_ledger_if_due(now_ms, epoch, &mut report)
+                .await
+            {
+                if !self.is_leader() {
+                    return Err(err);
+                }
+                report.behavior_ledger_error = Some(format!("{err:#}"));
+                tracing::error!(
+                    holder_id = %self.cfg.holder_id,
+                    fencing_epoch = epoch,
+                    error = %err,
+                    "Phase 1e Continuous Behavior Ledger cycle failed; continuing to compaction, Retention, Tombstone GC, and Orphan Sweep"
+                );
+            }
         }
         check_shutdown_and_finish!();
 
@@ -11905,6 +13031,9 @@ impl DistributedCompactorGc {
                 "Phase 1d Multi-VM EntityDirectorySnapshot sync/upload failed; continuing to Retention, Tombstone GC, and Orphan Sweep"
             );
         }
+        check_shutdown_and_finish!();
+
+        // Phase 1e already ran before L1->L2 compaction so L2 bursts never starve `.bhd` folding.
         check_shutdown_and_finish!();
 
         // Phase 2: Retention TTL Tombstoning (optional, fenced by `epoch`, batched `LIMIT 5000`).
@@ -22407,6 +23536,8 @@ mod tests {
         );
         cfg.min_segments_to_compact = 10;
         cfg.orphan_grace_secs = 3_600;
+        // Disable Phase 1e behavior delta polling so this test isolates orphan-sweep `list_ops` throttling.
+        cfg.behavior_ledger_enabled = false;
         let compactor = DistributedCompactorGc::new(cfg, catalog.clone(), sim_store.clone());
 
         // Cycle 1 right on startup: A2.2 NEVER runs orphan sweep immediately at boot (`list_ops == 0`)!
@@ -31527,5 +32658,408 @@ mod tests {
         let surviving_post = decode_entity_directory_snapshot_bytes(&store.get_all(&ed_key).unwrap())
             .expect("entity_dir.snap must still decode cleanly after post-PUT fencing loss");
         assert!(surviving_post.lookup_sid("default", "S-1-5-21-1-2-3-500").is_some());
+    }
+
+    #[test]
+    fn behavior_delta_chrono_sort_key_interleaves_ingest_nodes_by_ulid() {
+        let mut keys = vec![
+            "nanostore/behavior_ledger/deltas/g0_seg_nano-nanostore-ingest-0_01mahqf9999999999999999999.bhd",
+            "nanostore/behavior_ledger/deltas/g0_seg_nano-nanostore-ingest-5_01mahqf1111111111111111111.bhd",
+            "nanostore/behavior_ledger/deltas/g0_seg_nano-nanostore-ingest-2_01mahqf3333333333333333333.bhd",
+            "nanostore/behavior_ledger/deltas/g0_seg_nano-nanostore-ingest-0_01mahqf2222222222222222222.bhd",
+        ];
+        keys.sort_unstable_by(|a, b| {
+            behavior_delta_chrono_sort_key(a).cmp(&behavior_delta_chrono_sort_key(b))
+        });
+        assert!(keys[0].contains("ingest-5_01mahqf1"));
+        assert!(keys[1].contains("ingest-0_01mahqf2"));
+        assert!(keys[2].contains("ingest-2_01mahqf3"));
+        assert!(keys[3].contains("ingest-0_01mahqf9"));
+    }
+
+    #[tokio::test]
+    async fn review_lane1_future_bhd_preserved_and_dev_upload_failure_rolls_back_and_retries() {
+        use crate::storage::behavior_ledger::{
+            behavior_deltas_object_prefix, build_behavior_delta_from_records,
+            encode_behavior_delta_zstd, BEHAVIOR_DELTA_MAGIC, BEHAVIOR_DELTA_VERSION,
+            DEVIATION_CLASS_UID,
+        };
+
+        struct FailDevPutOnceStore {
+            inner: Arc<InMemoryObjectStore>,
+            fail_dev_put: AtomicBool,
+        }
+        impl ObjectStore for FailDevPutOnceStore {
+            fn put(&self, key: &str, bytes: &[u8]) -> crate::storage::Result<ObjectMeta> {
+                self.inner.put(key, bytes)
+            }
+            fn put_if_match(
+                &self,
+                key: &str,
+                data: &[u8],
+                expected_etag: Option<&str>,
+            ) -> crate::storage::Result<ObjectMeta> {
+                if key.contains("/c=2099/") && self.fail_dev_put.swap(false, Ordering::AcqRel) {
+                    return Err(StorageError::ObjectStore {
+                        backend: "fail-dev-put",
+                        detail: "simulated transient S3 503 on deviation .seg PUT".into(),
+                    });
+                }
+                self.inner.put_if_match(key, data, expected_etag)
+            }
+            fn get_range(&self, key: &str, offset: u64, len: usize) -> crate::storage::Result<Vec<u8>> {
+                self.inner.get_range(key, offset, len)
+            }
+            fn get_all(&self, key: &str) -> crate::storage::Result<Vec<u8>> {
+                self.inner.get_all(key)
+            }
+            fn head(&self, key: &str) -> crate::storage::Result<ObjectMeta> {
+                self.inner.head(key)
+            }
+            fn delete(&self, key: &str) -> crate::storage::Result<()> {
+                self.inner.delete(key)
+            }
+            fn list_prefix(&self, prefix: &str) -> crate::storage::Result<Vec<ObjectMeta>> {
+                self.inner.list_prefix(prefix)
+            }
+        }
+
+        let inner = Arc::new(InMemoryObjectStore::new());
+        let flaky = Arc::new(FailDevPutOnceStore {
+            inner: Arc::clone(&inner),
+            fail_dev_put: AtomicBool::new(true),
+        });
+        let catalog = Arc::new(InMemorySegmentCatalog::new());
+        let scratch = tempfile::tempdir().unwrap();
+        let mut cfg = CompactorGcConfig::new("comp-dev-durability", scratch.path());
+        cfg.behavior_ledger_enabled = true;
+        cfg.behavior_ledger_publish_min_interval_secs = 0;
+        let compactor = DistributedCompactorGc::new(cfg.clone(), catalog.clone(), flaky.clone());
+        let now = now_unix_ms();
+        let deltas_prefix = behavior_deltas_object_prefix("segments");
+
+        // 1. Upload an unsupported future-version `.bhd` AND a corrupt `.bhd`.
+        let future_key = format!("{deltas_prefix}g0_seg_node0_01mahqf0000000000000000001.bhd");
+        let mut future_raw = Vec::new();
+        future_raw.extend_from_slice(&BEHAVIOR_DELTA_MAGIC);
+        future_raw.extend_from_slice(&(BEHAVIOR_DELTA_VERSION + 10).to_le_bytes());
+        future_raw.extend_from_slice(&[0u8; 24]);
+        inner
+            .put(&future_key, &zstd::encode_all(future_raw.as_slice(), 1).unwrap())
+            .unwrap();
+
+        let corrupt_key = format!("{deltas_prefix}g0_seg_node0_01mahqf0000000000000000002.bhd");
+        inner
+            .put(&corrupt_key, &zstd::encode_all(b"GARBAGE_CORRUPT_BHD".as_slice(), 1).unwrap())
+            .unwrap();
+
+        // 2. Upload a real `.bhd` that emits a privileged Cloud deviation (`class_uid = 2099`).
+        let mut rec = OcsfRecord {
+            id: crate::types::mint_uuidv8(now, 6003, 1, 1),
+            event_time_ms: now,
+            ingest_time_ms: now,
+            class_uid: 6003,
+            ocsf_version: OcsfVersion::V1_10,
+            source_type_id: 1,
+            source_type: "aws_cloudtrail".into(),
+            payload: serde_json::json!({
+                "class_uid": 6003,
+                "actor": {"user": {"name": "dev-retry-admin"}},
+                "api": {"service": {"name": "iam"}, "operation": "CreateAccessKey"},
+                "src_endpoint": {"ip": "198.51.100.7"}
+            }),
+            wire_bytes: 128,
+            matched_rule_ids: Vec::new(),
+        };
+        rec.wire_bytes = 128;
+        let delta = build_behavior_delta_from_records(
+            "seg_node0_01mahqf0000000000000000003",
+            "t1",
+            &[rec],
+            cfg.behavior_ledger_budget,
+            0,
+            false,
+        );
+        let real_key = format!("{deltas_prefix}g0_seg_node0_01mahqf0000000000000000003.bhd");
+        inner
+            .put(&real_key, &encode_behavior_delta_zstd(&delta).unwrap())
+            .unwrap();
+
+        // Cycle 1: deviation `.seg` PUT fails transiently!
+        // - Future-version `.bhd` MUST be preserved (not deleted!)
+        // - Corrupt `.bhd` IS cleaned up
+        // - Real `.bhd` MUST NOT be deleted or lost (rolled back for retry!)
+        let rep1 = compactor.run_cycle(now + 1_000).await.unwrap();
+        assert!(
+            rep1.behavior_ledger_error.is_some(),
+            "cycle 1 should report transient deviation upload error"
+        );
+        assert!(
+            inner.head(&future_key).is_ok(),
+            "unsupported future-version .bhd MUST be preserved during rolling upgrades"
+        );
+        assert!(
+            inner.head(&corrupt_key).is_err(),
+            "genuinely corrupt .bhd should still be deleted"
+        );
+        assert!(
+            inner.head(&real_key).is_ok(),
+            "real .bhd MUST remain in ObjectStore after deviation upload failure"
+        );
+        let devs_after_1 = catalog
+            .list_active_segments(&CatalogFilter {
+                class_uid: Some(DEVIATION_CLASS_UID),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(devs_after_1.is_empty());
+
+        // Cycle 2: transient fault cleared -> compactor re-bootstraps, re-folds `real_key`,
+        // uploads & registers the deviation `.seg`, publishes checkpoint, and cleans up `real_key`
+        // while STILL preserving `future_key`!
+        let rep2 = compactor.run_cycle(now + 120_000).await.unwrap();
+        assert!(
+            rep2.behavior_ledger_error.is_none(),
+            "cycle 2 retry must succeed cleanly: {:?}",
+            rep2.behavior_ledger_error
+        );
+        assert!(rep2.behavior_deviations_emitted >= 1);
+        assert!(
+            inner.head(&future_key).is_ok(),
+            "unsupported future-version .bhd MUST remain preserved on cycle 2"
+        );
+        assert!(
+            inner.head(&real_key).is_err(),
+            "real .bhd should be cleaned up once deviation .seg and checkpoint succeed"
+        );
+        let devs_after_2 = catalog
+            .list_active_segments(&CatalogFilter {
+                class_uid: Some(DEVIATION_CLASS_UID),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(devs_after_2.len(), 1, "retried deviation .seg MUST be registered in catalog");
+    }
+
+    #[tokio::test]
+    async fn fable_p1_13_compactor_falls_back_to_bhl_when_checkpoint_corrupt() {
+        use crate::storage::behavior_ledger::{
+            behavior_deltas_object_prefix, behavior_ledger_checkpoint_object_key,
+            build_behavior_delta_from_records, encode_behavior_delta_zstd,
+        };
+
+        let store = Arc::new(InMemoryObjectStore::new());
+        let catalog = Arc::new(InMemorySegmentCatalog::new());
+        let scratch = tempfile::tempdir().unwrap();
+        let mut cfg = CompactorGcConfig::new("comp-bhl-fallback-1", scratch.path());
+        cfg.behavior_ledger_enabled = true;
+        cfg.behavior_ledger_publish_min_interval_secs = 0;
+        let compactor1 = DistributedCompactorGc::new(cfg.clone(), catalog.clone(), store.clone());
+        let now = now_unix_ms();
+        let root_prefix = compactor1.behavior_ledger_root_prefix();
+        let deltas_prefix = behavior_deltas_object_prefix(&root_prefix);
+
+        // Cycle 1: fold a real learn_only delta and publish BOTH remote `.ckpt.zst` AND chunked `.bhl`.
+        let rec = OcsfRecord {
+            id: crate::types::mint_uuidv8(now, 3002, 1, 1),
+            event_time_ms: now,
+            ingest_time_ms: now,
+            class_uid: 3002,
+            ocsf_version: OcsfVersion::V1_10,
+            source_type_id: 1,
+            source_type: "okta".into(),
+            payload: serde_json::json!({
+                "class_uid": 3002,
+                "status_id": 1,
+                "user": {"name": "bhl-fallback-survivor@acme.test"},
+                "src_endpoint": {"ip": "198.51.100.11", "autonomous_system": {"number": 15169}}
+            }),
+            wire_bytes: 128,
+            matched_rule_ids: Vec::new(),
+        };
+        let delta = build_behavior_delta_from_records(
+            "seg_bhl_fallback_seed",
+            "acme",
+            &[rec],
+            cfg.behavior_ledger_budget,
+            0,
+            true,
+        );
+        store
+            .put(
+                &format!("{deltas_prefix}g0_seg_bhl_fallback_seed.bhd"),
+                &encode_behavior_delta_zstd(&delta).unwrap(),
+            )
+            .unwrap();
+        let rep1 = compactor1.run_cycle(now + 1_000).await.unwrap();
+        assert!(
+            rep1.behavior_ledger_error.is_none(),
+            "initial publish must succeed: {:?}",
+            rep1.behavior_ledger_error
+        );
+        assert!(rep1.behavior_ledger_checkpoints_uploaded >= 1);
+        compactor1.release_leadership().await.unwrap();
+
+        // Corrupt the remote `.ckpt.zst` while leaving the published `.bhl` manifest + parts intact!
+        let ckpt_key = behavior_ledger_checkpoint_object_key(&root_prefix);
+        store.put(&ckpt_key, b"CORRUPTED_CHECKPOINT_BYTES").unwrap();
+
+        // New compactor leader boots on a fresh scratch dir -> MUST recover from remote `.bhl`
+        // fallback cleanly instead of failing or wiping the ledger!
+        let scratch2 = tempfile::tempdir().unwrap();
+        let mut cfg2 = CompactorGcConfig::new("comp-bhl-fallback-2", scratch2.path());
+        cfg2.behavior_ledger_enabled = true;
+        cfg2.behavior_ledger_publish_min_interval_secs = 0;
+        let compactor2 = DistributedCompactorGc::new(cfg2, catalog.clone(), store.clone());
+        let rep2 = compactor2.run_cycle(now + 600_000).await.unwrap();
+        assert!(
+            rep2.acquired_leadership,
+            "compactor2 must acquire leadership after compactor1 releases it"
+        );
+        assert!(
+            rep2.behavior_ledger_error.is_none(),
+            "compactor must recover via remote .bhl fallback when checkpoint is corrupt: {:?}",
+            rep2.behavior_ledger_error
+        );
+        assert!(
+            rep2.behavior_ledger_checkpoints_uploaded >= 1,
+            "compactor recovering via .bhl fallback must self-heal the corrupt remote checkpoint"
+        );
+        let recovered_events = compactor2
+            .behavior_reducer
+            .lock()
+            .unwrap()
+            .query_entity_baseline_live(
+                "acme",
+                "bhl-fallback-survivor@acme.test",
+                &HashSet::new(),
+                10,
+            )
+            .total_events;
+        assert!(
+            recovered_events > 0,
+            "recovered reducer from .bhl fallback MUST preserve survivor baseline state"
+        );
+    }
+
+    #[test]
+    fn fable_r2_blocker1_chunked_bhd_chrono_sort_key_preserves_ulid_and_part_order() {
+        let keys = [
+            "prefix/behavior_deltas/g0_seg_ingest-1_01mahqf7ewq41mm0ha7gtc3rr2_part0001.bhd",
+            "prefix/behavior_deltas/g0_seg_ingest-2_01mahqf7ewq41mm0ha7gtc3rr1.bhd",
+            "prefix/behavior_deltas/g0_seg_ingest-1_01mahqf7ewq41mm0ha7gtc3rr2_part0000.bhd",
+            "prefix/behavior_deltas/g0_seg_ingest-0_01mahqf7ewq41mm0ha7gtc3rr3_part0000.bhd",
+        ];
+        let mut sorted: Vec<&str> = keys.to_vec();
+        sorted.sort_by(|a, b| behavior_delta_chrono_sort_key(a).cmp(&behavior_delta_chrono_sort_key(b)));
+        assert_eq!(
+            sorted,
+            vec![
+                "prefix/behavior_deltas/g0_seg_ingest-2_01mahqf7ewq41mm0ha7gtc3rr1.bhd",
+                "prefix/behavior_deltas/g0_seg_ingest-1_01mahqf7ewq41mm0ha7gtc3rr2_part0000.bhd",
+                "prefix/behavior_deltas/g0_seg_ingest-1_01mahqf7ewq41mm0ha7gtc3rr2_part0001.bhd",
+                "prefix/behavior_deltas/g0_seg_ingest-0_01mahqf7ewq41mm0ha7gtc3rr3_part0000.bhd",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn fable_r2_blocker5_compactor_deviation_uids_unique_and_publish_ingest_time() {
+        use crate::storage::behavior_ledger::{
+            behavior_deltas_object_prefix, build_behavior_delta_from_records,
+            encode_behavior_delta_zstd, DEVIATION_CLASS_UID,
+        };
+        use crate::storage::reader::{MemoryByteReader, SegmentReader};
+
+        let store = Arc::new(InMemoryObjectStore::new());
+        let catalog = Arc::new(InMemorySegmentCatalog::new());
+        let scratch = tempfile::tempdir().unwrap();
+        let mut cfg = CompactorGcConfig::new("comp-dev-uid-1", scratch.path());
+        cfg.behavior_ledger_enabled = true;
+        cfg.behavior_ledger_publish_min_interval_secs = 0;
+        let compactor = DistributedCompactorGc::new(cfg.clone(), catalog.clone(), store.clone());
+        let now = now_unix_ms();
+        let stale_event_ts = now - 2 * 3_600_000;
+        let stale_ingest_ts = now - 3_600_000;
+        let root_prefix = compactor.behavior_ledger_root_prefix();
+        let deltas_prefix = behavior_deltas_object_prefix(&root_prefix);
+
+        // Two distinct source segments with privileged IAM events at the EXACT same event_time_ms
+        // and stale pre-buffer ingest_time_ms!
+        for (idx, seg_id) in ["seg_same_ms_a", "seg_same_ms_b"].iter().enumerate() {
+            let rec = OcsfRecord {
+                id: crate::types::mint_uuidv8(stale_event_ts, 6003, 1, (idx + 1) as u64),
+                event_time_ms: stale_event_ts,
+                ingest_time_ms: stale_ingest_ts,
+                class_uid: 6003,
+                ocsf_version: OcsfVersion::V1_10,
+                source_type_id: 1,
+                source_type: "aws_cloudtrail".into(),
+                payload: serde_json::json!({
+                    "class_uid": 6003,
+                    "actor": {"user": {"name": format!("comp-priv-user-{idx}")}},
+                    "api": {"service": {"name": "iam"}, "operation": "CreateAccessKey"},
+                    "src_endpoint": {"ip": format!("198.51.100.{}", 20 + idx)}
+                }),
+                wire_bytes: 128,
+                matched_rule_ids: Vec::new(),
+            };
+            let delta = build_behavior_delta_from_records(
+                *seg_id,
+                "acme",
+                &[rec],
+                cfg.behavior_ledger_budget,
+                0,
+                false,
+            );
+            store
+                .put(
+                    &format!("{deltas_prefix}g0_{seg_id}.bhd"),
+                    &encode_behavior_delta_zstd(&delta).unwrap(),
+                )
+                .unwrap();
+        }
+
+        let before_pub = chrono::Utc::now().timestamp_millis();
+        let rep = compactor.run_cycle(now).await.unwrap();
+        let after_pub = chrono::Utc::now().timestamp_millis();
+        assert!(rep.behavior_ledger_error.is_none(), "{:?}", rep.behavior_ledger_error);
+
+        let dev_segs = catalog
+            .list_active_segments(&CatalogFilter {
+                class_uid: Some(DEVIATION_CLASS_UID),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(dev_segs.len() >= 2, "expected >= 2 deviation segments across distinct source buckets");
+
+        let mut uids = HashSet::new();
+        let mut total_rows = 0usize;
+        for seg in dev_segs {
+            let bytes = store.get_all(&seg.object_key).unwrap();
+            let reader = SegmentReader::open_header(Arc::new(MemoryByteReader::new(bytes))).unwrap();
+            let rows = crate::storage::live_store::read_all_records_from_segment(&reader).unwrap();
+            for row in rows {
+                total_rows += 1;
+                let uid = row.payload["metadata"]["uid"].as_str().unwrap().to_string();
+                assert!(
+                    uids.insert(uid.clone()),
+                    "compactor deviation metadata.uid collision detected across buckets: {uid}"
+                );
+                assert!(
+                    row.ingest_time_ms >= before_pub && row.ingest_time_ms <= after_pub,
+                    "deviation ingest_time_ms ({}) must reflect publish wall-clock [{before_pub}, {after_pub}] instead of stale pre-buffer {stale_ingest_ts}",
+                    row.ingest_time_ms
+                );
+                assert_eq!(
+                    row.event_time_ms, stale_event_ts,
+                    "underlying event_time_ms must be preserved unchanged"
+                );
+            }
+        }
+        assert!(total_rows >= 2);
     }
 }

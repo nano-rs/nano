@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+import type { StatusTone } from '@/components/ui/status-text';
 import type {
   ConversionClassification,
   ConvertedRuleRecordResponse,
@@ -12,6 +13,7 @@ import type {
 export interface FidelityPresentation {
   label: string;
   shortLabel: string;
+  tone: StatusTone;
   badgeClass: string;
   description: string;
 }
@@ -20,29 +22,30 @@ export const FIDELITY_META: Readonly<Record<ConversionClassification, FidelityPr
   verified_exact: {
     label: 'Verified Exact',
     shortLabel: 'Verified Exact',
-    badgeClass:
-      'border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400',
-    description: '1:1 semantic parity with original vendor rule; Gates 1–3 passed cleanly.',
+    tone: 'success',
+    badgeClass: 'border-success/30 bg-success/10 text-success',
+    description: '1:1 semantic parity with original vendor rule; all checks passed cleanly.',
   },
   adapted_with_notes: {
     label: 'Adapted',
     shortLabel: 'Adapted',
-    badgeClass:
-      'border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-400',
-    description: 'Passed Gates 1–3 with documented OCSF 1.10 / nPL translation notes.',
+    tone: 'warning',
+    badgeClass: 'border-warning/30 bg-warning/10 text-warning',
+    description: 'Passed verification checks with documented OCSF 1.10 / nPL translation notes.',
   },
   needs_review: {
     label: 'Needs Review',
     shortLabel: 'Needs Review',
-    badgeClass:
-      'border-red-500/30 bg-red-500/10 text-red-600 dark:text-red-400',
+    tone: 'danger',
+    badgeClass: 'border-destructive/30 bg-destructive/10 text-destructive',
     description: 'Requires analyst review or nPL edit before importing into nano.',
   },
   pending: {
     label: 'Pending',
     shortLabel: 'Pending',
+    tone: 'neutral',
     badgeClass: 'border-border bg-muted/40 text-muted-foreground',
-    description: 'Awaiting conversion and synthetic proof execution.',
+    description: 'Awaiting conversion and verification checks.',
   },
 };
 
@@ -53,6 +56,7 @@ export function fidelityMeta(classification: ConversionClassification): Fidelity
 export interface TelemetryStatusPresentation {
   label: string;
   shortLabel: string;
+  tone: StatusTone;
   dotClass: string;
   badgeClass: string;
 }
@@ -61,30 +65,30 @@ export const TELEMETRY_STATUS_META: Readonly<Record<TelemetryFlowState, Telemetr
   flowing: {
     label: 'Flowing',
     shortLabel: 'Flowing',
-    dotClass: 'bg-emerald-500',
-    badgeClass:
-      'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400',
+    tone: 'success',
+    dotClass: 'bg-success',
+    badgeClass: 'border-success/30 bg-success/10 text-success',
   },
   receiving_unparsed: {
-    label: 'Receiving — Not Parsed',
+    label: 'Unparsed',
     shortLabel: 'Unparsed',
-    dotClass: 'bg-amber-500',
-    badgeClass:
-      'border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-400',
+    tone: 'warning',
+    dotClass: 'bg-warning',
+    badgeClass: 'border-warning/30 bg-warning/10 text-warning',
   },
   stale: {
     label: 'Stale / Quiet',
     shortLabel: 'Stale',
-    dotClass: 'bg-orange-500',
-    badgeClass:
-      'border-orange-500/30 bg-orange-500/10 text-orange-700 dark:text-orange-400',
+    tone: 'warning',
+    dotClass: 'bg-warning',
+    badgeClass: 'border-warning/30 bg-warning/10 text-warning',
   },
   missing: {
     label: 'Missing',
     shortLabel: 'Missing',
-    dotClass: 'bg-red-500',
-    badgeClass:
-      'border-red-500/30 bg-red-500/10 text-red-700 dark:text-red-400',
+    tone: 'danger',
+    dotClass: 'bg-destructive',
+    badgeClass: 'border-destructive/30 bg-destructive/10 text-destructive',
   },
 };
 
@@ -95,13 +99,13 @@ export function telemetryStatusMeta(state: TelemetryFlowState): TelemetryStatusP
 export function severityBadgeClass(severity: string | null | undefined): string {
   switch ((severity ?? '').toLowerCase()) {
     case 'critical':
-      return 'border-red-500/30 bg-red-500/10 text-red-600 dark:text-red-400';
+      return 'border-destructive/30 bg-destructive/10 text-destructive';
     case 'high':
-      return 'border-orange-500/30 bg-orange-500/10 text-orange-600 dark:text-orange-400';
+      return 'border-warning/30 bg-warning/10 text-warning';
     case 'medium':
-      return 'border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-400';
+      return 'border-warning/25 bg-warning/10 text-warning';
     case 'low':
-      return 'border-sky-500/30 bg-sky-500/10 text-sky-700 dark:text-sky-400';
+      return 'border-primary/30 bg-primary/10 text-primary';
     default:
       return 'border-border bg-muted/40 text-muted-foreground';
   }

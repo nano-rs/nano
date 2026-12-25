@@ -146,6 +146,7 @@ pub(crate) fn dataset_selector_str(
         Dataset::Metrics => "metrics",
         Dataset::Risk => "risk",
         Dataset::Signals => "signals",
+        Dataset::Deviations => "deviations",
     }
 }
 

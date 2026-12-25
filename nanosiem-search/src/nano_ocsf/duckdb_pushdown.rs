@@ -6927,7 +6927,23 @@ fn execute_duckdb_pushdown_inner_paged(
     } else {
         let total_fetched: usize = batches.iter().map(|b| b.num_rows()).sum();
         let is_trunc = total_fetched > result_limit || result_bytes_capped;
-        let (_, dropped_cols) = if is_raw_output && !is_aggregated {
+        let has_explicit_projection = stages.iter().any(|c| {
+            matches!(c, Command::Fields { keep: true, .. })
+                || matches!(
+                    c,
+                    Command::Table { fields } if !(fields.len() == 1 && fields[0].name == "*")
+                )
+        });
+        let format_as_raw_events = select_all_fields && !is_aggregated;
+        let is_explicit_projection = is_raw_output && has_explicit_projection && !is_aggregated;
+        let has_explicit_timestamp_col = compiled_output_cols.iter().any(|c| {
+            output_duckdb_to_logical
+                .get(c)
+                .map(String::as_str)
+                .unwrap_or(c.as_str())
+                == "timestamp"
+        });
+        let (_, dropped_cols) = if format_as_raw_events {
             compute_wide_output_columns_and_drops(&wide_logical_cols, stages, class_uid_hint)
         } else {
             (Vec::new(), HashSet::new())
@@ -6947,7 +6963,7 @@ fn execute_duckdb_pushdown_inner_paged(
             let (cols_b, rows_b) = arrow_batches_to_json_rows_with_array_leaves_drops_and_restore(
                 std::slice::from_ref(&batch),
                 result_limit - out_rows.len(),
-                is_raw_output && !is_aggregated,
+                format_as_raw_events,
                 is_timechart,
                 &output_array_leaf_cols,
                 &dropped_cols,
@@ -6957,7 +6973,20 @@ fn execute_duckdb_pushdown_inner_paged(
             if columns.is_empty() {
                 columns = cols_b;
             }
-            for v in rows_b {
+            for mut v in rows_b {
+                if is_explicit_projection && !has_explicit_timestamp_col {
+                    if let Some(obj) = v.as_object_mut() {
+                        if !obj.contains_key("timestamp") {
+                            if let Some(ms) = obj.get("event_time_ms").and_then(val_to_i64) {
+                                obj.remove("event_time_ms");
+                                obj.insert(
+                                    "timestamp".to_string(),
+                                    Value::String(format_epoch_ms_rfc3339(ms)),
+                                );
+                            }
+                        }
+                    }
+                }
                 let cost = json_value_cost(&v);
                 if byte_budget > 0 && row_bytes.saturating_add(cost) > byte_budget {
                     budget_hit = true;
@@ -6970,11 +6999,14 @@ fn execute_duckdb_pushdown_inner_paged(
                 break;
             }
         }
-        let cols = if columns.is_empty() {
+        let mut cols = if columns.is_empty() {
             restore_duckdb_col_names(compiled_output_cols, &output_duckdb_to_logical)
         } else {
             columns
         };
+        if is_explicit_projection && !has_explicit_timestamp_col {
+            cols = super::fields::normalize_ui_column_order(cols);
+        }
         let any_byte_stop = result_bytes_capped || budget_hit;
         (cols, out_rows, is_trunc || any_byte_stop, any_byte_stop)
     };
@@ -9417,6 +9449,9 @@ where
                             proj.push((target_col.clone(), alias_expr));
                             st.cur_cols.push(target_col.clone());
                         }
+                        let is_alias_of_epoch_ms =
+                            epoch_ms_timestamp_alias_col(st, &a.expression).is_some()
+                                || contextual_epoch_ms_field_col(st, &a.expression).is_some();
                         st.cur_types.insert(target_col.clone(), out_ty);
                         let is_alias_of_array_leaf = match &a.expression {
                             EvalExpression::Field(src_f) => {
@@ -9431,7 +9466,11 @@ where
                             st.array_leaf_cols.remove(&target_col);
                         }
                         st.derived_fields.insert(target_col.clone());
-                        st.epoch_ms_cols.remove(&target_col);
+                        if is_alias_of_epoch_ms {
+                            st.epoch_ms_cols.insert(target_col.clone());
+                        } else {
+                            st.epoch_ms_cols.remove(&target_col);
+                        }
                         let cols_sql: Vec<String> = proj.into_iter().map(|(_, s)| s).collect();
                         let step_body = format!("SELECT {} FROM {prev_rel}", cols_sql.join(", "));
                         if a_i + 1 < assignments.len() {
@@ -11229,14 +11268,19 @@ fn compile_eventstats_cte(
         let mut compiled_wins = Vec::with_capacity(disambig.len());
         for agg in &disambig {
             let (win_sql, out_ty) = compile_window_agg_sql(st, agg, &over_clause)?;
-            compiled_wins.push((agg.output_alias(), win_sql, out_ty));
+            compiled_wins.push((
+                agg.output_alias(),
+                win_sql,
+                out_ty,
+                agg_yields_event_time_ms(st, agg),
+            ));
         }
         let mut proj: Vec<(String, String)> = st
             .cur_cols
             .iter()
             .map(|c| (c.clone(), quote_ident(c)))
             .collect();
-        for (logical_alias, win_sql, out_ty) in compiled_wins {
+        for (logical_alias, win_sql, out_ty, yields_epoch_ms) in compiled_wins {
             let target_col = resolve_or_alloc_cur_target_col(st, &logical_alias);
             let item = format!("{win_sql} AS {}", quote_ident(&target_col));
             if let Some(slot) = proj.iter_mut().find(|(n, _)| n == &target_col) {
@@ -11246,6 +11290,11 @@ fn compile_eventstats_cte(
                 st.cur_cols.push(target_col.clone());
             }
             st.cur_types.insert(target_col.clone(), out_ty);
+            if yields_epoch_ms {
+                st.epoch_ms_cols.insert(target_col.clone());
+            } else {
+                st.epoch_ms_cols.remove(&target_col);
+            }
             st.derived_fields.insert(target_col);
         }
         let cols_sql: Vec<String> = proj.into_iter().map(|(_, s)| s).collect();
@@ -11352,6 +11401,10 @@ fn compile_eventstats_cte(
             (body, out_types)
         };
 
+    let yields_epoch_flags: Vec<bool> = disambig
+        .iter()
+        .map(|a| agg_yields_event_time_ms(st, a))
+        .collect();
     for ((ai, target_alias), out_ty) in target_aliases.iter().enumerate().zip(out_types.into_iter())
     {
         let internal_q = quote_ident(&format!("{ev_pfx}evagg_{ai}"));
@@ -11364,6 +11417,11 @@ fn compile_eventstats_cte(
             st.cur_cols.push(target_col.clone());
         }
         st.cur_types.insert(target_col.clone(), out_ty);
+        if yields_epoch_flags[ai] {
+            st.epoch_ms_cols.insert(target_col.clone());
+        } else {
+            st.epoch_ms_cols.remove(&target_col);
+        }
         st.derived_fields.insert(target_col);
     }
     extra_ctes.push(format!("{agg_cte_q} AS ({agg_body})"));
@@ -12054,6 +12112,24 @@ where
             op,
             function,
         } => {
+            let bin_op = match op {
+                Comparator::Eq => Some(BinaryOperator::Eq),
+                Comparator::Ne => Some(BinaryOperator::Ne),
+                Comparator::Lt => Some(BinaryOperator::Lt),
+                Comparator::Lte => Some(BinaryOperator::Lte),
+                Comparator::Gt => Some(BinaryOperator::Gt),
+                Comparator::Gte => Some(BinaryOperator::Gte),
+                _ => None,
+            };
+            if let Some(bin_op) = bin_op {
+                let expr = EvalExpression::BinaryOp {
+                    left: Box::new(EvalExpression::Field(field.clone())),
+                    op: bin_op,
+                    right: Box::new(function.clone()),
+                };
+                let (sql, _) = eval_expr_to_duckdb_sql(st, &expr)?;
+                return Ok(sql);
+            }
             let col = st.resolve_col(field);
             let lhs_ty = st.col_type(&col);
             let lhs_sql = st.col_ref_sql(&col);
@@ -12540,7 +12616,144 @@ fn eval_expr_as_varchar_sql(st: &SqlCompileState, expr: &EvalExpression) -> Resu
     }
 }
 
+fn is_npl_timestamp_alias(field: &str) -> bool {
+    let f = field.trim();
+    f.eq_ignore_ascii_case("timestamp")
+        || f.eq_ignore_ascii_case("_time")
+        || f.eq_ignore_ascii_case("time")
+}
+
+/// Returns `Some(resolved_col)` when `expr` is a direct nPL datetime alias (`timestamp`, `_time`,
+/// or `time`) resolving to an un-derived integer epoch-millisecond column (`event_time_ms`,
+/// `_event_time_ms`, `timestamp`, `_time`, `time`, or `_time_bucket_ms` via a time-bucket alias).
+///
+/// Mirrors `post_processing/eval.rs` (NAN-3329) and ClickHouse SQL gen: `timestamp` / `_time` /
+/// `time` evaluate in **epoch seconds** (`CAST(col AS DOUBLE) / 1000.0`) in numeric arithmetic
+/// and comparisons, matching `now()` and `strptime()` without double-dividing derived `Float`
+/// fields or altering `stats` min/max/earliest/latest RFC3339 formatting. Explicit `*_ms` storage
+/// columns (`event_time_ms`, `ingest_time_ms`) keep millisecond units in `ingest_time_ms -
+/// event_time_ms` arithmetic unless paired with an epoch-seconds operand.
+fn epoch_ms_timestamp_alias_col(st: &SqlCompileState, expr: &EvalExpression) -> Option<String> {
+    let EvalExpression::Field(f) = expr else {
+        return None;
+    };
+    if !is_npl_timestamp_alias(f) {
+        return None;
+    }
+    let col = st.resolve_col(f);
+    if !st.has_col(&col) || st.col_type(&col) != SqlValType::Int {
+        return None;
+    }
+    if is_epoch_ms_col(&col) && !st.derived_fields.contains(&col) {
+        return Some(col);
+    }
+    if col == "_time_bucket_ms" && st.time_bucket_aliases.contains(f.trim()) {
+        return Some(col);
+    }
+    None
+}
+
+/// Returns `Some(resolved_col)` when `expr` references an integer epoch-ms column that keeps
+/// millisecond units by default (`st.epoch_ms_cols` aggregate/alias columns like `earliest(_time)
+/// as f`, or explicit `*_ms` storage columns like `event_time_ms` / `ingest_time_ms`), and
+/// converts to epoch seconds only when paired against an epoch-seconds operand (`now()`,
+/// `strptime()`, or a `timestamp`/`_time`/`time` alias).
+fn contextual_epoch_ms_field_col(st: &SqlCompileState, expr: &EvalExpression) -> Option<String> {
+    let EvalExpression::Field(f) = expr else {
+        return None;
+    };
+    let col = st.resolve_col(f);
+    if !st.has_col(&col) || st.col_type(&col) != SqlValType::Int {
+        return None;
+    }
+    if st.epoch_ms_cols.contains(&col)
+        || (is_epoch_ms_col(&col) && !st.derived_fields.contains(&col))
+    {
+        Some(col)
+    } else {
+        None
+    }
+}
+
+/// Returns `true` when `expr` contains an epoch-seconds timestamp subexpression (`now()`,
+/// `strptime()`, or a normalized `timestamp`/`_time`/`time` alias), bounded by `MAX_EVAL_SQL_DEPTH`.
+fn expr_uses_epoch_seconds_at_depth(
+    st: &SqlCompileState,
+    expr: &EvalExpression,
+    depth: usize,
+) -> bool {
+    if depth >= MAX_EVAL_SQL_DEPTH {
+        return false;
+    }
+    match expr {
+        EvalExpression::Field(_) => epoch_ms_timestamp_alias_col(st, expr).is_some(),
+        EvalExpression::Literal(_) => false,
+        EvalExpression::FunctionCall { name, args } => {
+            matches!(name.to_ascii_lowercase().as_str(), "now" | "strptime")
+                || args
+                    .iter()
+                    .any(|a| expr_uses_epoch_seconds_at_depth(st, a, depth + 1))
+        }
+        EvalExpression::BinaryOp { left, right, .. } => {
+            expr_uses_epoch_seconds_at_depth(st, left, depth + 1)
+                || expr_uses_epoch_seconds_at_depth(st, right, depth + 1)
+        }
+    }
+}
+
+fn expr_uses_epoch_seconds(st: &SqlCompileState, expr: &EvalExpression) -> bool {
+    expr_uses_epoch_seconds_at_depth(st, expr, 0)
+}
+
+fn epoch_ms_col_to_seconds_sql(st: &SqlCompileState, col: &str) -> String {
+    format!("(CAST({} AS DOUBLE) / 1000.0)", st.col_ref_sql(col))
+}
+
+fn eval_binary_double_operand_sql(
+    st: &SqlCompileState,
+    expr: &EvalExpression,
+    other: &EvalExpression,
+) -> Result<String, String> {
+    if let Some(col) = epoch_ms_timestamp_alias_col(st, expr) {
+        return Ok(format!(
+            "COALESCE({}, 0.0)",
+            epoch_ms_col_to_seconds_sql(st, &col)
+        ));
+    }
+    if expr_uses_epoch_seconds(st, other) {
+        if let Some(col) = contextual_epoch_ms_field_col(st, expr) {
+            return Ok(format!(
+                "COALESCE({}, 0.0)",
+                epoch_ms_col_to_seconds_sql(st, &col)
+            ));
+        }
+    }
+    eval_expr_as_double_sql(st, expr)
+}
+
+fn eval_binary_cmp_operand_sql(
+    st: &SqlCompileState,
+    expr: &EvalExpression,
+    other: &EvalExpression,
+) -> Result<(String, SqlValType), String> {
+    if let Some(col) = epoch_ms_timestamp_alias_col(st, expr) {
+        return Ok((epoch_ms_col_to_seconds_sql(st, &col), SqlValType::Float));
+    }
+    if expr_uses_epoch_seconds(st, other) {
+        if let Some(col) = contextual_epoch_ms_field_col(st, expr) {
+            return Ok((epoch_ms_col_to_seconds_sql(st, &col), SqlValType::Float));
+        }
+    }
+    eval_expr_to_duckdb_sql(st, expr)
+}
+
 fn eval_expr_as_double_sql(st: &SqlCompileState, expr: &EvalExpression) -> Result<String, String> {
+    if let Some(col) = epoch_ms_timestamp_alias_col(st, expr) {
+        return Ok(format!(
+            "COALESCE({}, 0.0)",
+            epoch_ms_col_to_seconds_sql(st, &col)
+        ));
+    }
     let (sql, ty) = eval_expr_to_duckdb_sql(st, expr)?;
     Ok(match ty {
         SqlValType::Bool => format!("(CASE WHEN ({sql}) IS NULL THEN 0.0 WHEN ({sql}) THEN 1.0 ELSE 0.0 END)"),
@@ -12553,6 +12766,9 @@ fn eval_expr_as_opt_double_sql(
     st: &SqlCompileState,
     expr: &EvalExpression,
 ) -> Result<String, String> {
+    if let Some(col) = epoch_ms_timestamp_alias_col(st, expr) {
+        return Ok(epoch_ms_col_to_seconds_sql(st, &col));
+    }
     let (sql, ty) = eval_expr_to_duckdb_sql(st, expr)?;
     Ok(match ty {
         SqlValType::Bool => format!("(CASE WHEN ({sql}) IS NULL THEN NULL WHEN ({sql}) THEN 1.0 ELSE 0.0 END)"),
@@ -12724,40 +12940,40 @@ fn compile_eval_binary_op_sql(
             BinaryOperator::Add => Ok((
                 format!(
                     "({} + {})",
-                    eval_expr_as_double_sql(st, left)?,
-                    eval_expr_as_double_sql(st, right)?
+                    eval_binary_double_operand_sql(st, left, right)?,
+                    eval_binary_double_operand_sql(st, right, left)?
                 ),
                 SqlValType::Float,
             )),
             BinaryOperator::Sub => Ok((
                 format!(
                     "({} - {})",
-                    eval_expr_as_double_sql(st, left)?,
-                    eval_expr_as_double_sql(st, right)?
+                    eval_binary_double_operand_sql(st, left, right)?,
+                    eval_binary_double_operand_sql(st, right, left)?
                 ),
                 SqlValType::Float,
             )),
             BinaryOperator::Mul => Ok((
                 format!(
                     "({} * {})",
-                    eval_expr_as_double_sql(st, left)?,
-                    eval_expr_as_double_sql(st, right)?
+                    eval_binary_double_operand_sql(st, left, right)?,
+                    eval_binary_double_operand_sql(st, right, left)?
                 ),
                 SqlValType::Float,
             )),
             BinaryOperator::Div => Ok((
                 format!(
                     "COALESCE({} / NULLIF({}, 0.0), 0.0)",
-                    eval_expr_as_double_sql(st, left)?,
-                    eval_expr_as_double_sql(st, right)?
+                    eval_binary_double_operand_sql(st, left, right)?,
+                    eval_binary_double_operand_sql(st, right, left)?
                 ),
                 SqlValType::Float,
             )),
             BinaryOperator::Mod => Ok((
                 format!(
                     "COALESCE(fmod({}, NULLIF({}, 0.0)), 0.0)",
-                    eval_expr_as_double_sql(st, left)?,
-                    eval_expr_as_double_sql(st, right)?
+                    eval_binary_double_operand_sql(st, left, right)?,
+                    eval_binary_double_operand_sql(st, right, left)?
                 ),
                 SqlValType::Float,
             )),
@@ -12875,8 +13091,8 @@ fn compile_eval_binary_op_sql(
                         return Ok((compile_col_cmp_sql(st, &col, flipped, lit), SqlValType::Bool));
                     }
                 }
-                let (ls, lt) = eval_expr_to_duckdb_sql(st, left)?;
-                let (rs, rt) = eval_expr_to_duckdb_sql(st, right)?;
+                let (ls, lt) = eval_binary_cmp_operand_sql(st, left, right)?;
+                let (rs, rt) = eval_binary_cmp_operand_sql(st, right, left)?;
                 Ok((compile_two_exprs_cmp_sql(&ls, lt, cmp, &rs, rt), SqlValType::Bool))
             }
         }
@@ -14907,7 +15123,7 @@ mod tests {
             OcsfRecord {
                 id: mint_uuidv8(ts, 1007, 1, seq as u64),
                 event_time_ms: ts,
-                ingest_time_ms: ts,
+                ingest_time_ms: ts + 2_500,
                 class_uid: 1007,
                 ocsf_version: OcsfVersion::V1_10,
                 source_type_id: 1,
@@ -18528,7 +18744,7 @@ mod tests {
             recs.push(OcsfRecord {
                 id: mint_uuidv8(ts, cls, 1, seq),
                 event_time_ms: ts,
-                ingest_time_ms: ts,
+                ingest_time_ms: ts + 2_500,
                 class_uid: cls,
                 ocsf_version: OcsfVersion::V1_10,
                 source_type_id: 1,
@@ -18551,7 +18767,7 @@ mod tests {
             recs.push(OcsfRecord {
                 id: mint_uuidv8(ts, 4001, 1, seq),
                 event_time_ms: ts,
-                ingest_time_ms: ts,
+                ingest_time_ms: ts + 2_500,
                 class_uid: 4001,
                 ocsf_version: OcsfVersion::V1_10,
                 source_type_id: 1,
@@ -18575,7 +18791,7 @@ mod tests {
             recs.push(OcsfRecord {
                 id: mint_uuidv8(ts, 3002, 1, seq),
                 event_time_ms: ts,
-                ingest_time_ms: ts,
+                ingest_time_ms: ts + 2_500,
                 class_uid: 3002,
                 ocsf_version: OcsfVersion::V1_10,
                 source_type_id: 1,
@@ -18600,7 +18816,7 @@ mod tests {
             recs.push(OcsfRecord {
                 id: mint_uuidv8(ts, 4002, 1, seq),
                 event_time_ms: ts,
-                ingest_time_ms: ts,
+                ingest_time_ms: ts + 2_500,
                 class_uid: 4002,
                 ocsf_version: OcsfVersion::V1_10,
                 source_type_id: 1,
@@ -21640,5 +21856,184 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn timestamp_epoch_ms_normalizes_to_seconds_against_now_in_eval_and_where() {
+        use super::super::adapter::compile_core_query;
+        use nano_spool::storage::{MemoryByteReader, SegmentWriter, WriterConfig};
+        use nano_spool::types::{mint_uuidv8, OcsfRecord};
+        use serde_json::json;
+
+        let now_ms = 1_770_000_000_000i64;
+        let ts_48h_ago = now_ms - 48 * 3_600 * 1_000;
+        let ts_1h_ago = now_ms - 3_600 * 1_000;
+        let mk = |seq: u64, ts: i64, host: &str| {
+            let payload = json!({
+                "class_uid": 1007,
+                "time": ts,
+                "device": { "hostname": host },
+                "process": { "name": "powershell.exe" },
+                "risk_score": 50,
+            });
+            OcsfRecord {
+                id: mint_uuidv8(ts, 1007, 1, seq),
+                event_time_ms: ts,
+                ingest_time_ms: ts + 2_500,
+                class_uid: 1007,
+                ocsf_version: OcsfVersion::V1_10,
+                source_type_id: 1,
+                source_type: "windows_sysmon".into(),
+                wire_bytes: payload.to_string().len(),
+                payload,
+                matched_rule_ids: Vec::new(),
+            }
+        };
+        let recs = vec![
+            mk(1, ts_48h_ago, "old-host"),
+            mk(2, ts_1h_ago, "fresh-host"),
+        ];
+        let (seg_bytes, _) = SegmentWriter::write_to_vec(recs, WriterConfig::default()).unwrap();
+        let seg = Arc::new(
+            SegmentReader::open_header(Arc::new(MemoryByteReader::new(seg_bytes))).unwrap(),
+        );
+        let rbac = RbacScope::unrestricted();
+        let scope = ScopeSet::unrestricted();
+        fn extract_cmds(q: &nanosiem_core::query::Query) -> Vec<nanosiem_core::query::Command> {
+            match q {
+                nanosiem_core::query::Query::Search(_) => Vec::new(),
+                nanosiem_core::query::Query::Piped { source, command } => {
+                    let mut cmds = extract_cmds(source);
+                    cmds.push(command.clone());
+                    cmds
+                }
+            }
+        }
+        let run = |q: &str, is_raw: bool| {
+            let comp = compile_core_query(q, None, now_ms).unwrap();
+            let cmds = extract_cmds(&nanosiem_core::query::parse_query(q).unwrap());
+            execute_duckdb_pushdown(
+                &comp.plan.scan_filter,
+                &cmds,
+                std::slice::from_ref(&seg),
+                &[],
+                None,
+                None,
+                &rbac,
+                &scope,
+                DuckDbConfig::default(),
+                now_ms,
+                None,
+                None,
+                comp.class_uid_hint,
+                is_raw,
+                false,
+                100,
+            )
+            .unwrap()
+        };
+
+        // 1. Core hunt idiom: `eval recent=if(timestamp>=now() - 86400, 1, 0)` marks 48h-old row 0
+        //    and 1h-old row 1 (was always 1 before ms-vs-s normalization).
+        let res_flag = run(
+            "class_uid=1007 | eval recent=if(timestamp>=now() - 86400, 1, 0), age_s=now() - timestamp | sort device.hostname",
+            true,
+        );
+        assert_eq!(res_flag.rows.len(), 2);
+        let fresh = res_flag
+            .rows
+            .iter()
+            .find(|r| r["device.hostname"] == "fresh-host")
+            .expect("fresh-host row");
+        let old = res_flag
+            .rows
+            .iter()
+            .find(|r| r["device.hostname"] == "old-host")
+            .expect("old-host row");
+        assert_eq!(fresh["recent"].as_f64(), Some(1.0), "{fresh}");
+        assert_eq!(old["recent"].as_f64(), Some(0.0), "{old}");
+        assert_eq!(fresh["age_s"].as_f64(), Some(3600.0), "{fresh}");
+        assert_eq!(old["age_s"].as_f64(), Some(48.0 * 3600.0), "{old}");
+
+        // 2. Filtering `| where recent=1` returns ONLY the 1h-old row.
+        let res_filtered = run(
+            "class_uid=1007 | eval recent=if(timestamp>=now() - 86400, 1, 0) | where recent=1",
+            true,
+        );
+        assert_eq!(res_filtered.rows.len(), 1, "{:?}", res_filtered.rows);
+        assert_eq!(res_filtered.rows[0]["device.hostname"], "fresh-host");
+
+        // 3. Direct `| where timestamp >= now() - 86400` (`FieldFunctionFilter`) also keeps only
+        //    the 1h-old row.
+        let res_where = run("class_uid=1007 | where timestamp >= now() - 86400", true);
+        assert_eq!(res_where.rows.len(), 1, "{:?}", res_where.rows);
+        assert_eq!(res_where.rows[0]["device.hostname"], "fresh-host");
+
+        // 4. Multi-stage `eval cutoff = timestamp - 3600 | where timestamp >= cutoff` never
+        //    double-divides `cutoff`.
+        let res_no_double_div = run(
+            "class_uid=1007 | eval cutoff=timestamp - 3600 | where timestamp >= cutoff",
+            true,
+        );
+        assert_eq!(res_no_double_div.rows.len(), 2, "{:?}", res_no_double_div.rows);
+
+        // 5. `stats sum(eval(if(timestamp>=now() - 86400, ...)))` + `earliest`/`latest` still
+        //    formats RFC3339 timestamps cleanly AND computes accurate 24h sum!
+        let res_stats = run(
+            "class_uid=1007 | stats sum(eval(if(timestamp>=now() - 86400, 1, 0))) AS recent_24h, earliest(timestamp) AS first_seen, latest(timestamp) AS last_seen",
+            false,
+        );
+        assert_eq!(res_stats.rows.len(), 1);
+        assert_eq!(
+            res_stats.rows[0]["recent_24h"].as_f64(),
+            Some(1.0),
+            "{}",
+            res_stats.rows[0]
+        );
+        assert!(
+            res_stats.rows[0]["first_seen"]
+                .as_str()
+                .is_some_and(|s| s.ends_with('Z') && s.contains('T')),
+            "earliest(timestamp) must stay RFC3339: {}",
+            res_stats.rows[0]
+        );
+        assert!(
+            res_stats.rows[0]["last_seen"]
+                .as_str()
+                .is_some_and(|s| s.ends_with('Z') && s.contains('T')),
+            "latest(timestamp) must stay RFC3339: {}",
+            res_stats.rows[0]
+        );
+
+        // 6. `eventstats min(timestamp) as first_ts | eval gap_s = timestamp - first_ts` keeps both
+        //    sides in seconds!
+        let res_ev = run(
+            "class_uid=1007 | eventstats min(timestamp) AS first_ts | eval gap_s=timestamp - first_ts | sort device.hostname",
+            true,
+        );
+        assert_eq!(res_ev.rows.len(), 2);
+        let fresh_ev = res_ev
+            .rows
+            .iter()
+            .find(|r| r["device.hostname"] == "fresh-host")
+            .unwrap();
+        let old_ev = res_ev
+            .rows
+            .iter()
+            .find(|r| r["device.hostname"] == "old-host")
+            .unwrap();
+        assert_eq!(old_ev["gap_s"].as_f64(), Some(0.0), "{old_ev}");
+        assert_eq!(fresh_ev["gap_s"].as_f64(), Some(47.0 * 3600.0), "{fresh_ev}");
+
+        // 7. Explicit `*_ms` storage column arithmetic (`ingest_time_ms - event_time_ms`, used by
+        //    Evidence Pack ingest-lag metrics) preserves millisecond units!
+        let res_ms = run(
+            "class_uid=1007 | eval lag_ms=ingest_time_ms - event_time_ms | sort device.hostname",
+            true,
+        );
+        assert_eq!(res_ms.rows.len(), 2);
+        for row in &res_ms.rows {
+            assert_eq!(row["lag_ms"].as_f64(), Some(2500.0), "{row}");
+        }
     }
 }

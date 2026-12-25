@@ -17,7 +17,8 @@ import { Term } from '@/components/ui/term';
 import { useEffect, useMemo, useState } from 'react';
 import { useNavigate, useParams, useSearchParams, Link } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { AlertTriangle, ArrowUpRight, History } from 'lucide-react';
+import { AlertTriangle, ArrowUpRight } from 'lucide-react';
+import { MetaRow, PageHeader } from '@/components/ui/page-header';
 
 import { useDocumentTitle } from '@/hooks/useDocumentTitle';
 import { useToast } from '@/hooks/use-toast';
@@ -307,69 +308,70 @@ export function RetroHunt() {
         </div>
       )}
       {/* Header */}
-      <div className="flex items-end justify-between gap-2">
-        <div className="min-w-0">
-          <h1 className="text-[20px] font-semibold text-foreground tracking-[-0.01em] leading-none flex items-center gap-2">
-            <History className="w-4 h-4 text-muted-foreground" strokeWidth={1.5} />
-            {isNew ? <>New <Term id="retro-hunt">retro-hunt</Term></> : rule?.name || 'Retro-hunt'}
-          </h1>
-          {!isNew && (
-            <p className="text-[12px] text-muted-foreground mt-1.5 leading-none">
-              {view?.state?.last_run_at && (
-                <>
-                  <span className="font-mono text-[10.5px]">
-                    last run {formatUTC(view.state.last_run_at)}
-                  </span>
-                  <span className="text-muted-foreground/60 mx-1.5">·</span>
-                </>
-              )}
-              <span className="font-mono text-[10.5px]">{totals.hunted} indicators hunted</span>
-              <span className="text-muted-foreground/60 mx-1.5">·</span>
-              <span className="font-mono text-[10.5px] text-foreground">{totals.hits} hits</span>
-            </p>
-          )}
-        </div>
-        <div className="flex items-center gap-2 shrink-0">
-          {!isNew && (
-            <Link
-              to={`/rules/${id}/matches`}
-              className="h-8 px-2.5 rounded-md border border-border text-[11.5px] text-foreground hover:bg-foreground/5 flex items-center gap-1.5"
+      <PageHeader
+        title={isNew ? <>New <Term id="retro-hunt">retro-hunt</Term></> : rule?.name || 'Retro-hunt'}
+        description={
+          isNew
+            ? 'Automatically search historical logs whenever new indicators arrive in a watched IOC list.'
+            : 'Review historical sweep results and update this automated retro-hunt configuration.'
+        }
+        meta={
+          !isNew ? (
+            <MetaRow
+              className="gap-x-3 font-mono text-[10.5px]"
+              items={[
+                view?.state?.last_run_at ? (
+                  <span key="last-run">last run {formatUTC(view.state.last_run_at)}</span>
+                ) : null,
+                <span key="hunted">{totals.hunted} indicators hunted</span>,
+                <span key="hits" className="text-foreground">{totals.hits} hits</span>,
+              ]}
+            />
+          ) : undefined
+        }
+        actions={
+          <>
+            {!isNew && (
+              <Link
+                to={`/rules/${id}/matches`}
+                className="h-8 px-2.5 rounded-md border border-border text-[11.5px] text-foreground hover:bg-foreground/5 flex items-center gap-1.5"
+              >
+                <ArrowUpRight className="w-3.5 h-3.5" strokeWidth={2} />
+                View hits
+              </Link>
+            )}
+            <span
+              className="inline-flex"
+              title={
+                !isNew && !isDirty
+                  ? view?.config
+                    ? 'All changes saved'
+                    : viewError
+                      ? 'Configuration failed to load'
+                      : 'Loading configuration…'
+                  : undefined
+              }
             >
-              <ArrowUpRight className="w-3.5 h-3.5" strokeWidth={2} />
-              View hits
-            </Link>
-          )}
-          <span
-            className="inline-flex"
-            title={
-              !isNew && !isDirty
-                ? view?.config
-                  ? 'All changes saved'
-                  : viewError
-                    ? 'Configuration failed to load'
-                    : 'Loading configuration…'
-                : undefined
-            }
-          >
-            <button
-              type="button"
-              disabled={!canSubmit || (!isNew && !isDirty) || createMut.isPending || saveMut.isPending}
-              onClick={() => (isNew ? createMut.mutate() : saveMut.mutate())}
-              className="h-8 px-3 rounded-md bg-primary text-[var(--brand-ink)] hover:bg-primary/90 text-[11.5px] font-medium disabled:opacity-50"
-            >
-              {isNew
-                ? createMut.isPending
-                  ? 'Creating…'
-                  : 'Create rule'
-                : saveMut.isPending
-                  ? 'Saving…'
-                  : !isDirty && view?.config
-                    ? 'Saved'
-                    : 'Save config'}
-            </button>
-          </span>
-        </div>
-      </div>
+              <button
+                type="button"
+                disabled={!canSubmit || (!isNew && !isDirty) || createMut.isPending || saveMut.isPending}
+                onClick={() => (isNew ? createMut.mutate() : saveMut.mutate())}
+                className="h-8 px-3 rounded-md bg-primary text-[var(--brand-ink)] hover:bg-primary/90 text-[11.5px] font-medium disabled:opacity-50"
+              >
+                {isNew
+                  ? createMut.isPending
+                    ? 'Creating…'
+                    : 'Create rule'
+                  : saveMut.isPending
+                    ? 'Saving…'
+                    : !isDirty && view?.config
+                      ? 'Saved'
+                      : 'Save config'}
+              </button>
+            </span>
+          </>
+        }
+      />
 
       {/* Config card */}
       <div className="border border-border rounded-md bg-card px-4 py-1">

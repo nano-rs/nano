@@ -25,6 +25,42 @@ pub const DEFAULT_MIX: SourceMix = SourceMix {
     proxy: 0.12,
     apache: 0.10,
     cloudtrail: 0.08,
+    cloudflare: 0.0,
+    okta: 0.0,
+    linux_sysmon: 0.0,
+    kubernetes_audit: 0.0,
+    github_audit: 0.0,
+    cisco_umbrella: 0.0,
+    aws_vpc_flow: 0.0,
+    azure_signin: 0.0,
+    aws_s3_access: 0.0,
+    microsoft_365: 0.0,
+    linux_auditd: 0.0,
+};
+
+/// 16-source enterprise telemetry mix for `--realistic-baselines` (2.7.3
+/// Continuous Baselines & 20 TB/day OOM stress testing). Balances edge WAF/HTTP
+/// (Cloudflare), Windows & Linux EDR (Sysmon + auditd), CloudTrail STS churn,
+/// AWS VPC Flow, enterprise DNS (Cisco Umbrella), Kubernetes Audit, GitHub Audit,
+/// corporate IdP SSO (Okta + Entra ID), AD Windows Event (incl. Kerberos 4769),
+/// S3/M365 data planes, corporate proxy, and origin Apache logs.
+pub const REALISTIC_BASELINES_MIX: SourceMix = SourceMix {
+    cloudflare: 0.17,
+    sysmon: 0.15,
+    linux_sysmon: 0.10,
+    cloudtrail: 0.08,
+    aws_vpc_flow: 0.07,
+    cisco_umbrella: 0.07,
+    kubernetes_audit: 0.06,
+    okta: 0.05,
+    winevt: 0.05,
+    azure_signin: 0.04,
+    github_audit: 0.04,
+    proxy: 0.03,
+    aws_s3_access: 0.03,
+    apache: 0.02,
+    microsoft_365: 0.02,
+    linux_auditd: 0.02,
 };
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, Default)]
@@ -39,11 +75,63 @@ pub struct SourceMix {
     pub apache: f64,
     #[serde(default)]
     pub cloudtrail: f64,
+    #[serde(default)]
+    pub cloudflare: f64,
+    #[serde(default)]
+    pub okta: f64,
+    #[serde(default)]
+    pub linux_sysmon: f64,
+    #[serde(default)]
+    pub kubernetes_audit: f64,
+    #[serde(default)]
+    pub github_audit: f64,
+    #[serde(default)]
+    pub cisco_umbrella: f64,
+    #[serde(default)]
+    pub aws_vpc_flow: f64,
+    #[serde(default)]
+    pub azure_signin: f64,
+    #[serde(default)]
+    pub aws_s3_access: f64,
+    #[serde(default)]
+    pub microsoft_365: f64,
+    #[serde(default)]
+    pub linux_auditd: f64,
 }
 
 impl SourceMix {
+    /// Whether any extended (post-legacy-5) enterprise source has non-zero weight.
+    pub fn has_extended_sources(&self) -> bool {
+        self.cloudflare > 0.0
+            || self.okta > 0.0
+            || self.linux_sysmon > 0.0
+            || self.kubernetes_audit > 0.0
+            || self.github_audit > 0.0
+            || self.cisco_umbrella > 0.0
+            || self.aws_vpc_flow > 0.0
+            || self.azure_signin > 0.0
+            || self.aws_s3_access > 0.0
+            || self.microsoft_365 > 0.0
+            || self.linux_auditd > 0.0
+    }
+
     fn total(&self) -> f64 {
-        self.sysmon + self.winevt + self.proxy + self.apache + self.cloudtrail
+        self.sysmon
+            + self.winevt
+            + self.proxy
+            + self.apache
+            + self.cloudtrail
+            + self.cloudflare
+            + self.okta
+            + self.linux_sysmon
+            + self.kubernetes_audit
+            + self.github_audit
+            + self.cisco_umbrella
+            + self.aws_vpc_flow
+            + self.azure_signin
+            + self.aws_s3_access
+            + self.microsoft_365
+            + self.linux_auditd
     }
 
     /// Renormalize to sum to 1.0. Returns `DEFAULT_MIX` if the input has no
@@ -59,6 +147,17 @@ impl SourceMix {
             proxy: self.proxy / t,
             apache: self.apache / t,
             cloudtrail: self.cloudtrail / t,
+            cloudflare: self.cloudflare / t,
+            okta: self.okta / t,
+            linux_sysmon: self.linux_sysmon / t,
+            kubernetes_audit: self.kubernetes_audit / t,
+            github_audit: self.github_audit / t,
+            cisco_umbrella: self.cisco_umbrella / t,
+            aws_vpc_flow: self.aws_vpc_flow / t,
+            azure_signin: self.azure_signin / t,
+            aws_s3_access: self.aws_s3_access / t,
+            microsoft_365: self.microsoft_365 / t,
+            linux_auditd: self.linux_auditd / t,
         }
     }
 
@@ -70,6 +169,17 @@ impl SourceMix {
         self.proxy += other.proxy * scale;
         self.apache += other.apache * scale;
         self.cloudtrail += other.cloudtrail * scale;
+        self.cloudflare += other.cloudflare * scale;
+        self.okta += other.okta * scale;
+        self.linux_sysmon += other.linux_sysmon * scale;
+        self.kubernetes_audit += other.kubernetes_audit * scale;
+        self.github_audit += other.github_audit * scale;
+        self.cisco_umbrella += other.cisco_umbrella * scale;
+        self.aws_vpc_flow += other.aws_vpc_flow * scale;
+        self.azure_signin += other.azure_signin * scale;
+        self.aws_s3_access += other.aws_s3_access * scale;
+        self.microsoft_365 += other.microsoft_365 * scale;
+        self.linux_auditd += other.linux_auditd * scale;
     }
 }
 
@@ -410,6 +520,7 @@ mod tests {
                     proxy: 0.0,
                     apache: 0.0,
                     cloudtrail: 0.0,
+                    ..Default::default()
                 }),
             }],
         };

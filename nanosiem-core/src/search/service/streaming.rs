@@ -357,13 +357,25 @@ impl SearchService {
         // surfaces it.
         let (query, _auto_sort_decision) = apply_auto_sort(query);
 
+        let request_dataset =
+            match crate::query::Dataset::parse_optional(request.dataset.as_deref()) {
+                Ok(ds) => ds,
+                Err(err) => {
+                    send_event!(SearchStreamEvent::Error {
+                        code: "VALIDATION_ERROR".to_string(),
+                        message: err.to_string(),
+                    });
+                    return;
+                }
+            };
+
         // Pre-execution guardrail against unbounded memory (OOM), cost-based
         // like the batch path (NAN-5635).
         if let Err(message) = self
             .admit_oom_risks(
                 &query,
                 &adjusted_time_range,
-                crate::query::Dataset::from_selector(request.dataset.as_deref().unwrap_or("logs")),
+                request_dataset,
                 &query_id,
                 scope,
             )
@@ -421,7 +433,7 @@ impl SearchService {
             // complete pivoted bucket set; the raw stream would page it.
             && !crate::search::streaming::ends_in_timechart(&query)
             && !matches!(
-                crate::query::Dataset::from_selector(request.dataset.as_deref().unwrap_or("logs")),
+                request_dataset,
                 // NAN-5612: the derived signals source is window-bound per
                 // generation; keep it on the buffered path like risk.
                 crate::query::Dataset::Risk | crate::query::Dataset::Signals
@@ -598,6 +610,19 @@ impl SearchService {
 
         let is_aggregation = query_has_aggregation(query);
 
+        let stream_dataset = match crate::query::Dataset::parse_optional(request.dataset.as_deref()) {
+            Ok(ds) => ds,
+            Err(err) => {
+                let _ = event_tx
+                    .send(SearchStreamEvent::Error {
+                        code: "VALIDATION_ERROR".to_string(),
+                        message: err.to_string(),
+                    })
+                    .await;
+                return;
+            }
+        };
+
         // NAN-5693: aggregations always run as one query over the full window;
         // a raw pipeline is chunked by day only when that cannot change its
         // rows (see `chunk_plan`). A global `head N` caps the rows streamed
@@ -606,10 +631,7 @@ impl SearchService {
             ChunkPlan::Single
         } else {
             // P2 (review): the time key differs per dataset (`start_time` on spans).
-            let time_column = crate::query::Dataset::from_selector(
-                request.dataset.as_deref().unwrap_or("logs"),
-            )
-            .time_column();
+            let time_column = stream_dataset.time_column();
             chunk_plan(query, time_column)
         };
         let page_limit = request
@@ -647,9 +669,7 @@ impl SearchService {
         // untouched (byte-identical). Streamed queries are non-aggregate, so the
         // metrics rollup routing (aggregate-only) does not apply here.
         let stream_gen = {
-            let dataset = crate::query::Dataset::from_selector(
-                request.dataset.as_deref().unwrap_or("logs"),
-            );
+            let dataset = stream_dataset;
             // NAN-1798 P2: the derived risk base needs the per-request
             // decay/cleared config resolved BEFORE any dataset swap, same as
             // core_search — otherwise a streamed table-view first page (or a
@@ -723,9 +743,7 @@ impl SearchService {
             let hist_qid = crate::search::companion_query_id::CompanionQuery::Hist.query_id(&query_id);
             let hist_deny = scope.deny_set().clone();
             // NAN-1557: the timeline reads the same dataset as the results.
-            let histogram_dataset = crate::query::Dataset::from_selector(
-                request.dataset.as_deref().unwrap_or("logs"),
-            );
+            let histogram_dataset = stream_dataset;
             Some(tokio::spawn(super::super::request_actor::inherit(async move {
                 match search_service
                     .generate_histogram(

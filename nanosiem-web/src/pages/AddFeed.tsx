@@ -80,6 +80,9 @@ import { LoadingIcon } from '@/components/icons/LoadingIcon';
 
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
+import { MetaRow, PageHeader } from '@/components/ui/page-header';
+import { SectionLabel } from '@/components/ui/section-label';
+import { StatusText } from '@/components/ui/status-text';
 import {
   Select,
   SelectContent,
@@ -307,7 +310,7 @@ const SOURCE_ICON_FOR_TYPE = (type: string) => {
 };
 
 const SOURCE_TYPE_LABEL: Record<string, string> = {
-  http: 'HTTP · ingest',
+  http: 'HTTP ingest',
   kafka: 'Kafka',
   aws_s3: 'AWS S3',
   gcp_pubsub: 'GCP Pub/Sub',
@@ -531,9 +534,9 @@ function AddFeedWizard({
     icon: 'Package',
     getContext: () => ({
       pageKey: 'add-source',
-      title: name ? `Add Source · ${name}` : 'Add Log Source',
+      title: name ? `Add Source: ${name}` : 'Add Log Source',
       facts: [
-        { label: 'mode', value: isQuickMode ? 'quick connect' : `wizard · ${transport}` },
+        { label: 'mode', value: isQuickMode ? 'quick connect' : `wizard (${transport})` },
         { label: 'protocol', value: transport === 'push' ? protocol : 'pull/config' },
         ...(feedId ? [{ label: 'source_type', value: feedId }] : []),
         ...(validation.syntaxValid !== null
@@ -714,8 +717,6 @@ function AddFeedWizard({
     if (!nameTouched.current && feedId) {
       setName(feedId);
     }
-    // intentionally only on feedId change
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [feedId]);
 
   // ------------ Derived state ------------
@@ -788,12 +789,12 @@ function AddFeedWizard({
     transportLabel:
       reachability?.checked && !reachability.transportReady
         ? reachability.error
-          ? `Transport · ${reachability.error}`
+          ? `Transport: ${reachability.error}`
           : !reachability.sourceConfigEnabled
-            ? 'Transport · source config disabled'
+            ? 'Transport: source config disabled'
             : !reachability.sourceConfigDeployed
-              ? 'Transport · source config not deployed'
-              : 'Transport · not ready'
+              ? 'Transport: source config not deployed'
+              : 'Transport: not ready'
         : undefined,
     connection: connectDetail.data
       ? {
@@ -862,7 +863,7 @@ function AddFeedWizard({
         if (promote && res.promoted) {
           toast({
             title: `etch promoted ${res.parser_name}`,
-            description: `OCSF ${res.ocsf_version} 5-Gate passed · live hot-swap in ${res.hotswap_us} µs (gen ${res.generation ?? '—'}).`,
+            description: `OCSF ${res.ocsf_version} verification passed. Parser is now live.`,
           });
         } else if (promote && !res.promoted) {
           toast({
@@ -2989,74 +2990,76 @@ function AddFeedHero({
   saveStatus: AutosaveStatus | null;
 }) {
   return (
-    <div className="shrink-0 border-b border-border bg-card/40 px-5 py-4 flex items-center gap-4">
-      <div className="w-[38px] h-[38px] rounded-lg border border-primary/30 bg-primary/[0.08] flex items-center justify-center shrink-0">
-        <Plus className="w-[18px] h-[18px] text-primary" />
-      </div>
-      <div className="flex-1 min-w-0">
-        <div className="flex items-center gap-2.5 flex-wrap">
-          <h1 className="text-[16.5px] font-semibold tracking-[-0.01em] text-foreground">Add source</h1>
-          <span className="text-[10px] font-mono uppercase tracking-wider text-muted-foreground border border-border rounded px-1.5 py-px whitespace-nowrap">
-            {mode === 'quick' ? 'Quick connect' : 'Wizard'}
-          </span>
-          {saveStatus && saveStatus !== 'idle' && <SaveIndicator status={saveStatus} />}
-        </div>
-      </div>
-      <div
-        className="inline-flex items-center h-7 rounded-md border border-border bg-background p-0.5 shrink-0"
-        role="group"
-        aria-label="Onboarding mode"
-        data-testid="add-feed-mode-toggle"
-      >
-        <button
-          type="button"
-          aria-pressed={mode === 'quick'}
-          data-testid="mode-quick-btn"
-          onClick={() => onModeChange('quick')}
-          className={cn(
-            'h-[22px] px-2.5 rounded-[4px] text-[11px] font-medium transition-colors whitespace-nowrap',
-            mode === 'quick'
-              ? 'bg-primary/15 text-primary'
-              : 'text-muted-foreground hover:text-foreground',
-          )}
-        >
-          Quick connect
-        </button>
-        <button
-          type="button"
-          aria-pressed={mode === 'wizard'}
-          data-testid="mode-wizard-btn"
-          onClick={() => onModeChange('wizard')}
-          className={cn(
-            'h-[22px] px-2.5 rounded-[4px] text-[11px] font-medium transition-colors whitespace-nowrap',
-            mode === 'wizard'
-              ? 'bg-primary/15 text-primary'
-              : 'text-muted-foreground hover:text-foreground',
-          )}
-        >
-          Full wizard
-        </button>
-      </div>
-      <div className="hidden md:flex items-center gap-3 shrink-0">
-        <div className="flex flex-col items-end">
-          <span className="text-[10px] font-mono uppercase tracking-wider text-muted-foreground/60">SOURCE</span>
-          <span className="text-[12.5px] font-mono text-foreground">{feedId || '—'}</span>
-        </div>
-        <div className="w-px h-8 bg-border" />
-        <div className="flex flex-col items-end">
-          <span className="text-[10px] font-mono uppercase tracking-wider text-muted-foreground/60">VIA</span>
-          <span className="text-[12.5px] font-mono text-foreground">
-            {quickTransportLabel
-              ? `${quickTransportLabel} · ${hostname ?? '—'}`
-              : transport === 'push'
-                ? `${WIZARD_PROTOCOL_LABEL[protocol]} · ${hostname ?? '—'}`
-                : sourceConfig
-                  ? sourceConfig.name
-                  : '—'}
-          </span>
-        </div>
-      </div>
-    </div>
+    <PageHeader
+      className="shrink-0 border-b border-border bg-card/40 px-5 py-3.5 items-center"
+      title="Add source"
+      badge={saveStatus && saveStatus !== 'idle' ? <SaveIndicator status={saveStatus} /> : undefined}
+      description="Connect a new log source, map raw events to OCSF, and verify live ingestion."
+      actions={
+        <>
+          <div
+            className="inline-flex items-center h-7 rounded-md border border-border bg-background p-0.5 shrink-0"
+            role="group"
+            aria-label="Onboarding mode"
+            data-testid="add-feed-mode-toggle"
+          >
+            <button
+              type="button"
+              aria-pressed={mode === 'quick'}
+              data-testid="mode-quick-btn"
+              onClick={() => onModeChange('quick')}
+              className={cn(
+                'h-[22px] px-2.5 rounded-[4px] text-[11px] font-medium transition-colors whitespace-nowrap',
+                mode === 'quick'
+                  ? 'bg-primary/15 text-primary'
+                  : 'text-muted-foreground hover:text-foreground',
+              )}
+            >
+              Quick connect
+            </button>
+            <button
+              type="button"
+              aria-pressed={mode === 'wizard'}
+              data-testid="mode-wizard-btn"
+              onClick={() => onModeChange('wizard')}
+              className={cn(
+                'h-[22px] px-2.5 rounded-[4px] text-[11px] font-medium transition-colors whitespace-nowrap',
+                mode === 'wizard'
+                  ? 'bg-primary/15 text-primary'
+                  : 'text-muted-foreground hover:text-foreground',
+              )}
+            >
+              Full wizard
+            </button>
+          </div>
+          <div className="hidden md:flex items-center gap-3 shrink-0 ml-2">
+            <div className="flex flex-col items-end">
+              <SectionLabel as="div">Source</SectionLabel>
+              <span className="text-[12px] font-mono text-foreground">{feedId || '—'}</span>
+            </div>
+            <div className="w-px h-7 bg-border" />
+            <div className="flex flex-col items-end">
+              <SectionLabel as="div">Via</SectionLabel>
+              {quickTransportLabel ? (
+                <MetaRow className="gap-x-2 text-[12px] text-foreground">
+                  <span>{quickTransportLabel}</span>
+                  <span className="font-mono text-muted-foreground">{hostname ?? '—'}</span>
+                </MetaRow>
+              ) : transport === 'push' ? (
+                <MetaRow className="gap-x-2 text-[12px] text-foreground">
+                  <span>{WIZARD_PROTOCOL_LABEL[protocol]}</span>
+                  <span className="font-mono text-muted-foreground">{hostname ?? '—'}</span>
+                </MetaRow>
+              ) : (
+                <span className="text-[12px] font-mono text-foreground">
+                  {sourceConfig ? sourceConfig.name : '—'}
+                </span>
+              )}
+            </div>
+          </div>
+        </>
+      }
+    />
   );
 }
 
@@ -3120,7 +3123,6 @@ function ResumePrompt({
 function StepCard({
   n,
   title,
-  eyebrow,
   expanded,
   ok,
   locked = false,
@@ -3133,7 +3135,6 @@ function StepCard({
   /** A token was issued (or is being issued) for this source: earlier steps are read-only. */
   locked?: boolean;
   title: string;
-  eyebrow: string;
   expanded: boolean;
   ok: boolean;
   onActivate: () => void;
@@ -3144,7 +3145,7 @@ function StepCard({
   return (
     <div
       className={cn(
-        'rounded-lg border bg-card transition-colors',
+        'rounded-md border bg-card transition-colors',
         expanded ? 'border-input' : 'border-border',
       )}
     >
@@ -3161,7 +3162,7 @@ function StepCard({
           className={cn(
             'shrink-0 w-6 h-6 rounded-full flex items-center justify-center text-[11px] font-mono',
             ok
-              ? 'bg-emerald-500/15 text-emerald-500 border border-emerald-500/40'
+              ? 'bg-success/15 text-success border border-success/40'
               : expanded
                 ? 'bg-primary/15 text-primary border border-primary/50'
                 : 'bg-muted text-muted-foreground border border-border',
@@ -3171,10 +3172,10 @@ function StepCard({
         </div>
         <div className="flex-1 min-w-0">
           <div className="flex items-center gap-2">
-            <span className="text-[9.5px] font-mono uppercase tracking-[0.14em] text-muted-foreground/60">{eyebrow}</span>
+            <SectionLabel as="div">Step {n}</SectionLabel>
             {expanded && <span className="w-1 h-1 rounded-full bg-primary" />}
           </div>
-          <div className="text-[14px] font-semibold tracking-[-0.005em] text-foreground mt-0.5">{title}</div>
+          <div className="text-[13.5px] font-semibold tracking-[-0.005em] text-foreground mt-0.5">{title}</div>
         </div>
         {!expanded && summary}
       </button>
@@ -3182,7 +3183,7 @@ function StepCard({
         <>
           <div className="border-t border-border px-4 py-4">{children}</div>
           {footer && (
-            <div className="border-t border-border px-4 py-2.5 bg-card/40 flex items-center gap-2 rounded-b-lg">{footer}</div>
+            <div className="border-t border-border px-4 py-2.5 bg-card/40 flex items-center gap-2 rounded-b-md">{footer}</div>
           )}
         </>
       )}
@@ -3381,18 +3382,18 @@ function PullSourceDropdown({
                   {selected.name}
                 </span>
                 {selectedPairing?.usable && (
-                  <span className="inline-flex items-center gap-0.5 font-mono text-[9.5px] uppercase tracking-wider text-primary shrink-0">
+                  <span className="inline-flex items-center gap-0.5 text-[10.5px] font-medium text-primary shrink-0">
                     <Check className="w-3 h-3" />
                     Selected
                   </span>
                 )}
               </div>
-              <div className="flex items-center gap-2 font-mono text-[10.5px] text-muted-foreground mt-0.5 min-w-0">
-                <span className="truncate">{summarizePullTarget(selected)}</span>
-                <span className="shrink-0 text-muted-foreground/70">
-                  · {selectedEvents ? `${selectedEvents} / 24h` : 'no traffic yet'}
+              <MetaRow className="mt-0.5 gap-x-3 text-[10.5px] min-w-0">
+                <span className="font-mono truncate">{summarizePullTarget(selected)}</span>
+                <span className="font-mono shrink-0 text-muted-foreground/70 tabular-nums">
+                  {selectedEvents ? `${selectedEvents} / 24h` : 'no traffic yet'}
                 </span>
-              </div>
+              </MetaRow>
             </>
           ) : (
             <div className="text-[12px] text-muted-foreground">
@@ -3463,7 +3464,7 @@ function PullSourceDropdown({
                       disabled
                         ? 'opacity-60 cursor-not-allowed bg-card'
                         : isSelected
-                          ? 'border-l-2 border-primary bg-primary/[0.07]'
+                          ? 'bg-primary/[0.08]'
                           : 'hover:bg-muted/40',
                     )}
                   >
@@ -3479,15 +3480,15 @@ function PullSourceDropdown({
                       </div>
                       {!pairing.usable && (
                         <div
-                          className="text-[11px] text-amber-600 dark:text-amber-400 mt-0.5"
+                          className="text-[11px] text-warning mt-0.5"
                           data-testid={`source-config-${c.id}-reason`}
                         >
                           {pairing.reason}
                         </div>
                       )}
                     </div>
-                    <span className="font-mono text-[10px] text-muted-foreground shrink-0 pt-0.5 tabular-nums">
-                      {events ? `${events} · 24h` : 'no traffic yet'}
+                    <span className="font-mono text-[10.5px] text-muted-foreground shrink-0 pt-0.5 tabular-nums">
+                      {events ? `${events} / 24h` : 'no traffic yet'}
                     </span>
                   </button>
                 );
@@ -3565,7 +3566,7 @@ function SourceConfigCard({
         <div className="flex items-center gap-1.5">
           <span className="text-[12px] font-medium text-foreground truncate">{config.name}</span>
           {selected && (
-            <span className="inline-flex items-center gap-0.5 font-mono text-[9.5px] uppercase tracking-wider text-primary shrink-0">
+            <span className="inline-flex items-center gap-0.5 text-[10.5px] font-medium text-primary shrink-0">
               <Check className="w-3 h-3" />
               Selected
             </span>
@@ -3576,8 +3577,8 @@ function SourceConfigCard({
             ? summarizePullTarget(config)
             : (SOURCE_TYPE_LABEL[config.config_type] ?? config.config_type)}
         </div>
-        <div className="text-[10px] font-mono text-muted-foreground/75 mt-0.5">
-          {events ? `${events} · 24h` : 'no traffic yet'}
+        <div className="text-[10.5px] font-mono text-muted-foreground/75 mt-0.5 tabular-nums">
+          {events ? `${events} / 24h` : 'no traffic yet'}
         </div>
         {disabledReason && (
           <div className="text-[11px] text-muted-foreground mt-1" data-testid={`source-config-${config.id}-reason`}>{disabledReason}</div>
@@ -3686,10 +3687,10 @@ function SourceStep({
   }, [customView, expanded]);
 
   return (
-    <StepCard n={1} title="Source" eyebrow="STEP 1 · Source" locked={locked} expanded={expanded} ok={ok && !expanded}
+    <StepCard n={1} title="Source" locked={locked} expanded={expanded} ok={ok && !expanded}
       onActivate={onActivate}
       summary={<span className="font-mono text-[11px] text-muted-foreground">Source: {name || '—'}{catalogType === 'custom' ? ' (custom)' : picked ? ` (${picked.repository_name})` : ''}</span>}
-      footer={<><div className="flex-1" /><Button size="sm" className="h-8 gap-1.5" onClick={onContinue} disabled={!ok} data-testid="source-continue">Continue · details <ArrowRight className="w-3.5 h-3.5" /></Button></>}>
+      footer={<><div className="flex-1" /><Button size="sm" className="h-8 gap-1.5" onClick={onContinue} disabled={!ok} data-testid="source-continue">Continue to details <ArrowRight className="w-3.5 h-3.5" /></Button></>}>
       {customView ? (
         <div className="rounded-md border border-border bg-card/40 p-3 space-y-3" data-testid="custom-source-panel">
           <div className="flex items-center gap-2 pb-2 border-b border-border/70">
@@ -3702,9 +3703,9 @@ function SourceStep({
               <ArrowLeft className="w-3 h-3" strokeWidth={1.5} />
               All sources
             </button>
-            <span className="font-mono text-[10px] uppercase tracking-[0.06em] px-1.5 py-0.5 rounded border border-primary/30 bg-primary/10 text-primary">
+            <StatusText tone="info" dot={false}>
               Custom source
-            </span>
+            </StatusText>
             <span className="text-[11px] text-muted-foreground truncate">
               Any proprietary app, syslog format, or custom JSON feed
             </span>
@@ -3847,10 +3848,20 @@ function DetailsStep({
 }) {
   const ok = !!feedId && !!name && !systemSource(feedId);
   return (
-    <StepCard n={2} title="Details" eyebrow="STEP 2 · Details" locked={locked}
+    <StepCard n={2} title="Details" locked={locked}
       expanded={expanded} onActivate={onActivate} ok={ok && !expanded}
-      summary={<span className="text-[11px] text-muted-foreground">Details: <span className="font-mono">{feedId}</span> · {[vendor, product, category].map((value) => value || '—').join(' · ')}</span>}
-      footer={<><div className="flex-1" /><Button size="sm" className="h-8 gap-1.5" disabled={!ok} onClick={onContinue} data-testid="details-continue">Continue · transport <ArrowRight className="w-3.5 h-3.5" /></Button></>}>
+      summary={
+        <MetaRow
+          className="gap-x-3 text-[11px]"
+          items={[
+            <span key="id" className="font-mono text-foreground">{feedId}</span>,
+            vendor || null,
+            product || null,
+            category || null,
+          ]}
+        />
+      }
+      footer={<><div className="flex-1" /><Button size="sm" className="h-8 gap-1.5" disabled={!ok} onClick={onContinue} data-testid="details-continue">Continue to transport <ArrowRight className="w-3.5 h-3.5" /></Button></>}>
       <div className="space-y-4" data-testid="source-details">
         <div>
           <FieldLabel required>Feed identifier</FieldLabel>
@@ -4044,9 +4055,9 @@ function TransportStep({
   const summaryLabel =
     transport === 'pull'
       ? selectedConfig
-        ? `Pull · ${selectedConfig.name}`
+        ? `Pull: ${selectedConfig.name}`
         : selectedProviderMeta
-          ? `Pull · ${selectedProviderMeta.label}`
+          ? `Pull: ${selectedProviderMeta.label}`
           : 'Cloud & queue pull'
       : WIZARD_PROTOCOL_LABEL[protocol];
 
@@ -4065,7 +4076,7 @@ function TransportStep({
   };
 
   return (
-    <StepCard locked={locked} n={3} title="How will you send it?" eyebrow="STEP 3 · Transport" expanded={expanded} ok={!expanded && ok} onActivate={onActivate}
+    <StepCard locked={locked} n={3} title="How will you send it?" expanded={expanded} ok={!expanded && ok} onActivate={onActivate}
       summary={<span className="font-mono text-[11px] text-muted-foreground">Transport: {summaryLabel}</span>}
       footer={
         <>
@@ -4090,10 +4101,10 @@ function TransportStep({
           <Button size="sm" className="h-8 gap-1.5" disabled={preparing || !ok || !feedId} onClick={onContinue} data-testid="transport-continue">
             {preparing ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : null}
             {transport === 'push'
-              ? 'Continue · connect'
+              ? 'Continue to connect'
               : selectedConfig && isPullConfigType(selectedConfig.config_type) && !isLibrarySource
-                ? 'Continue · pull & auto-parse'
-                : 'Continue · sample & parse'}{' '}
+                ? 'Continue to pull & auto-parse'
+                : 'Continue to sample & parse'}{' '}
             <ArrowRight className="w-3.5 h-3.5" />
           </Button>
         </>
@@ -4191,10 +4202,8 @@ function TransportStep({
                     <span className="text-[12px] font-medium text-foreground truncate">{provider.label}</span>
                     <span
                       className={cn(
-                        'font-mono text-[10px] px-1.5 py-0.5 rounded shrink-0',
-                        count > 0
-                          ? 'bg-emerald-500/10 text-emerald-500'
-                          : 'bg-muted text-muted-foreground',
+                        'font-mono text-[10.5px] shrink-0',
+                        count > 0 ? 'text-success' : 'text-muted-foreground',
                       )}
                     >
                       {count > 0 ? `${count} ready` : 'Set up'}
@@ -4246,10 +4255,10 @@ function TransportStep({
                 data-testid="pull-provider-panel"
               >
                 <div className="flex items-center justify-between gap-2 flex-wrap">
-                  <div className="text-[11px] font-mono uppercase tracking-[0.1em] text-muted-foreground">
-                    {selectedProviderMeta?.label ?? 'Cloud pull'} ·{' '}
+                  <SectionLabel as="div">
+                    {selectedProviderMeta?.label ?? 'Cloud pull'} —{' '}
                     {matchingPullConfigs.length === 1 ? 'Configured pull source' : 'Pick a pull source'}
-                  </div>
+                  </SectionLabel>
                   {canCreatePull && activePullProvider && !choicesLocked && !addingInlinePull && (
                     <Button
                       type="button"
@@ -4285,10 +4294,10 @@ function TransportStep({
                 )}
 
                 {!addingInlinePull && pulledSamplesCount > 0 && (
-                  <div className="rounded-md border border-emerald-500/35 bg-emerald-500/[0.06] px-3 py-1.5 text-[11px] text-emerald-600 dark:text-emerald-400">
+                  <div className="rounded-md border border-success/35 bg-success/[0.06] px-3 py-1.5 text-[11px] text-success">
                     {pulledSamplesCount} live sample{pulledSamplesCount === 1 ? '' : 's'} loaded from test pull — click{' '}
                     <span className="font-medium">
-                      {isLibrarySource ? 'Continue · sample & parse' : 'Continue · pull & auto-parse'}
+                      {isLibrarySource ? 'Continue to sample & parse' : 'Continue to pull & auto-parse'}
                     </span>{' '}
                     below.
                   </div>
@@ -4335,7 +4344,7 @@ function TransportStep({
               className="flex items-center gap-1.5 text-[10.5px] text-muted-foreground hover:text-foreground pt-1"
             >
               <ChevronRight className={cn('w-3 h-3 transition-transform', (showListenerConfigs || (transport === 'pull' && !!selectedConfig && !isPullConfigType(selectedConfig.config_type))) && 'rotate-90')} />
-              <span>Advanced · route on an existing push listener ({listenerConfigs.map((c) => c.name).join(', ')})</span>
+              <span>Advanced: route on an existing push listener ({listenerConfigs.map((c) => c.name).join(', ')})</span>
             </CollapsibleTrigger>
             <CollapsibleContent className="pt-2">
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
@@ -4491,11 +4500,11 @@ log { source(s_src); destination(d_nano_${safeId}); };
     <div className="space-y-2.5" data-testid="native-transport-snippets">
       {protocol === 'syslog' && (
         <div
-          className="rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2.5 flex items-start gap-2.5"
+          className="rounded-md border border-warning/40 bg-warning/10 px-3 py-2.5 flex items-start gap-2.5"
           data-testid="syslog-security-warning"
           role="note"
         >
-          <AlertTriangle className="w-4 h-4 text-amber-500 shrink-0 mt-0.5" strokeWidth={1.5} />
+          <AlertTriangle className="w-4 h-4 text-warning shrink-0 mt-0.5" strokeWidth={1.5} />
           <div className="space-y-1 text-[11.5px] leading-relaxed">
             <div className="font-medium text-foreground">
               Private networks only — do not expose Syslog to the internet
@@ -4514,11 +4523,14 @@ log { source(s_src); destination(d_nano_${safeId}); };
       {protocol === 'vector_native' && (
         <div className="rounded-md border border-border bg-card" data-testid="vector-mtls-cert-guide">
           <div className="flex items-center gap-2 px-3 h-8 border-b border-border">
-            <ShieldCheck className="w-3.5 h-3.5 text-emerald-500 shrink-0" strokeWidth={1.5} />
+            <ShieldCheck className="w-3.5 h-3.5 text-success shrink-0" strokeWidth={1.5} />
             <span className="text-[11.5px] font-medium text-foreground">
               1. Generate client mTLS certificate
             </span>
-            <span className="font-mono text-[10.5px] text-muted-foreground/70">ECDSA P-256 · :6000</span>
+            <MetaRow className="gap-x-2 font-mono text-[10.5px]">
+              <span>ECDSA P-256</span>
+              <span>:6000</span>
+            </MetaRow>
             <span className="flex-1" />
             {issuedBundle && (
               <Button
@@ -4607,11 +4619,9 @@ log { source(s_src); destination(d_nano_${safeId}); };
 
                 <div className="space-y-1.5">
                   <label className="inline-flex items-center gap-1.5 cursor-pointer text-[11px] text-muted-foreground hover:text-foreground">
-                    <input
-                      type="checkbox"
+                    <Checkbox
                       checked={useCsr}
-                      onChange={(e) => setUseCsr(e.target.checked)}
-                      className="rounded border-border"
+                      onCheckedChange={(checked) => setUseCsr(Boolean(checked))}
                       data-testid="addfeed-vector-mtls-csr-toggle"
                     />
                     Sign existing CSR (keep private key on sender)
@@ -4637,7 +4647,7 @@ log { source(s_src); destination(d_nano_${safeId}); };
                 )}
 
                 {mintError && (
-                  <div className="rounded border border-red-500/40 bg-red-500/10 px-2.5 py-1.5 text-[11px] text-red-500">
+                  <div className="rounded border border-destructive/40 bg-destructive/10 px-2.5 py-1.5 text-[11px] text-destructive">
                     {mintError}
                   </div>
                 )}
@@ -4821,7 +4831,7 @@ function Step4Connect({
             data-testid="connect-continue"
             title={receiving ? undefined : 'Skip waiting for live events and paste sample logs manually in Step 5.'}
           >
-            {receiving ? 'Continue · sample & parse' : 'Skip live wait · paste samples'}{' '}
+            {receiving ? 'Continue to sample & parse' : 'Skip live wait, paste samples'}{' '}
             <ArrowRight className="w-3.5 h-3.5" />
           </Button>
         )}
@@ -4840,26 +4850,33 @@ function Step4Connect({
     <StepCard
       n={4}
       title={isPull ? 'Pull & auto-parse' : 'Connect'}
-      eyebrow={isPull ? 'STEP 4 · Pull & auto-parse' : 'STEP 4 · Connect'}
       expanded={expanded}
       ok={!expanded && (receiving || panelForgeReady)}
       onActivate={onActivate}
       summary={
         isPull && pullConfig ? (
-          <span className="font-mono text-[11px] text-muted-foreground">
-            Pull: {pullConfig.name} · {receiving ? 'receiving' : panelForgeReady ? 'parser ready' : 'pulling'}
-          </span>
+          <MetaRow
+            className="gap-x-3 text-[11px]"
+            items={[
+              <span key="name" className="font-mono">Pull: {pullConfig.name}</span>,
+              receiving ? 'receiving' : panelForgeReady ? 'parser ready' : 'pulling',
+            ]}
+          />
         ) : (
-          <span className="font-mono text-[11px] text-muted-foreground">
-            Connect: {WIZARD_PROTOCOL_LABEL[protocol]} · {receiving ? 'receiving' : tokenPush ? CONNECT_SUMMARY[stage] : 'listening'}
-          </span>
+          <MetaRow
+            className="gap-x-3 text-[11px]"
+            items={[
+              <span key="proto" className="font-mono">Connect: {WIZARD_PROTOCOL_LABEL[protocol]}</span>,
+              receiving ? 'receiving' : tokenPush ? CONNECT_SUMMARY[stage] : 'listening',
+            ]}
+          />
         )
       }
       footer={connectFooter}
     >
       <div className="space-y-3">
         {!isPull && endpointError ? (
-          <div className="text-[11.5px] text-red-500" role="alert">Could not load your <Term id="ingest-endpoint">ingest endpoint</Term>: {endpointError.message}</div>
+          <div className="text-[11.5px] text-destructive" role="alert">Could not load your <Term id="ingest-endpoint">ingest endpoint</Term>: {endpointError.message}</div>
         ) : !isPull && !endpoint ? (
           <div className="text-[11.5px] text-muted-foreground">Loading your ingest endpoint…</div>
         ) : !source || !logSourceId ? (
@@ -4875,20 +4892,17 @@ function Step4Connect({
                   <PullIcon className="w-3.5 h-3.5" />
                 </div>
                 <div className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2.5">
                     <span className="text-[12.5px] font-medium text-foreground truncate">{pullConfig.name}</span>
-                    <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-muted text-muted-foreground">
+                    <span className="text-[11px] text-muted-foreground">
                       {pullProviderLabel}
                     </span>
                     {pullConfig.enabled && pullConfig.deployed ? (
-                      <span className="inline-flex items-center gap-1 font-mono text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-500">
-                        <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
-                        Pulling live
-                      </span>
+                      <StatusText tone="success">Pulling live</StatusText>
                     ) : (
-                      <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-amber-500/10 text-amber-500">
+                      <StatusText tone="warning">
                         {pullConfig.enabled ? 'Not deployed' : 'Disabled'}
-                      </span>
+                      </StatusText>
                     )}
                   </div>
                   <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[10.5px] text-muted-foreground mt-0.5">
@@ -4910,7 +4924,7 @@ function Step4Connect({
               </div>
               {pullTargetMismatch && (
                 <div
-                  className="flex flex-wrap items-center justify-between gap-2 rounded border border-amber-500/35 bg-amber-500/[0.06] px-2.5 py-1.5 text-[11px] text-amber-600 dark:text-amber-400"
+                  className="flex flex-wrap items-center justify-between gap-2 rounded border border-warning/35 bg-warning/[0.06] px-2.5 py-1.5 text-[11px] text-warning"
                   data-testid="cloud-pull-target-mismatch"
                 >
                   <span>
@@ -5131,11 +5145,11 @@ function Step2Parse(props: Step2Props) {
         </span>
       </span>
       <span className="w-px h-4 bg-border" />
-      <span className={passingTests === totalTests && totalTests > 0 ? 'text-emerald-500' : 'text-amber-500'}>
+      <span className={passingTests === totalTests && totalTests > 0 ? 'text-success' : 'text-warning'}>
         {passingTests}/{totalTests} pass
       </span>
       <span className="w-px h-4 bg-border" />
-      <span className={warnings > 0 ? 'text-amber-500' : 'text-muted-foreground'}>{warnings} warn</span>
+      <span className={warnings > 0 ? 'text-warning' : 'text-muted-foreground'}>{warnings} warn</span>
     </div>
   );
 
@@ -5143,25 +5157,22 @@ function Step2Parse(props: Step2Props) {
     <StepCard
       n={5}
       title="Sample & parse"
-      eyebrow="STEP 5 · Parse"
       expanded={expanded}
       ok={ok}
       onActivate={onActivate}
       summary={summary}
       footer={
         <>
-          <div className="flex items-center gap-3 text-[10.5px] font-mono">
-            <span className={passingTests === totalTests && totalTests > 0 ? 'text-emerald-500' : 'text-amber-500'}>
+          <MetaRow className="gap-x-3 font-mono text-[10.5px]">
+            <span className={passingTests === totalTests && totalTests > 0 ? 'text-success' : 'text-warning'}>
               <span className="tabular-nums">
                 {passingTests}/{totalTests}
               </span>{' '}
               pass
             </span>
-            <span className="text-muted-foreground/60">·</span>
             <span className={errors > 0 ? 'text-destructive' : 'text-muted-foreground'}>{errors} err</span>
-            <span className="text-muted-foreground/60">·</span>
-            <span className={warnings > 0 ? 'text-amber-500' : 'text-muted-foreground'}>{warnings} warn</span>
-          </div>
+            <span className={warnings > 0 ? 'text-warning' : 'text-muted-foreground'}>{warnings} warn</span>
+          </MetaRow>
           <div className="flex-1" />
           <TimezonePicker value={timezone} onChange={setTimezone} placement="up" />
           {/* NAN-6036: parser errors no longer trap the user here. Review still
@@ -5179,7 +5190,7 @@ function Step2Parse(props: Step2Props) {
             onClick={onContinue}
             data-testid="parse-continue"
           >
-            {errors > 0 && entryPath !== 'manual' ? 'Continue anyway · review' : 'Continue · review'}
+            {errors > 0 && entryPath !== 'manual' ? 'Continue anyway to review' : 'Continue to review'}
             <ArrowRight className="w-3.5 h-3.5" />
           </Button>
         </>
@@ -5216,13 +5227,13 @@ function Step2Parse(props: Step2Props) {
           {entryPath === 'manual' && <SamplesManual feedId={feedId} />}
         </fieldset>
 
-        {/* "samples → parser" arrow indicator. Pulses primary while generating. */}
+        {/* "samples → parser" arrow indicator */}
         <div className="hidden lg:flex items-center justify-center pointer-events-none" aria-hidden="true">
           <div
             className={cn(
-              'w-8 h-8 rounded-full border bg-card flex items-center justify-center shadow-sm transition-colors duration-200',
+              'w-8 h-8 rounded-full border bg-card flex items-center justify-center transition-colors duration-200',
               canUseParserAi && genState === 'streaming'
-                ? 'border-primary/60 bg-primary/15 animate-pulse'
+                ? 'border-primary/60 bg-primary/15'
                 : 'border-border',
             )}
           >
@@ -5290,10 +5301,10 @@ function SegmentedPath({
       id: 'paste' as const,
       label: 'Paste samples',
       icon: FileText,
-      hint: canUseParserAi ? 'Recommended · pivt drafts the parser' : 'Recommended · validate against samples',
+      hint: canUseParserAi ? 'Recommended — pivt drafts the parser' : 'Recommended — validate against samples',
     },
     { id: 'existing' as const, label: 'From data', icon: Database, hint: 'Use logs already arriving' },
-    { id: 'manual' as const, label: 'Write VRL', icon: Code, hint: 'Skip samples · expert mode' },
+    { id: 'manual' as const, label: 'Write VRL', icon: Code, hint: 'Skip samples — expert mode' },
   ];
   return (
     <div className="rounded-md border border-border bg-card p-1 flex gap-1">
@@ -5370,9 +5381,7 @@ function SamplesPaste({
     <div className="rounded-md border border-border bg-background flex flex-col h-[calc(100vh-320px)]">
       <div className="shrink-0 flex items-center gap-2 px-3 py-1.5 border-b border-border bg-card/40">
         <FileText className="w-3 h-3 text-muted-foreground" />
-        <span className="text-[10.5px] font-mono uppercase tracking-[0.14em] text-muted-foreground/60">
-          Raw samples · any format
-        </span>
+        <SectionLabel as="div">Raw samples (any format)</SectionLabel>
         <div className="flex-1" />
         <span className="text-[10.5px] font-mono text-muted-foreground tabular-nums">
           {sampleCount} sample{sampleCount === 1 ? '' : 's'}
@@ -5389,8 +5398,8 @@ function SamplesPaste({
         {describeSampleSplit(sampleText, sampleCount)}
       </div>
       {wrap.continuations.length > 0 && (
-        <div className="shrink-0 flex items-center gap-2 px-3 py-1.5 border-t border-amber-500/30 bg-amber-500/[0.04] text-[10.5px]" data-testid="sample-wrapped">
-          <AlertTriangle className="w-3 h-3 text-amber-500 shrink-0" />
+        <div className="shrink-0 flex items-center gap-2 px-3 py-1.5 border-t border-warning/30 bg-warning/[0.04] text-[10.5px]" data-testid="sample-wrapped">
+          <AlertTriangle className="w-3 h-3 text-warning shrink-0" />
           <span className="text-foreground/80">
             {wrap.continuations.length} wrapped line{wrap.continuations.length === 1 ? '' : 's'} would be sent as separate events.
           </span>
@@ -5527,9 +5536,7 @@ function SamplesExisting({
     <div className="rounded-md border border-border bg-background flex flex-col h-[calc(100vh-320px)]">
       <div className="shrink-0 flex items-center gap-2 px-3 py-1.5 border-b border-border bg-card/40">
         <Database className="w-3 h-3 text-muted-foreground" />
-        <span className="text-[10.5px] font-mono uppercase tracking-[0.14em] text-muted-foreground/60">
-          From recent ingest · last 24h
-        </span>
+        <SectionLabel as="div">From recent ingest (last 24h)</SectionLabel>
         <div className="flex-1" />
         <button
           type="button"
@@ -5588,7 +5595,7 @@ function SamplesExisting({
         {fetchingSamples
           ? 'Fetching 10 most-recent events…'
           : selected
-            ? `Picks 10 most-recent events · ${sourceField}=${selected}`
+            ? `Picks 10 most-recent events (${sourceField}=${selected})`
             : `Click a log source to pull 10 sample events${feedId ? ` for ${feedId}` : ''}`}
       </div>
     </div>
@@ -5602,8 +5609,8 @@ function SamplesManual({ feedId }: { feedId: string }) {
   return (
     <div className="rounded-md border border-border bg-background flex flex-col h-[calc(100vh-320px)] p-4">
       <div className="flex items-start gap-2.5">
-        <div className="w-7 h-7 rounded bg-amber-500/15 border border-amber-500/30 flex items-center justify-center shrink-0">
-          <AlertTriangle className="w-3.5 h-3.5 text-amber-500" />
+        <div className="w-7 h-7 rounded bg-warning/15 border border-warning/30 flex items-center justify-center shrink-0">
+          <AlertTriangle className="w-3.5 h-3.5 text-warning" />
         </div>
         <div>
           <div className="text-[12.5px] font-medium text-foreground">Expert mode</div>
@@ -5613,7 +5620,7 @@ function SamplesManual({ feedId }: { feedId: string }) {
         </div>
       </div>
       <div className="mt-4 rounded border border-border bg-muted p-2.5">
-        <div className="text-[10px] font-mono uppercase tracking-wider text-muted-foreground/60 mb-1">OCSF 1.10.0 starter snippet</div>
+        <SectionLabel as="div" className="mb-1">OCSF 1.10.0 starter snippet</SectionLabel>
         <pre className="font-mono text-[11px] leading-[1.55] text-foreground/80 whitespace-pre">
 {`# Minimum OCSF 1.10.0 fields: metadata.log_source, class_uid, and time
 ."metadata.log_source" = "${feedId || '<feed_id>'}"
@@ -5776,8 +5783,8 @@ function VrlPanel(props: VrlPanelProps) {
       <div className="shrink-0 flex flex-wrap items-center gap-2 px-3 py-1.5 border-b border-border bg-card/40">
         <Hammer className="w-3 h-3 text-primary" />
         <span className="text-[11px] font-mono text-foreground">{feedId || 'parser'}.ocsf</span>
-        <span className="text-[9.5px] font-mono uppercase tracking-[0.12em] px-1.5 py-px rounded border border-primary/30 bg-primary/10 text-primary">
-          <Term id="ocsf">OCSF</Term> 1.10.0 · etch
+        <span className="text-[10.5px] text-muted-foreground">
+          <Term id="ocsf">OCSF</Term> 1.10.0
         </span>
         <div className="flex-1" />
         <Button
@@ -5870,34 +5877,30 @@ function VrlPanel(props: VrlPanelProps) {
       {forgeResult && !forgingOcsf && !promotingOcsf && (
         <div
           data-testid="add-feed-forge-result"
-          className="shrink-0 border-b border-border bg-card/60 px-3 py-1.5 flex flex-wrap items-center gap-2 font-mono text-[10.5px]"
+          className="shrink-0 border-b border-border bg-card/60 px-3 py-1.5 flex flex-wrap items-center gap-3 text-[11px]"
         >
           <ShieldCheck
             className={cn(
               'w-3.5 h-3.5 shrink-0',
-              forgeResult.verification.passed ? 'text-emerald-400' : 'text-amber-400',
+              forgeResult.verification.passed ? 'text-success' : 'text-warning',
             )}
           />
-          <span className="text-foreground font-medium">{forgeResult.parser_name}</span>
-          <span className="text-muted-foreground">OCSF {forgeResult.ocsf_version}</span>
-          <span
-            className={cn(
-              'px-1.5 py-px rounded border text-[9.5px] uppercase',
-              forgeResult.verification.passed
-                ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-400'
-                : 'border-destructive/30 bg-destructive/10 text-destructive',
-            )}
+          <span className="font-mono text-foreground font-medium">{forgeResult.parser_name}</span>
+          <span className="font-mono text-muted-foreground">OCSF {forgeResult.ocsf_version}</span>
+          <StatusText
+            tone={forgeResult.verification.passed ? 'success' : 'danger'}
+            dot={!forgeResult.verification.passed}
           >
             {forgeResult.verification.passed ? '5-Gate Pass' : '5-Gate Failed'}
-          </span>
-          <span className="text-muted-foreground tabular-nums">
+          </StatusText>
+          <span className="font-mono text-muted-foreground tabular-nums">
             coverage {(forgeResult.verification.entity_coverage_score * 100).toFixed(0)}%
           </span>
           <span className="text-muted-foreground">{forgeResult.backend_used}</span>
           {forgeResult.promoted && (
-            <span className="ml-auto text-emerald-400 tabular-nums">
-              PROMOTED · gen {forgeResult.generation ?? '—'} · {forgeResult.hotswap_us} µs
-            </span>
+            <StatusText tone="success" className="ml-auto">
+              Parser live
+            </StatusText>
           )}
         </div>
       )}
@@ -5906,7 +5909,7 @@ function VrlPanel(props: VrlPanelProps) {
       {canUseParserAi && genState === 'streaming' && (
         <div className="shrink-0 border-b border-border bg-primary/[0.04] px-3 py-2">
           <div className="flex items-center gap-2">
-            <PivtIcon className="w-3 h-3 text-primary animate-pulse" />
+            <LoadingIcon className="w-3 h-3 text-primary" />
             <span className="text-[11px] text-foreground">pivt is drafting VRL from your samples</span>
             <span className="text-[10.5px] font-mono text-muted-foreground tabular-nums">{formatElapsed(genElapsedMs)}</span>
             <div className="flex-1" />
@@ -5980,8 +5983,8 @@ function VrlPanel(props: VrlPanelProps) {
                   <t.icon
                     className={cn(
                       'w-3.5 h-3.5',
-                      t.tone === 'good' && 'text-emerald-500',
-                      t.tone === 'warn' && 'text-amber-500',
+                      t.tone === 'good' && 'text-success',
+                      t.tone === 'warn' && 'text-warning',
                       t.tone === 'danger' && 'text-destructive',
                       !t.tone && 'text-muted-foreground',
                     )}
@@ -6005,8 +6008,8 @@ function VrlPanel(props: VrlPanelProps) {
                     <t.icon
                       className={cn(
                         'w-3 h-3 shrink-0',
-                        sidePane === t.id && t.tone === 'good' && 'text-emerald-500',
-                        sidePane === t.id && t.tone === 'warn' && 'text-amber-500',
+                        sidePane === t.id && t.tone === 'good' && 'text-success',
+                        sidePane === t.id && t.tone === 'warn' && 'text-warning',
                         sidePane === t.id && t.tone === 'danger' && 'text-destructive',
                       )}
                     />
@@ -6015,8 +6018,8 @@ function VrlPanel(props: VrlPanelProps) {
                       <span
                         className={cn(
                           'inline-flex items-center justify-center min-w-[14px] h-3.5 px-1 rounded-[3px] font-mono text-[9.5px] tabular-nums',
-                          t.tone === 'good' && 'bg-emerald-500/15 text-emerald-500',
-                          t.tone === 'warn' && 'bg-amber-500/15 text-amber-500',
+                          t.tone === 'good' && 'bg-success/15 text-success',
+                          t.tone === 'warn' && 'bg-warning/15 text-warning',
                           t.tone === 'danger' && 'bg-destructive/15 text-destructive',
                           !t.tone && 'bg-muted text-muted-foreground',
                         )}
@@ -6065,15 +6068,15 @@ function DiagPane({ diagnostics, valid }: { diagnostics: VrlDiagnostic[]; valid:
     return (
       <div className="flex-1 min-h-0 overflow-auto scrollbar-thin">
         <div className="px-3 py-3 flex items-start gap-2">
-          <span className="w-4 h-4 rounded bg-emerald-500/15 flex items-center justify-center shrink-0 mt-0.5">
-            <Check className="w-2.5 h-2.5 text-emerald-500" />
+          <span className="w-4 h-4 rounded bg-success/15 flex items-center justify-center shrink-0 mt-0.5">
+            <Check className="w-2.5 h-2.5 text-success" />
           </span>
           <div>
             <div className="text-[11.5px] text-foreground">{valid === false ? 'Not yet validated' : 'All checks passed'}</div>
             <div className="text-[10.5px] text-muted-foreground mt-0.5">
               {valid === false
                 ? 'Click Validate to check VRL syntax.'
-                : 'VRL syntax is valid · 0 errors · 0 warnings.'}
+                : 'VRL syntax is valid (0 errors, 0 warnings).'}
             </div>
           </div>
         </div>
@@ -6094,8 +6097,8 @@ function DiagItem({ d }: { d: VrlDiagnostic }) {
     d.severity === 'error'
       ? { text: 'text-destructive', bg: 'bg-destructive/15', Icon: X }
       : d.severity === 'warn'
-        ? { text: 'text-amber-500', bg: 'bg-amber-500/15', Icon: AlertTriangle }
-        : { text: 'text-emerald-500', bg: 'bg-emerald-500/15', Icon: Check };
+        ? { text: 'text-warning', bg: 'bg-warning/15', Icon: AlertTriangle }
+        : { text: 'text-success', bg: 'bg-success/15', Icon: Check };
   const { Icon } = palette;
   return (
     <div className="px-3 py-2 border-b border-border last:border-b-0">
@@ -6141,7 +6144,7 @@ function TestsPane({
         <div key={i} className="px-3 py-2 border-b border-border last:border-b-0">
           <div className="flex items-center gap-2">
             <span
-              className={cn('w-1.5 h-1.5 rounded-full shrink-0', t.status === 'pass' ? 'bg-emerald-500' : 'bg-destructive')}
+              className={cn('w-1.5 h-1.5 rounded-full shrink-0', t.status === 'pass' ? 'bg-success' : 'bg-destructive')}
             />
             <span className="text-[11px] text-foreground flex-1 truncate">{t.name}</span>
             <span className="text-[10px] font-mono text-muted-foreground tabular-nums">{t.extracted} fields</span>
@@ -6191,8 +6194,8 @@ function AiPane({
     <div className="flex flex-col flex-1 min-h-0">
       <div className="px-3 py-3 space-y-3 flex-1 overflow-auto scrollbar-thin">
         {!draftSaved ? (
-          <div className="rounded-md bg-amber-500/[0.08] border border-amber-500/30 p-2.5 flex items-start gap-2">
-            <Info className="w-3 h-3 text-amber-500 shrink-0 mt-0.5" />
+          <div className="rounded-md bg-warning/[0.08] border border-warning/30 p-2.5 flex items-start gap-2">
+            <Info className="w-3 h-3 text-warning shrink-0 mt-0.5" />
             <div className="text-[10.5px] text-foreground/80 leading-relaxed">
               <span className="text-foreground font-medium">Save a draft first</span> (Step 3) to edit it with pivt.
             </div>
@@ -6225,12 +6228,12 @@ function AiPane({
             {suggestion.updated_vrl ? (
               <>
                 {serverFailing && (
-                  <div className="text-[10.5px] text-amber-500 leading-relaxed" data-testid="pivt-suggestion-failing">
+                  <div className="text-[10.5px] text-warning leading-relaxed" data-testid="pivt-suggestion-failing">
                     pivt's own check says this version still has problems. You can apply it and keep fixing, or ask again.
                   </div>
                 )}
                 {stale && (
-                  <div className="text-[10.5px] text-amber-500 leading-relaxed" data-testid="pivt-suggestion-stale">
+                  <div className="text-[10.5px] text-warning leading-relaxed" data-testid="pivt-suggestion-stale">
                     You changed the parser after asking. Applying this replaces those changes.
                   </div>
                 )}
@@ -6271,7 +6274,7 @@ function AiPane({
             disabled={disabled || !message.trim()}
             onClick={() => onSend(message)}
           >
-            {pending ? <Zap className="w-3 h-3 animate-pulse" /> : <ArrowRight className="w-3 h-3" />}
+            {pending ? <LoadingIcon className="w-3 h-3" /> : <ArrowRight className="w-3 h-3" />}
           </Button>
         </div>
       </div>
@@ -6290,7 +6293,7 @@ function ApplyCheckResult({ check, onRepair, canRepair }: { check: ApplyCheck; o
   }
   if (check.passes) {
     return (
-      <div className="rounded-md border border-emerald-500/30 bg-emerald-500/[0.06] p-2.5 text-[10.5px] text-foreground" role="status" data-testid="pivt-apply-check">
+      <div className="rounded-md border border-success/30 bg-success/[0.06] p-2.5 text-[10.5px] text-foreground" role="status" data-testid="pivt-apply-check">
         Applied. The VRL is valid
         {check.total > 0 ? (
           <>
@@ -6355,7 +6358,7 @@ function RepairStatus({ assist, draftSaved, pending }: { assist: ParserAssist; d
     return (
       <div className="rounded-md border border-primary/30 bg-primary/[0.06] p-2.5 space-y-2" role="status" data-testid="repair-running">
         <div className="flex items-center gap-2">
-          <PivtIcon className="w-3 h-3 text-primary animate-pulse" />
+          <LoadingIcon className="w-3 h-3 text-primary" />
           <span className="text-[10.5px] text-foreground">
             Try <span className="font-mono tabular-nums">{repair.attempt}</span> of{' '}
             <span className="font-mono tabular-nums">{MAX_REPAIR_ATTEMPTS}</span>:{' '}
@@ -6379,7 +6382,7 @@ function RepairStatus({ assist, draftSaved, pending }: { assist: ParserAssist; d
   if (result.status === 'passed') {
     const total = result.check.tests.length;
     return (
-      <div className="rounded-md border border-emerald-500/30 bg-emerald-500/[0.06] p-2.5 space-y-1.5" role="status" data-testid="repair-passed">
+      <div className="rounded-md border border-success/30 bg-success/[0.06] p-2.5 space-y-1.5" role="status" data-testid="repair-passed">
         <div className="text-[10.5px] text-foreground">
           {result.attempts.length === 0 ? 'The parser already passes.' : 'Fixed.'} The VRL is valid
           {total > 0 ? (
@@ -6420,7 +6423,7 @@ function RepairStatus({ assist, draftSaved, pending }: { assist: ParserAssist; d
       </div>
       {problems.length > 0 && (
         <div className="space-y-1">
-          <div className="text-[10px] uppercase tracking-wider text-muted-foreground/70 font-mono">First problems</div>
+          <SectionLabel as="div">First problems</SectionLabel>
           <ProblemList problems={problems} />
         </div>
       )}
@@ -6517,9 +6520,9 @@ function Step3Deploy(props: Step3Props) {
 
   const summary = (
     <div className="hidden md:flex items-center gap-3 text-[11px] shrink-0">
-      <span className={canDeploy ? 'text-emerald-500' : 'text-amber-500'}>
-        {canDeploy ? '● ready' : '● review'}
-      </span>
+      <StatusText tone={canDeploy ? 'success' : 'warning'}>
+        {canDeploy ? 'Ready' : 'Review'}
+      </StatusText>
     </div>
   );
 
@@ -6527,7 +6530,6 @@ function Step3Deploy(props: Step3Props) {
     <StepCard
       n={6}
       title="Review & publish"
-      eyebrow="STEP 6 · Publish"
       expanded={expanded}
       ok={ok}
       onActivate={onActivate}
@@ -6599,12 +6601,12 @@ function Step3Deploy(props: Step3Props) {
             onAction={onGateAction}
           />
 
-          <div className="mt-3 rounded-lg border border-border bg-muted p-3">
-            <div className="text-[10px] font-mono uppercase tracking-[0.14em] text-muted-foreground/60 mb-1.5">After publish</div>
+          <div className="mt-3 rounded-md border border-border bg-muted p-3">
+            <SectionLabel as="div" className="mb-1.5">After publish</SectionLabel>
             <ul className="space-y-1 text-[10.5px] text-muted-foreground">
               <li className="flex gap-1.5">
                 <ArrowRight className="w-3 h-3 mt-0.5 shrink-0 text-muted-foreground/60" />
-                {transport === 'push' ? 'New events are parsed within seconds (spool live hot-swap)' : 'Routing rule activates within 2s'}
+                {transport === 'push' ? 'New events are parsed within seconds' : 'Routing rule activates within 2s'}
               </li>
               <li className="flex gap-1.5">
                 <ArrowRight className="w-3 h-3 mt-0.5 shrink-0 text-muted-foreground/60" />
@@ -6643,12 +6645,10 @@ function ArtifactCard({
   description?: string;
 }) {
   return (
-    <div className="rounded-lg border border-border bg-background overflow-hidden">
+    <div className="rounded-md border border-border bg-background overflow-hidden">
       <div className="px-3 py-2 border-b border-border bg-card/40 flex items-center gap-2">
         <Icon className="w-3.5 h-3.5 text-muted-foreground" />
-        <span className="text-[9.5px] font-mono uppercase tracking-[0.14em] text-muted-foreground/60">
-          Will create · {kind}
-        </span>
+        <SectionLabel as="div">Will create: {kind}</SectionLabel>
         <div className="flex-1" />
         {secondary && <span className="text-[10.5px] font-mono text-muted-foreground">{secondary}</span>}
       </div>

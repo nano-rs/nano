@@ -7,6 +7,7 @@
 
 import { SECTION_BY_ID, GROUP_LABEL } from '@/components/layout/settings/sections';
 import { useCapabilitiesOptional } from '@/hooks/use-capabilities';
+import { PageHeader } from '@/components/ui/page-header';
 import { Term } from '@/components/ui/term';
 import type { GlossaryId } from '@/lib/glossary';
 
@@ -25,7 +26,7 @@ interface AccessHeaderProps {
 }
 
 export function AccessHeader({ tab }: AccessHeaderProps) {
-  // Use the registry to derive the eyebrow group label so it tracks the rail.
+  // Use the registry to derive the breadcrumb group label so it tracks the rail.
   const accessSection = SECTION_BY_ID['access'];
   const groupLabel = accessSection ? GROUP_LABEL[accessSection.group] : 'Administration';
   // NAN-5274: SSO group mappings and SCIM provisioning exist only where SSO
@@ -41,17 +42,17 @@ export function AccessHeader({ tab }: AccessHeaderProps) {
 
   return (
     <div className="px-5 pt-5 pb-2 shrink-0">
-      <div className="text-[10px] uppercase tracking-[0.12em] text-muted-foreground font-medium mb-1">
-        {groupLabel}
-      </div>
-      <div className="text-[18px] font-semibold text-foreground tracking-tight leading-none">
-        Access Control · {titleEntry.term ? <Term id={titleEntry.term}>{titleEntry.label}</Term> : titleEntry.label}
-      </div>
-      {titleEntry.desc && (
-        <div className="text-[12px] text-muted-foreground mt-1.5 max-w-[720px]">
-          {titleEntry.desc}
-        </div>
-      )}
+      <PageHeader
+        breadcrumb={
+          <>
+            <span>{groupLabel}</span>
+            <span aria-hidden="true">/</span>
+            <span>Access Control</span>
+          </>
+        }
+        title={titleEntry.term ? <Term id={titleEntry.term}>{titleEntry.label}</Term> : titleEntry.label}
+        description={titleEntry.desc}
+      />
     </div>
   );
 }

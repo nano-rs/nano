@@ -131,6 +131,7 @@ fn test_validate_realtime_rule_simple_filter() {
         source_path: None,
         source_repo_url: None,
         alert_cooldown_minutes: None,
+        baseline_version: None,
     };
 
     assert!(DetectionService::validate_realtime_rule_static(&rule).is_ok());
@@ -174,6 +175,7 @@ fn test_validate_realtime_rule_with_aggregation() {
         source_path: None,
         source_repo_url: None,
         alert_cooldown_minutes: None,
+        baseline_version: None,
     };
 
     let result = DetectionService::validate_realtime_rule_static(&rule);
@@ -221,6 +223,7 @@ fn test_validate_realtime_rule_with_join() {
         source_path: None,
         source_repo_url: None,
         alert_cooldown_minutes: None,
+        baseline_version: None,
     };
 
     let result = DetectionService::validate_realtime_rule_static(&rule);
@@ -268,9 +271,183 @@ fn test_validate_realtime_rule_without_risk_entity() {
         source_path: None,
         source_repo_url: None,
         alert_cooldown_minutes: None,
+        baseline_version: None,
     };
 
     // Should succeed with auto-detection
     let result = DetectionService::validate_realtime_rule_static(&rule);
     assert!(result.is_ok());
+}
+
+#[test]
+fn deviations_rule_validation_rejects_rank_and_priority_score_and_accepts_measurements() {
+    let ocsf = crate::schema::OcsfProfile::new();
+
+    // Valid reproducible measurement-only query -> accepted!
+    let valid_q = "deviation.relation=\"principal_op\" deviation.surprise_bits>=8.5 deviation.active_days>=3 deviation.shadow=false";
+    assert!(
+        DetectionService::validate_rule_query_with_profile(&ocsf, valid_q, Some("deviations"))
+            .is_ok()
+    );
+
+    // String literal containing "rank" is NOT a field reference -> accepted!
+    let frank_q = "deviation.subject=\"frank\" deviation.surprise_bits>=8.0";
+    assert!(
+        DetectionService::validate_rule_query_with_profile(&ocsf, frank_q, Some("deviations"))
+            .is_ok()
+    );
+
+    // Banned relative fields MUST be rejected at validation time (explicit dataset,
+    // plural `dataset=deviations`, singular `dataset=deviation`, quoted fields,
+    // `rename`, `eval`, `table`, `stats`, subsearch, and backslash-quote tricks!).
+    for (bad_q, ds) in [
+        ("rank <= 10", Some("deviations")),
+        ("deviation.rank <= 5", Some("deviations")),
+        ("deviation.rank <= 5", Some("deviation")),
+        ("deviation.surprise_bits>=8.0 | where priority_score > 0.7", Some("deviations")),
+        ("deviation.surprise_bits>=8.0 | sort -deviation.priority_score", Some("deviations")),
+        ("dataset=deviations priority_score > 10", None),
+        ("dataset=deviations deviation.rank < 20", None),
+        ("dataset=deviation priority_score > 10", None),
+        ("dataset=deviation | where deviation.rank <= 5", None),
+        ("\"priority_score\" > 10", Some("deviations")),
+        ("deviation.surprise_bits>=8.0 | rename \"deviation.rank\" as r", Some("deviations")),
+        ("deviation.surprise_bits>=8.0 | eval x = priority_score + 1", Some("deviations")),
+        ("deviation.surprise_bits>=8.0 | table deviation.subject, \"priority_score\"", Some("deviations")),
+        ("deviation.surprise_bits>=8.0 | stats max(priority_score) by deviation.subject", Some("deviations")),
+        ("deviation.surprise_bits>=8.0 | fields deviation.subject, rank", Some("deviations")),
+        (
+            "user.name IN [dataset=deviation priority_score > 1 | fields deviation.subject]",
+            Some("logs"),
+        ),
+        (
+            "deviation.subject='\\' | where priority_score > 0",
+            Some("deviations"),
+        ),
+    ] {
+        let err = DetectionService::validate_rule_query_with_profile(&ocsf, bad_q, ds)
+            .expect_err(&format!("expected banned rank/priority_score query to fail: {bad_q}"));
+        assert!(
+            matches!(err, DetectionError::InvalidQuery(_) | DetectionError::QueryParseError(_)),
+            "expected InvalidQuery/QueryParseError for {bad_q}, got {err:?}"
+        );
+    }
+
+    // Inline singular `dataset=deviation` MUST also undergo DeviationsSchemaProfile validation!
+    assert!(DetectionService::query_targets_deviations(
+        None,
+        "dataset=deviation deviation.surprise_bits>=8.0"
+    ));
+    assert!(DetectionService::validate_rule_query_with_profile(
+        &ocsf,
+        "dataset=deviation deviation.surprise_bits>=8.0",
+        None
+    )
+    .is_ok());
+    assert!(DetectionService::validate_rule_query_with_profile(
+        &ocsf,
+        "dataset=deviation nonexistent_bogus_field=1",
+        None
+    )
+    .is_err());
+}
+
+#[test]
+fn deviations_provenance_derives_from_persisted_origins_and_fails_closed() {
+    use super::execution::{
+        classify_deviations_companion_rows, dataset_provenance, dataset_provenance_for_rule,
+        extract_deviation_row_origins, CompanionProvenance, DatasetProvenance,
+    };
+
+    assert_eq!(
+        dataset_provenance(Some("deviations")),
+        DatasetProvenance::Deviations
+    );
+    assert_eq!(
+        dataset_provenance(Some("deviation")),
+        DatasetProvenance::Deviations
+    );
+    assert_eq!(
+        dataset_provenance(Some("logs")),
+        DatasetProvenance::SourceDerived
+    );
+
+    // Inline `dataset=deviations` and singular `dataset=deviation` MUST resolve
+    // to `DatasetProvenance::Deviations` even when `rule.dataset` is `None`.
+    let (q1, p1) = dataset_provenance_for_rule(None, "dataset=deviations deviation.surprise_bits>=8");
+    assert_eq!(p1, DatasetProvenance::Deviations);
+    assert_eq!(q1, "deviation.surprise_bits>=8");
+    let (q2, p2) = dataset_provenance_for_rule(None, "dataset=deviation | stats count by deviation.subject");
+    assert_eq!(p2, DatasetProvenance::Deviations);
+    assert_eq!(q2, "* | stats count by deviation.subject");
+
+    // Nested and flattened WS-B rows extract normalized origins cleanly.
+    let nested = serde_json::json!({
+        "deviation": { "origin_source_type": "AWS_CloudTrail" },
+        "metadata": { "log_source": "aws_cloudtrail" }
+    });
+    assert_eq!(extract_deviation_row_origins(&nested), vec!["aws_cloudtrail"]);
+
+    let flat = serde_json::json!({
+        "deviation.origin_source_type": "okta_system"
+    });
+    assert_eq!(extract_deviation_row_origins(&flat), vec!["okta_system"]);
+
+    // Reserved sentinel values are dropped so forged rows cannot bypass provenance.
+    let forged = serde_json::json!({
+        "deviation.origin_source_type": crate::auth::UNRESOLVED_SOURCE_SENTINEL
+    });
+    assert!(extract_deviation_row_origins(&forged).is_empty());
+
+    // Companion classification: attributed vs partial/empty unresolved (fail closed).
+    let ok_rows = vec![
+        serde_json::json!({ "deviation.origin_source_type": "aws_cloudtrail", "count": 4 }),
+        serde_json::json!({ "deviation.origin_source_type": "okta_system", "count": 2 }),
+    ];
+    assert_eq!(
+        classify_deviations_companion_rows(&ok_rows),
+        CompanionProvenance::Attributed(vec!["aws_cloudtrail".into(), "okta_system".into()])
+    );
+
+    let partial_rows = vec![
+        serde_json::json!({ "deviation.origin_source_type": "aws_cloudtrail", "count": 4 }),
+        serde_json::json!({ "deviation.origin_source_type": "", "count": 1 }),
+    ];
+    assert_eq!(
+        classify_deviations_companion_rows(&partial_rows),
+        CompanionProvenance::Unresolved {
+            any_unattributed: true
+        }
+    );
+    assert_eq!(
+        classify_deviations_companion_rows(&[]),
+        CompanionProvenance::Unresolved {
+            any_unattributed: false
+        }
+    );
+
+    // P0-2 regression guard: `deviation.*` is a reserved OCSF namespace root so
+    // `deviation.origin_source_type` is NEVER rewritten to `unmapped.deviation.origin_source_type`,
+    // and companion rows produced by `deviations_origin_companion_query` attribute cleanly.
+    assert!(crate::schema::OcsfProfile::bare_unmapped_collides(
+        "deviation.origin_source_type"
+    ));
+    assert!(crate::schema::OcsfProfile::bare_unmapped_collides(
+        "deviation.relation"
+    ));
+    assert!(crate::schema::OcsfProfile::bare_unmapped_collides(
+        "deviation.subject"
+    ));
+    let companion = DetectionService::deviations_origin_companion_query(
+        "deviation.surprise_bits>=6 | stats count by deviation.relation, deviation.subject",
+    )
+    .expect("companion query expected");
+    assert!(
+        companion.ends_with("| stats count by deviation.origin_source_type"),
+        "unexpected companion query: {companion}"
+    );
+    assert!(
+        !companion.contains("unmapped.deviation."),
+        "companion query must never reference unmapped.deviation.*: {companion}"
+    );
 }

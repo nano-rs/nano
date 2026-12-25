@@ -26,6 +26,7 @@ import { AuthCard } from './sections/AuthCard';
 import { FilesCard } from './sections/FilesCard';
 import { DnsCard } from './sections/DnsCard';
 import { AssetPrevalenceCard } from './AssetPrevalenceCard';
+import { AssetBaselineCard } from './AssetBaselineCard';
 import { AssetStream } from './AssetStream';
 import { computeBucketWindow, formatTimestampHMS, withAssetIdentity } from './helpers';
 import { nplExactEquals } from '@/lib/npl-quote';
@@ -691,6 +692,11 @@ export function AssetView({ results, timeRange, fieldsCollapsedCount, onExpandFi
             timeRange={effectiveTimeRange}
             focus={focus}
             onArtifactClick={onDrilldown ? handleArtifactDrilldown : undefined}
+          />
+
+          <AssetBaselineCard
+            identifierValue={identifierValue}
+            focus={focus}
           />
 
           <AssetStream

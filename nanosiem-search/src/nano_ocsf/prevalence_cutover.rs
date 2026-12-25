@@ -1531,6 +1531,9 @@ impl NanoOcsfBackend {
 
         for seg in &snap.segments {
             let meta = seg.meta();
+            if meta.class_uid == super::adapter::DEVIATION_CLASS_UID {
+                continue;
+            }
             if !rbac.allows_segment(&meta.tenant_id, &meta.source_type_ids) {
                 continue;
             }
@@ -1630,6 +1633,206 @@ impl NanoOcsfBackend {
         }
     }
 
+    /// Compute `O(segments)` header-only per-`source_type` raw wire byte estimates strictly
+    /// scoped to `tenant_id`, `[start_ms, end_ms]`, and caller `ScopeSet` RBAC across hot,
+    /// cold, and Multi-VM catalog segments. Returns an empty map when no authorized byte
+    /// metadata covers the tenant/window (never fabricates placeholder bytes).
+    pub fn per_source_wire_bytes_for_window(
+        &self,
+        tenant_id: &str,
+        start_ms: i64,
+        end_ms: i64,
+        scope: &ScopeSet,
+    ) -> BTreeMap<String, i64> {
+        let tid = tenant_id.trim();
+        if tid.is_empty() || end_ms <= start_ms {
+            return BTreeMap::new();
+        }
+        let snap = self.refresh_snapshot();
+        let mut rbac = self.scope_set_to_rbac_for_snapshot(scope, &snap);
+        rbac.tenant_id = Some(tid.to_string());
+
+        let mut acc: BTreeMap<String, u64> = BTreeMap::new();
+
+        // 1. Hot local segments (exact single-tenant header + per-source row counts).
+        for seg in snap.segments.iter().filter(|seg| !seg.is_cold()) {
+            let meta = seg.meta();
+            if meta.class_uid == super::adapter::DEVIATION_CLASS_UID {
+                continue;
+            }
+            if !meta.tenant_id.eq_ignore_ascii_case(tid) {
+                continue;
+            }
+            if !rbac.allows_segment(&meta.tenant_id, &meta.source_type_ids) {
+                continue;
+            }
+            if meta.class_uid == 2004
+                && scope.signals_denied()
+                && super::adapter::segment_meta_is_pure_signal_2004(meta)
+            {
+                continue;
+            }
+            let overlap = segment_window_overlap_ratio(
+                meta.min_event_time_ms,
+                meta.max_event_time_ms,
+                start_ms,
+                end_ms,
+            );
+            if overlap <= 0.0 {
+                continue;
+            }
+            let base_bytes = if meta.raw_wire_bytes > 0 {
+                meta.raw_wire_bytes
+            } else {
+                meta.segment_file_bytes
+            };
+            if base_bytes == 0 {
+                continue;
+            }
+            let auth_entries = authorized_segment_source_counts(meta, &rbac, scope);
+            if auth_entries.is_empty() {
+                continue;
+            }
+            let auth_rows: u64 = auth_entries.iter().map(|(_, c)| *c).sum();
+            let seg_total_rows = meta.row_count.max(auth_rows).max(1);
+            for (name, cnt) in auth_entries {
+                let src_bytes = proportional_bytes(base_bytes, cnt, seg_total_rows);
+                let win_bytes = scale_count(src_bytes, overlap);
+                if win_bytes > 0 {
+                    let entry = acc.entry(name.to_ascii_lowercase()).or_insert(0);
+                    *entry = entry.saturating_add(win_bytes);
+                }
+            }
+        }
+
+        // 2. Multi-VM hot catalog mirror (when local `snap.segments` is empty): fail-closed
+        //    on single-tenant, single-source catalog records only.
+        if self.is_multi_vm() && snap.segments.is_empty() {
+            for rec in self
+                .multi_vm_hot_catalog()
+                .iter()
+                .filter(|r| r.tier != nano_spool::storage::CatalogTier::Cold)
+            {
+                if rec.class_uid == super::adapter::DEVIATION_CLASS_UID {
+                    continue;
+                }
+                if rec.tenant_ids.len() != 1 || !rec.tenant_ids[0].eq_ignore_ascii_case(tid) {
+                    continue;
+                }
+                if rec.source_type_names.len() != 1 {
+                    continue;
+                }
+                let Some((&stid, name)) = rec.source_type_names.iter().next() else {
+                    continue;
+                };
+                if !rbac.allows(stid)
+                    || super::adapter::scope_denies_source_name_for_class(
+                        scope,
+                        name,
+                        rec.class_uid,
+                    )
+                {
+                    continue;
+                }
+                let overlap = segment_window_overlap_ratio(
+                    rec.min_event_time_ms,
+                    rec.max_event_time_ms,
+                    start_ms,
+                    end_ms,
+                );
+                if overlap <= 0.0 {
+                    continue;
+                }
+                let base_bytes = if rec.raw_wire_bytes > 0 {
+                    rec.raw_wire_bytes
+                } else {
+                    rec.bytes
+                };
+                let win_bytes = scale_count(base_bytes, overlap);
+                if win_bytes > 0 {
+                    let entry = acc.entry(name.to_ascii_lowercase()).or_insert(0);
+                    *entry = entry.saturating_add(win_bytes);
+                }
+            }
+        }
+
+        // 3. Cold-tier Parquet/segment refs (strictly single-tenant matching `tid`).
+        for cref in &snap.cold_segments {
+            if cref.class_uid == super::adapter::DEVIATION_CLASS_UID {
+                continue;
+            }
+            if cref.tenant_ids.len() != 1 || !cref.tenant_ids[0].eq_ignore_ascii_case(tid) {
+                continue;
+            }
+            let overlap = segment_window_overlap_ratio(
+                cref.min_event_time_ms,
+                cref.max_event_time_ms,
+                start_ms,
+                end_ms,
+            );
+            if overlap <= 0.0 {
+                continue;
+            }
+            let base_bytes = if cref.raw_wire_bytes > 0 {
+                cref.raw_wire_bytes
+            } else {
+                cref.bytes
+            };
+            if base_bytes == 0 {
+                continue;
+            }
+            if !cref.source_type_counts.is_empty() {
+                let mut entries: Vec<(String, u64)> = Vec::new();
+                for (&stid, &cnt) in &cref.source_type_counts {
+                    if cnt == 0 || !rbac.allows(stid) {
+                        continue;
+                    }
+                    let Some(name) = cref.source_type_names.get(&stid) else {
+                        continue;
+                    };
+                    if super::adapter::scope_denies_source_name_for_class(
+                        scope,
+                        name,
+                        cref.class_uid,
+                    ) {
+                        continue;
+                    }
+                    entries.push((name.clone(), cnt));
+                }
+                let auth_rows: u64 = entries.iter().map(|(_, c)| *c).sum();
+                let seg_total_rows = cref.row_count.max(auth_rows).max(1);
+                for (name, cnt) in entries {
+                    let src_bytes = proportional_bytes(base_bytes, cnt, seg_total_rows);
+                    let win_bytes = scale_count(src_bytes, overlap);
+                    if win_bytes > 0 {
+                        let entry = acc.entry(name.to_ascii_lowercase()).or_insert(0);
+                        *entry = entry.saturating_add(win_bytes);
+                    }
+                }
+            } else if cref.source_type_names.len() == 1 {
+                if let Some((&stid, name)) = cref.source_type_names.iter().next() {
+                    if rbac.allows(stid)
+                        && !super::adapter::scope_denies_source_name_for_class(
+                            scope,
+                            name,
+                            cref.class_uid,
+                        )
+                    {
+                        let win_bytes = scale_count(base_bytes, overlap);
+                        if win_bytes > 0 {
+                            let entry = acc.entry(name.to_ascii_lowercase()).or_insert(0);
+                            *entry = entry.saturating_add(win_bytes);
+                        }
+                    }
+                }
+            }
+        }
+
+        acc.into_iter()
+            .map(|(k, v)| (k, i64::try_from(v).unwrap_or(i64::MAX)))
+            .collect()
+    }
+
     /// Execute atomic segment TTL eviction on `nanostore` for segments strictly older than
     /// `retention_days`, refresh the in-memory snapshot, and return the number of evicted rows.
     pub async fn run_retention_eviction(
@@ -1683,6 +1886,9 @@ impl NanoOcsfBackend {
                 break;
             }
             let meta = seg.meta();
+            if meta.class_uid == super::adapter::DEVIATION_CLASS_UID {
+                continue;
+            }
             if !rbac.allows_segment(&meta.tenant_id, &meta.source_type_ids) {
                 continue;
             }
@@ -4980,6 +5186,301 @@ mod tests {
             page.counts_approximate,
             "Explorer must mark counts_approximate=true when disk .prev tier holds more keys than hot RAM"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn prevalence_and_evidence_pack_spool_queries_execute_end_to_end_on_live_segments() {
+        use nano_spool::storage::live_store::{save_prevalence_snapshot, ManifestCoordinator};
+        use nano_spool::storage::{SegmentWriter, WriterConfig};
+        use nano_spool::types::{mint_uuidv8, OcsfRecord, OcsfVersion};
+        use nanosiem_core::{SearchRequest, TimeRangeInput};
+
+        let dir = std::env::temp_dir().join(format!(
+            "nano_prev_evp_e2e_{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let coord = ManifestCoordinator::open(&dir).unwrap();
+
+        let now = Utc::now();
+        let h0 = DateTime::<Utc>::from_timestamp(now.timestamp().div_euclid(3600) * 3600, 0)
+            .unwrap()
+            - Duration::hours(3);
+        let h0_ms = h0.timestamp_millis();
+        let h2_ms = (h0 + Duration::hours(2)).timestamp_millis();
+
+        // Tenant A: events at h0 (clock 15s ahead of ingest) and h0+2h (lag 3s behind ingest),
+        // skipping h0+1h intentionally to create a real 1-hour gap!
+        let tenant_a_recs = vec![
+            OcsfRecord {
+                id: mint_uuidv8(h0_ms + 1_000, 4003, 1, 1),
+                event_time_ms: h0_ms + 1_000,
+                ingest_time_ms: h0_ms - 14_000, // event_time is 15s AHEAD of ingest_time!
+                class_uid: 4003,
+                ocsf_version: OcsfVersion::V1_9,
+                source_type_id: 1,
+                source_type: "okta".into(),
+                wire_bytes: 512,
+                payload: serde_json::json!({
+                    "class_uid": 4003,
+                    "device": { "hostname": "host-a1" },
+                    "query": { "hostname": "seven-hosts.example.org" },
+                    "dst_endpoint": { "ip": "198.51.100.42" },
+                }),
+                matched_rule_ids: Vec::new(),
+            },
+            OcsfRecord {
+                id: mint_uuidv8(h2_ms + 2_000, 4003, 1, 2),
+                event_time_ms: h2_ms + 2_000,
+                ingest_time_ms: h2_ms + 5_000, // normal +3s ingest lag
+                class_uid: 4003,
+                ocsf_version: OcsfVersion::V1_9,
+                source_type_id: 1,
+                source_type: "okta".into(),
+                wire_bytes: 768,
+                payload: serde_json::json!({
+                    "class_uid": 4003,
+                    "device": { "hostname": "host-a2" },
+                    "query": { "hostname": "seven-hosts.example.org" },
+                    "dst_endpoint": { "ip": "198.51.100.42" },
+                }),
+                matched_rule_ids: Vec::new(),
+            },
+        ];
+        // Tenant B: foreign tenant segment that MUST NOT leak into Tenant A's per-source bytes.
+        let tenant_b_recs = vec![OcsfRecord {
+            id: mint_uuidv8(h0_ms + 3_000, 4003, 1, 3),
+            event_time_ms: h0_ms + 3_000,
+            ingest_time_ms: h0_ms + 4_000,
+            class_uid: 4003,
+            ocsf_version: OcsfVersion::V1_9,
+            source_type_id: 1,
+            source_type: "okta".into(),
+            wire_bytes: 9_999,
+            payload: serde_json::json!({
+                "class_uid": 4003,
+                "device": { "hostname": "host-b1" },
+            }),
+            matched_rule_ids: Vec::new(),
+        }];
+
+        let seg_a_path = dir.join("seg_a.seg");
+        let meta_a = SegmentWriter::write_to_file(
+            &seg_a_path,
+            tenant_a_recs,
+            WriterConfig {
+                segment_id: "seg_a".into(),
+                tenant_id: "tenant-a".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let seg_b_path = dir.join("seg_b.seg");
+        let meta_b = SegmentWriter::write_to_file(
+            &seg_b_path,
+            tenant_b_recs,
+            WriterConfig {
+                segment_id: "seg_b".into(),
+                tenant_id: "tenant-b".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        coord
+            .commit_segment(
+                ManifestSegmentEntry::from_meta(&meta_a, "seg_a.seg".to_string(), TIER_L0),
+                None,
+            )
+            .unwrap();
+        coord
+            .commit_segment(
+                ManifestSegmentEntry::from_meta(&meta_b, "seg_b.seg".to_string(), TIER_L0),
+                None,
+            )
+            .unwrap();
+
+        let mut tenant_entries = HashMap::new();
+        tenant_entries.insert(
+            (
+                "tenant-a".to_string(),
+                PrevalenceEntityKind::Domain,
+                "seven-hosts.example.org".to_string(),
+            ),
+            PrevalenceRecord {
+                host_count: 7,
+                is_exact: true,
+                first_seen_ms: h0_ms,
+                last_seen_ms: h2_ms,
+                event_count: 20,
+            },
+        );
+        tenant_entries.insert(
+            (
+                "tenant-a".to_string(),
+                PrevalenceEntityKind::DestIp,
+                "198.51.100.42".to_string(),
+            ),
+            PrevalenceRecord {
+                host_count: 7,
+                is_exact: true,
+                first_seen_ms: h0_ms,
+                last_seen_ms: h2_ms,
+                event_count: 20,
+            },
+        );
+        save_prevalence_snapshot(
+            &dir,
+            &PrevalenceSnapshot {
+                snapshot_sha256: "e2e-parity-sha".to_string(),
+                revision: "rev-1".to_string(),
+                built_at_ms: h2_ms,
+                window_days: 30,
+                entries: HashMap::new(),
+                tenant_entries,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        coord
+            .commit_prevalence_file("prevalence.snap".to_string())
+            .unwrap();
+
+        let backend = Arc::new(NanoOcsfBackend::open(&dir).unwrap());
+        let scope = ScopeSet::unrestricted();
+        let range = TimeRangeInput::new(h0 - Duration::minutes(5), h0 + Duration::hours(4));
+
+        // 1. Live `set_prevalence_settings` updates Gear-1 rarity_threshold + tracking toggles!
+        backend.set_prevalence_settings(3, true, true, true);
+        let q_prev = |q: &str| SearchRequest {
+            query: q.to_string(),
+            time_range: range.clone(),
+            limit: Some(100),
+            offset: Some(0),
+            include_sql: Some(false),
+            skip_histogram: true,
+            skip_field_stats: true,
+            use_cache: false,
+            table_view: false,
+            request_id: None,
+            async_mode: false,
+            priority: None,
+            dataset: Some("logs".into()),
+        };
+
+        let r3 = backend
+            .execute_search_for_tenant(
+                &q_prev(r#"device.hostname="host-a1" | prevalence query.hostname | table device.hostname, prevalence_host_count, is_rare, prevalence_rarity"#),
+                &scope,
+                Some("tenant-a"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r3.results.len(), 1, "segments={} r3.results = {:?}", backend.store().snapshot().segments.len(), r3.results);
+        assert_eq!(r3.results[0]["is_rare"], serde_json::json!(false));
+        assert_eq!(r3.results[0]["prevalence_rarity"], serde_json::json!("uncommon"));
+
+        backend.set_prevalence_settings(10, true, true, true);
+        let r10 = backend
+            .execute_search_for_tenant(
+                &q_prev(r#"device.hostname="host-a1" | prevalence query.hostname | table prevalence_host_count, is_rare, prevalence_rarity"#),
+                &scope,
+                Some("tenant-a"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r10.results[0]["is_rare"], serde_json::json!(true));
+        assert_eq!(r10.results[0]["prevalence_rarity"], serde_json::json!("rare"));
+
+        backend.set_prevalence_settings(10, true, false, true);
+        let r_dom_off = backend
+            .execute_search_for_tenant(
+                &q_prev(r#"device.hostname="host-a1" | prevalence query.hostname | table prevalence_host_count, is_rare, prevalence_rarity"#),
+                &scope,
+                Some("tenant-a"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_dom_off.results[0]["prevalence_host_count"], serde_json::json!(0));
+        assert_eq!(r_dom_off.results[0]["is_rare"], serde_json::json!(false));
+        let r_ip_still_on = backend
+            .execute_search_for_tenant(
+                &q_prev(r#"device.hostname="host-a1" | prevalence dst_endpoint.ip | table prevalence_host_count, is_rare, prevalence_rarity"#),
+                &scope,
+                Some("tenant-a"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_ip_still_on.results[0]["prevalence_host_count"], serde_json::json!(7));
+        assert_eq!(r_ip_still_on.results[0]["is_rare"], serde_json::json!(true));
+
+        // 2. Per-source wire bytes are strictly tenant-scoped (tenant-a = 1280, never includes tenant-b's 9999!).
+        let bytes_a = backend.per_source_wire_bytes_for_window(
+            "tenant-a",
+            range.start.timestamp_millis(),
+            range.end.timestamp_millis(),
+            &scope,
+        );
+        assert_eq!(bytes_a.get("okta"), Some(&1_280));
+        let bytes_empty = backend.per_source_wire_bytes_for_window(
+            "tenant-empty",
+            range.start.timestamp_millis(),
+            range.end.timestamp_millis(),
+            &scope,
+        );
+        assert!(bytes_empty.is_empty());
+
+        // 3. Evidence Pack hourly gap `timechart` query executes cleanly on live segments
+        //    and returns long-format rows with `source_type`, `events`, and parseable bucket ts!
+        let tc = backend
+            .execute_search_for_tenant(
+                &q_prev(r#"* | timechart span=1h count as events by source_type"#),
+                &scope,
+                Some("tenant-a"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            tc.results.len(),
+            2,
+            "must return 2 non-empty hourly buckets (h0 and h0+2h), got: {:?}",
+            tc.results
+        );
+        let mut bucket_hours: Vec<i64> = Vec::new();
+        for row in &tc.results {
+            assert_eq!(row["source_type"], serde_json::json!("okta"), "row={row}");
+            assert_eq!(row["events"], serde_json::json!(1), "row={row}");
+            let bucket_ms = row
+                .get("_time_bucket_ms")
+                .and_then(|v| v.as_i64())
+                .or_else(|| {
+                    row.get("time_bucket")
+                        .or_else(|| row.get("_time"))
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                        .map(|dt| dt.timestamp_millis())
+                })
+                .expect("timechart row must include _time_bucket_ms / time_bucket / _time");
+            bucket_hours.push(bucket_ms);
+        }
+        bucket_hours.sort();
+        assert_eq!(bucket_hours, vec![h0_ms, h2_ms]);
+
+        // 4. Evidence Pack ingest lag + clock-ahead query executes cleanly on live segments!
+        let lag = backend
+            .execute_search_for_tenant(
+                &q_prev(r#"* | where ingest_time_ms > 0 AND event_time_ms > 0 | eval lag_ms = ingest_time_ms - event_time_ms | stats p99(lag_ms) as p99_lag_ms, max(lag_ms) as max_lag_ms, min(lag_ms) as min_lag_ms by source_type"#),
+                &scope,
+                Some("tenant-a"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(lag.results.len(), 1);
+        assert_eq!(lag.results[0]["source_type"], serde_json::json!("okta"));
+        assert_eq!(lag.results[0]["max_lag_ms"].as_f64(), Some(3_000.0));
+        assert_eq!(lag.results[0]["min_lag_ms"].as_f64(), Some(-15_000.0));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

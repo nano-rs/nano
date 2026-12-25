@@ -86,7 +86,6 @@ vi.mock('@/components/search', () => ({
   FieldsPanel: () => null,
   SavedQueriesPalette: () => null,
   SearchJobsModal: () => null,
-  PrevalenceSlider: () => null,
   DatasetSelector: () => null,
   // The editor: "Run" types a query and runs it like Enter does.
   SearchQueryInput: ({ onQueryChange, onSearch }: { onQueryChange: (q: string) => void; onSearch: (...a: unknown[]) => void }) => (

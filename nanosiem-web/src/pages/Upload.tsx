@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { useEffect } from 'react';
+import { useDocumentTitle } from '@/hooks/useDocumentTitle';
 import { useNavigate } from 'react-router-dom';
 
 /**
@@ -10,6 +11,7 @@ import { useNavigate } from 'react-router-dom';
  * This redirect preserves any existing bookmarks.
  */
 export default function Upload() {
+  useDocumentTitle('Upload Logs');
   const navigate = useNavigate();
 
   useEffect(() => {

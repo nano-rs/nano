@@ -136,6 +136,7 @@ pub fn fallback_report(metrics: &CollectedMetrics) -> AnalysisResult {
             let mut recs =
                 insert_integrity_recommendations(&metrics.ingestion.insert_integrity);
             recs.extend(lowercase_invariant_recommendations(&metrics.parsing));
+            recs.extend(enrichment_never_synced_recommendations(&metrics.enrichment));
             recs.extend(coverage_gap_recommendations(&metrics.detection));
             recs.extend(failing_rule_recommendations(&metrics.detection));
             recs
@@ -1520,10 +1521,74 @@ fn score_parsing(m: &ParsingMetrics) -> i32 {
     (avg_coverage.round() as i32 - ext_penalty - invariant_penalty).clamp(0, 100)
 }
 
+/// True when GeoIP/ASN fill is near zero (< 5%) and every configured GeoIP/ASN
+/// enrichment provider is disabled or has never synced (`never_synced`).
+/// Fresh/unconfigured installs should land in the neutral attention band (60)
+/// with an informative note rather than screaming "Enrichment is down" (score 0).
+fn enrichment_geo_asn_never_synced(m: &EnrichmentMetrics) -> bool {
+    if m.geoip_fill_pct >= 5.0 || m.asn_fill_pct >= 5.0 {
+        return false;
+    }
+    let geo_asn_providers: Vec<&EnrichmentProviderStatus> = m
+        .providers
+        .iter()
+        .filter(|p| {
+            matches!(
+                p.enrichment_type.trim().to_ascii_lowercase().as_str(),
+                "geo" | "geoip" | "asn"
+            )
+        })
+        .collect();
+    !geo_asn_providers.is_empty()
+        && geo_asn_providers.iter().all(|p| {
+            !p.enabled
+                || p.last_run_status
+                    .as_deref()
+                    .is_some_and(|s| s.trim().eq_ignore_ascii_case("never_synced"))
+        })
+}
+
+/// Informative note when GeoIP / ASN enrichment providers have never synced on
+/// a fresh or unconfigured deployment (no outage, no data loss).
+pub fn enrichment_never_synced_recommendations(m: &EnrichmentMetrics) -> Vec<Recommendation> {
+    if enrichment_has_no_data(m) || !enrichment_geo_asn_never_synced(m) {
+        return vec![];
+    }
+    let names: Vec<String> = m
+        .providers
+        .iter()
+        .filter(|p| {
+            matches!(
+                p.enrichment_type.trim().to_ascii_lowercase().as_str(),
+                "geo" | "geoip" | "asn"
+            )
+        })
+        .map(|p| format!("{} ({})", p.name, p.enrichment_type))
+        .collect();
+    vec![Recommendation {
+        title: "GeoIP / ASN enrichment feed has never synced".to_string(),
+        description: format!(
+            "GeoIP ({:.0}%) and ASN ({:.0}%) fill are currently low because the configured \
+             GeoIP/ASN provider(s) ({}) have never synced or are disabled rather than failing. \
+             Configure and sync a GeoIP/ASN feed under Settings → Enrichments when you are ready \
+             to populate network geography and ASN context.",
+            m.geoip_fill_pct,
+            m.asn_fill_pct,
+            names.join(", "),
+        ),
+        priority: "low".to_string(),
+    }]
+}
+
 fn score_enrichment(m: &EnrichmentMetrics) -> i32 {
     if enrichment_has_no_data(m) {
         // No events yet — don't penalize an empty deployment.
         return 50;
+    }
+    if enrichment_geo_asn_never_synced(m) {
+        // Neutral attention band instead of 0 ("Enrichment is down") when every
+        // GeoIP/ASN provider is disabled or has never synced.
+        return 60;
     }
     // Score on GeoIP + ASN, the universally-applicable network enrichments,
     // now measured over geo-eligible rows (NAN-1178). Identity enrichment and
@@ -2751,5 +2816,67 @@ pub(crate) mod tests {
         );
         with_failing_since.failing_since = Some(chrono::Utc::now());
         assert!(!is_partial_cap_only(&with_failing_since));
+    }
+
+    #[test]
+    fn enrichment_never_synced_providers_score_attention_not_down() {
+        let mut metrics = base_zero_metrics_fixture();
+        metrics.ingestion.total_events_24h = 5_000;
+        metrics.enrichment.total_events_24h = 5_000;
+        metrics.enrichment.geoip_fill_pct = 0.0;
+        metrics.enrichment.asn_fill_pct = 0.0;
+        metrics.enrichment.providers = vec![
+            EnrichmentProviderStatus {
+                name: "IPinfo Lite".to_string(),
+                enrichment_type: "geo".to_string(),
+                enabled: true,
+                last_run_status: Some("never_synced".to_string()),
+            },
+            EnrichmentProviderStatus {
+                name: "IPinfo ASN".to_string(),
+                enrichment_type: "asn".to_string(),
+                enabled: false,
+                last_run_status: Some("failed".to_string()),
+            },
+            // Non-geo/asn provider (e.g. IOC feed) does not interfere with geo/asn check.
+            EnrichmentProviderStatus {
+                name: "ThreatFox".to_string(),
+                enrichment_type: "ioc".to_string(),
+                enabled: true,
+                last_run_status: Some("success".to_string()),
+            },
+        ];
+
+        assert_eq!(score_enrichment(&metrics.enrichment), 60);
+        let report = fallback_report(&metrics);
+        assert_eq!(report.enrichment_score, 60);
+        let rec = report
+            .recommendations
+            .iter()
+            .find(|r| r.title.contains("GeoIP / ASN enrichment feed has never synced"))
+            .expect("expected informative never_synced recommendation");
+        assert_eq!(rec.priority, "low");
+        assert!(rec.description.contains("IPinfo Lite"));
+    }
+
+    #[test]
+    fn enrichment_synced_or_failing_geo_provider_at_zero_still_scores_zero() {
+        let mut metrics = base_zero_metrics_fixture();
+        metrics.ingestion.total_events_24h = 5_000;
+        metrics.enrichment.total_events_24h = 5_000;
+        metrics.enrichment.geoip_fill_pct = 0.0;
+        metrics.enrichment.asn_fill_pct = 0.0;
+        metrics.enrichment.providers = vec![EnrichmentProviderStatus {
+            name: "IPinfo Lite".to_string(),
+            enrichment_type: "geo".to_string(),
+            enabled: true,
+            last_run_status: Some("success".to_string()),
+        }];
+        assert_eq!(score_enrichment(&metrics.enrichment), 0);
+        assert!(enrichment_never_synced_recommendations(&metrics.enrichment).is_empty());
+
+        metrics.enrichment.providers[0].last_run_status = Some("error".to_string());
+        assert_eq!(score_enrichment(&metrics.enrichment), 0);
+        assert!(enrichment_never_synced_recommendations(&metrics.enrichment).is_empty());
     }
 }

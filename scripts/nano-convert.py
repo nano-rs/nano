@@ -755,9 +755,11 @@ class System:
                 lines.append(f"HTTPS_PROXY={proxy}")
             env_file = scratch / "license.env"
             atomic_write(env_file, ("\n".join(lines) + "\n").encode())
+            probe_env = dict(os.environ)
+            probe_env["NANO_CONVERT_EDITION"] = "enterprise"
             result = self.runner.run(
                 ["bash", str(helper), "--env-file", str(env_file), "--docker-config", str(config), "--even-if-local"],
-                input_text=image_ref + "\n", timeout=180, check=False,
+                input_text=image_ref + "\n", timeout=180, check=False, env=probe_env,
             )
         finally:
             shutil.rmtree(scratch, ignore_errors=True)
@@ -775,12 +777,23 @@ class System:
         outcome = (result.stdout or "").strip().splitlines()
         return outcome[-1] if outcome else "unchanged"
 
+    def _compose_quiet_env(self, base_env: dict[str, str] | None = None) -> dict[str, str]:
+        """Set NO_PROXY="" when unset in both host env and .env so Docker Compose v2
+        does not spam 'The "NO_PROXY" variable is not set' warnings on
+        `${NO_PROXY:+,${NO_PROXY}}` (compose-go issue #12637). Never sets HTTP_PROXY
+        or HTTPS_PROXY: an empty proxy URL breaks some HTTP clients and those keys
+        must stay absent inside containers when unconfigured."""
+        env = dict(os.environ if base_env is None else base_env)
+        if "NO_PROXY" not in env and "no_proxy" not in env and "NO_PROXY" not in self.env():
+            env["NO_PROXY"] = ""
+        return env
+
     # -- actions --------------------------------------------------------
     def run_backup(self, key_file: pathlib.Path, output: pathlib.Path) -> None:
         self.runner.run(
             [str(self.script_dir / "nano"), "backup", "--key-file", str(key_file), "--output", str(output),
              "--install-dir", str(self.install_dir)],
-            timeout=6 * 3600, capture=False,
+            timeout=6 * 3600, capture=False, env=self._compose_quiet_env(),
         )
 
     def extract_package(self, package: pathlib.Path) -> None:
@@ -817,6 +830,7 @@ class System:
                            "LICENSE_URL", "LICENSE_TOKEN", "DEPLOYMENT_TOKEN", "NANO_DEPLOYMENT_ID",
                            "NANO_LICENSE_MODE", "NANO_LICENSE_FILE", "NANO_INSTALLER_SCRIPT_PATH"}
         }
+        environment = self._compose_quiet_env(environment)
         environment.update({"NANO_INSTALL_DIR": str(self.install_dir), "NANO_SKIP_GIT_UPDATE": "1"})
         environment.update(extra_env)
         # A new session has no controlling terminal: install.sh runs unattended
@@ -882,7 +896,7 @@ class System:
         self.runner.run(
             [str(self.install_dir / "scripts" / "nano"), "restore", "--key-file", str(key_file),
              "--from", str(bundle), "--force", "--install-dir", str(self.install_dir)],
-            timeout=6 * 3600, capture=False,
+            timeout=6 * 3600, capture=False, env=self._compose_quiet_env(),
         )
 
     def ch_forget_enterprise_migrations(self) -> None:

@@ -1,0 +1,35 @@
+slug: snowflake_schema_fanout
+name: Snowflake schema fan-out
+description: Detects Snowflake users or service roles querying an anomalous number of distinct database schemas within a short window.
+family: cloud_iam
+mode: cardinality
+privileged: false
+default_enabled: false
+default_shadow: false
+spec:
+  match:
+    class_uids: [6005, 6003]
+    source_types: [snowflake, snowflake_audit]
+    where:
+      - field: api.operation
+        op: in
+        values: [SELECT, COPY, UNLOAD, GET, DESCRIBE]
+  subject:
+    fields:
+      - actor.user.name
+      - actor.user.uid
+    kind: user
+    normalizer: lower
+  object:
+    fields:
+      - database.name|unmapped.database_name
+      - unmapped.schema_name|resources.name
+    join: "."
+    normalizer: lower
+  thresholds:
+    min_active_days: 3
+    surprise_floor_bits: 6.5
+    fanout_threshold: 8
+    fleet_common_damping: true
+  limits:
+    max_edges_per_tenant: 25000

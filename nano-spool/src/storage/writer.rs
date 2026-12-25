@@ -1462,6 +1462,77 @@ impl SegmentWriter {
         Ok((bytes, meta))
     }
 
+    /// Encode records into an immutable `OCSF-Seg` byte buffer while capturing BOTH a
+    /// `SegmentPrevalenceSidecar` AND a compact `SegmentBehaviorDelta` (`OCSFBHD1`) in ONE SINGLE
+    /// PASS over each record's JSON map (zero second JSON tree walk!).
+    pub fn write_to_vec_with_sidecars(
+        records: Vec<OcsfRecord>,
+        cfg: WriterConfig,
+        behavior_budget: nano_budget::BehaviorLedgerBudget,
+        erasure_generation: u64,
+    ) -> Result<(
+        Vec<u8>,
+        SegmentMeta,
+        SegmentPrevalenceSidecar,
+        crate::storage::behavior_ledger::SegmentBehaviorDelta,
+    )> {
+        Self::write_to_vec_with_sidecars_and_defs(
+            records,
+            cfg,
+            behavior_budget,
+            erasure_generation,
+            None,
+        )
+    }
+
+    /// Encode records into an immutable `OCSF-Seg` byte buffer while capturing BOTH a
+    /// `SegmentPrevalenceSidecar` AND a compact `SegmentBehaviorDelta` (`OCSFBHD1` + `BHD1EXT1`)
+    /// honoring compiled dynamic baseline definitions & built-in relation toggles in ONE SINGLE PASS.
+    pub fn write_to_vec_with_sidecars_and_defs(
+        records: Vec<OcsfRecord>,
+        cfg: WriterConfig,
+        behavior_budget: nano_budget::BehaviorLedgerBudget,
+        erasure_generation: u64,
+        baseline_defs: Option<std::sync::Arc<crate::storage::behavior_definitions::CompiledBaselineDefinitions>>,
+    ) -> Result<(
+        Vec<u8>,
+        SegmentMeta,
+        SegmentPrevalenceSidecar,
+        crate::storage::behavior_ledger::SegmentBehaviorDelta,
+    )> {
+        if records.is_empty() {
+            return Err(StorageError::EmptySegment);
+        }
+        let format_version = validate_writer_format_version(cfg.format_version)?;
+        let est_cap = records
+            .iter()
+            .map(|r| r.wire_bytes)
+            .sum::<usize>()
+            .saturating_div(10)
+            .max(65_536);
+        let out = Vec::with_capacity(est_cap);
+        let seg_id = cfg.segment_id.clone();
+        let tenant_id = cfg.tenant_id.clone();
+        let (bytes, meta, sidecar, behavior_delta, _full_sha) =
+            Self::write_to_sink_with_version_and_behavior(
+                out,
+                records,
+                cfg,
+                true,
+                Some((behavior_budget, erasure_generation, baseline_defs)),
+                format_version,
+            )?;
+        let delta = behavior_delta.unwrap_or_else(|| {
+            crate::storage::behavior_ledger::BehaviorDeltaAccumulator::new(
+                tenant_id,
+                behavior_budget,
+                erasure_generation,
+            )
+            .finish(seg_id)
+        });
+        Ok((bytes, meta, sidecar.unwrap_or_default(), delta))
+    }
+
     /// Encode records into an immutable `OCSF-Seg` byte buffer while capturing a deduplicated
     /// `SegmentPrevalenceSidecar` (`(kind, normalized_lowercase_value, xxh3_64(device.hostname))`)
     /// for free during segment write (zero ingest hot-path blocking!).
@@ -1555,11 +1626,40 @@ impl SegmentWriter {
 
     fn write_to_sink_with_version<W: Write>(
         writer: W,
-        mut records: Vec<OcsfRecord>,
+        records: Vec<OcsfRecord>,
         cfg: WriterConfig,
         collect_sidecar: bool,
         format_version: u32,
     ) -> Result<(W, SegmentMeta, Option<SegmentPrevalenceSidecar>, [u8; 32])> {
+        let (w, meta, sidecar, _beh, sha) = Self::write_to_sink_with_version_and_behavior(
+            writer,
+            records,
+            cfg,
+            collect_sidecar,
+            None,
+            format_version,
+        )?;
+        Ok((w, meta, sidecar, sha))
+    }
+
+    fn write_to_sink_with_version_and_behavior<W: Write>(
+        writer: W,
+        mut records: Vec<OcsfRecord>,
+        cfg: WriterConfig,
+        collect_sidecar: bool,
+        collect_behavior: Option<(
+            nano_budget::BehaviorLedgerBudget,
+            u64,
+            Option<std::sync::Arc<crate::storage::behavior_definitions::CompiledBaselineDefinitions>>,
+        )>,
+        format_version: u32,
+    ) -> Result<(
+        W,
+        SegmentMeta,
+        Option<SegmentPrevalenceSidecar>,
+        Option<crate::storage::behavior_ledger::SegmentBehaviorDelta>,
+        [u8; 32],
+    )> {
         if records.is_empty() {
             return Err(StorageError::EmptySegment);
         }
@@ -1591,7 +1691,22 @@ impl SegmentWriter {
             }
         }
 
-        let mut acc = SegmentAccum::new(collect_sidecar, row_count);
+        let mut acc = SegmentAccum::new_with_behavior(
+            collect_sidecar,
+            row_count,
+            collect_behavior.map(|(budget, gen, defs)| {
+                let b = crate::storage::behavior_ledger::BehaviorDeltaAccumulator::new(
+                    cfg.tenant_id.clone(),
+                    budget,
+                    gen,
+                );
+                if let Some(d) = defs {
+                    b.with_baseline_definitions(d)
+                } else {
+                    b
+                }
+            }),
+        );
         let mut row_wire_bytes: Vec<usize> = Vec::with_capacity(row_count);
         for rec in &records {
             row_wire_bytes.push(acc.observe(rec));
@@ -1951,7 +2066,7 @@ impl StreamingSegmentWriter {
         let acc = self.acc.take().expect("accumulator present");
         let need_per_stripe_id_filter =
             state.stripes.len() > 1 && acc.source_type_ranges.len() > 1;
-        let (writer, meta, sidecar, sha) = finish_segment(
+        let (writer, meta, sidecar, _beh, sha) = finish_segment(
             state,
             acc,
             &self.cfg,
@@ -2059,10 +2174,19 @@ struct SegmentAccum {
     all_id_hashes: Vec<u64>,
     collect_sidecar: bool,
     prevalence_map: HashMap<(PrevalenceEntityKind, String, u64), (i64, u32)>,
+    behavior_acc: Option<crate::storage::behavior_ledger::BehaviorDeltaAccumulator>,
 }
 
 impl SegmentAccum {
     fn new(collect_sidecar: bool, row_hint: usize) -> Self {
+        Self::new_with_behavior(collect_sidecar, row_hint, None)
+    }
+
+    fn new_with_behavior(
+        collect_sidecar: bool,
+        row_hint: usize,
+        behavior_acc: Option<crate::storage::behavior_ledger::BehaviorDeltaAccumulator>,
+    ) -> Self {
         Self {
             row_count: 0,
             min_ts: i64::MAX,
@@ -2081,6 +2205,7 @@ impl SegmentAccum {
             } else {
                 HashMap::new()
             },
+            behavior_acc,
         }
     }
 
@@ -2117,8 +2242,12 @@ impl SegmentAccum {
         self.all_id_hashes
             .push(xxh3_64_with_seed(&rec.id, SEED_ID_FILTER));
 
-        if self.collect_sidecar {
-            collect_record_prevalence_observations(rec, &mut self.prevalence_map);
+        if self.collect_sidecar || self.behavior_acc.is_some() {
+            collect_record_prevalence_and_behavior_observations(
+                rec,
+                self.collect_sidecar.then_some(&mut self.prevalence_map),
+                self.behavior_acc.as_mut(),
+            );
         }
 
         match self.source_type_ranges.last_mut() {
@@ -3535,7 +3664,13 @@ fn finish_segment<W: Write>(
     ocsf_version: OcsfVersion,
     shredded_unmapped_set: &HashSet<String>,
     need_per_stripe_id_filter: bool,
-) -> Result<(W, SegmentMeta, Option<SegmentPrevalenceSidecar>, [u8; 32])> {
+) -> Result<(
+    W,
+    SegmentMeta,
+    Option<SegmentPrevalenceSidecar>,
+    Option<crate::storage::behavior_ledger::SegmentBehaviorDelta>,
+    [u8; 32],
+)> {
     let StripeWriteState {
         mut sink,
         sec_id_col,
@@ -3563,6 +3698,7 @@ fn finish_segment<W: Write>(
         all_id_hashes,
         collect_sidecar,
         prevalence_map,
+        behavior_acc,
     } = acc;
     let stripe_count = stripes.len();
     let mut sec_filters: u64 = 0;
@@ -3794,17 +3930,24 @@ fn finish_segment<W: Write>(
         None
     };
 
+    let behavior_delta = behavior_acc.map(|b| b.finish(cfg.segment_id.clone()));
     let (writer, full_file_sha256) = sink.finish()?;
-    Ok((writer, meta, sidecar, full_file_sha256))
+    Ok((writer, meta, sidecar, behavior_delta, full_file_sha256))
 }
 
-/// OCSF `class_uid` of Detection Finding records, which never feed prevalence observations.
+/// OCSF `class_uid` of Detection Finding records, which never feed prevalence or behavior baselines.
 pub const PREVALENCE_EXCLUDED_FINDING_CLASS_UID: u32 = 2004;
 
-/// True when records of `class_uid` must never contribute prevalence observations.
+/// OCSF `class_uid` of materialized Behavioral Deviation records (`dataset="deviations"`), which
+/// never feed prevalence or behavior baselines (prevents self-reinforcing baseline feedback!).
+pub const PREVALENCE_EXCLUDED_DEVIATION_CLASS_UID: u32 =
+    crate::storage::behavior_ledger::DEVIATION_CLASS_UID;
+
+/// True when records of `class_uid` must never contribute prevalence or behavioral observations.
 #[inline]
 pub fn is_prevalence_excluded_class(class_uid: u32) -> bool {
     class_uid == PREVALENCE_EXCLUDED_FINDING_CLASS_UID
+        || class_uid == PREVALENCE_EXCLUDED_DEVIATION_CLASS_UID
 }
 
 const SRC_IP_OBSERVER_PATHS: [&[&str]; 7] = [
@@ -3907,24 +4050,39 @@ fn resolve_src_ip_observer_hash(
     None
 }
 
-/// Extract deduplicated `(kind, normalized_lowercase_value, host_hash)` observations from one OCSF
-/// record during segment write for all 8 `PrevalenceEntityKind` variants (`FileHash`, `Domain`,
-/// `RegisteredDomain`, `DestIp`, `SrcIp`, `WebSrcIp`, `ProcessName`, and `ParentChildProcess`),
-/// deliberately excluding unbounded-cardinality `process.cmd_line` and `http_request.url.path`.
-/// Shared with the multi-VM catalog compaction / cold-tier sidecar builder so both paths apply
-/// identical rules (including the `class_uid = 2004` exclusion and independent `SrcIp`/`WebSrcIp`
-/// observer attribution).
+/// Extract deduplicated prevalence observations AND (optionally) segment-local behavioral delta
+/// observations (`OCSFBHD1`) in ONE SINGLE PASS over `rec.payload.as_object()` (zero second JSON
+/// tree walk!).
 pub(crate) fn collect_record_prevalence_observations(
     rec: &OcsfRecord,
     out: &mut HashMap<(PrevalenceEntityKind, String, u64), (i64, u32)>,
 ) {
-    // rc.12: Detection Findings (`class_uid=2004`) echo the matched event's entities; folding them
-    // would re-count those entities once per finding (a noisy rule makes them look "common") and
-    // suppress rarity/prevalence rules. Prevalence observes raw telemetry ONLY.
+    collect_record_prevalence_and_behavior_observations(rec, Some(out), None);
+}
+
+/// Unified single-pass extractor feeding both `SegmentPrevalenceSidecar` and
+/// `SegmentBehaviorDelta` (`OCSFBHD1`) from one `rec.payload.as_object()` lookup.
+/// Both pipelines unconditionally exclude `class_uid = 2004` (Detection Findings) and
+/// `class_uid = 2099` (Behavioral Deviations).
+pub(crate) fn collect_record_prevalence_and_behavior_observations(
+    rec: &OcsfRecord,
+    prevalence_out: Option<&mut HashMap<(PrevalenceEntityKind, String, u64), (i64, u32)>>,
+    behavior_out: Option<&mut crate::storage::behavior_ledger::BehaviorDeltaAccumulator>,
+) {
+    // Detection Findings (`class_uid=2004`) and Behavioral Deviations (`class_uid=2099`) echo
+    // matched entities; folding them would self-poison prevalence & baseline ledgers.
     if is_prevalence_excluded_class(rec.class_uid) {
         return;
     }
     let Some(root) = rec.payload.as_object() else {
+        return;
+    };
+
+    if let Some(beh) = behavior_out {
+        beh.observe_record_root(rec, root);
+    }
+
+    let Some(out) = prevalence_out else {
         return;
     };
 
@@ -8904,7 +9062,31 @@ mod tests {
             }
         };
         assert!(is_prevalence_excluded_class(2004));
+        assert!(is_prevalence_excluded_class(PREVALENCE_EXCLUDED_DEVIATION_CLASS_UID));
         assert!(!is_prevalence_excluded_class(4003));
+
+        // Behavioral deviations (`class_uid=2099`) must produce 0 prevalence AND 0 behavior delta observations!
+        let dev_recs: Vec<OcsfRecord> = (0..4)
+            .map(|i| mk(i, PREVALENCE_EXCLUDED_DEVIATION_CLASS_UID))
+            .collect();
+        let (_, _, dev_prev, dev_beh) = SegmentWriter::write_to_vec_with_sidecars(
+            dev_recs,
+            WriterConfig {
+                segment_id: "seg-2099-excluded".into(),
+                ..WriterConfig::default()
+            },
+            crate::sizing::resolved_behavior_ledger_budget(),
+            0,
+        )
+        .unwrap();
+        assert!(
+            dev_prev.observations.is_empty(),
+            "class_uid=2099 deviations must produce 0 prevalence observations"
+        );
+        assert!(
+            dev_beh.is_empty(),
+            "class_uid=2099 deviations must produce 0 behavior delta observations"
+        );
 
         let findings: Vec<OcsfRecord> = (0..8).map(|i| mk(i, 2004)).collect();
         let (_, _, sidecar) = SegmentWriter::write_to_vec_with_prevalence_sidecar(

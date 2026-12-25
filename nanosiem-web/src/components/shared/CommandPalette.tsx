@@ -221,10 +221,10 @@ export function CommandPalette() {
       group: 'navigation',
     },
     {
-      id: 'prevalence',
-      label: 'Go to Prevalence',
+      id: 'baselines',
+      label: 'Go to Baselines',
       icon: Network,
-      action: () => navigate('/prevalence'),
+      action: () => navigate('/baselines'),
       permission: 'prevalence:view',
       group: 'navigation',
     },

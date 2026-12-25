@@ -460,7 +460,7 @@ PALETTE_COMMANDS: dict[str, tuple[str | None, str | None]] = {
     "Go to AI Tuning": (r"/rules/tuning$", "aiTuning"),
     "Go to Hunts": (r"/hunts$", "hunts"),
     "Go to Notebooks": (r"/notebooks$", "notebooks"),
-    "Go to Prevalence": (r"/prevalence", None),
+    "Go to Baselines": (r"/baselines", None),
     "Go to Risk Scoring": (r"/risk", "risk"),
     "Go to SIEM Health": (r"/platform/health", None),
     "Go to Marketplace": (r"/marketplace", None),

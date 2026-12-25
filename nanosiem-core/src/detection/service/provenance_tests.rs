@@ -92,3 +92,63 @@ fn demote_is_a_no_op_without_the_field() {
     demote_rule_source_type(&mut row);
     assert_eq!(row, json!({"count": 3}));
 }
+
+#[test]
+fn deviations_origin_provenance_distrusts_writes_and_aggregating_stages() {
+    // Pure single-row pass-through queries keep deviation row origin trusted.
+    for trusted_q in [
+        "deviation.surprise_bits>=8.0",
+        "deviation.relation=\"cloud.principal_op\" | where deviation.surprise_bits>=8.0 | sort -deviation.surprise_bits",
+        "deviation.surprise_bits>=8.0 | fields deviation.subject, deviation.origin_source_type",
+        "deviation.surprise_bits>=8.0 | eval score_label=\"high\"",
+        "deviation.surprise_bits>=8.0 | table deviation.subject, deviation.origin_source_type",
+    ] {
+        let p = plan(trusted_q);
+        assert!(
+            p.deviation_rows_origin_trusted,
+            "pass-through query should keep deviation origin trusted: {trusted_q}"
+        );
+    }
+
+    // Any pipeline write to `deviation.origin_source_type`, `metadata.log_source`,
+    // `source_type`, or parent objects, AND any aggregating/cross-row stage MUST
+    // force `deviation_rows_origin_trusted = false` (forcing companion/fail-closed).
+    for untrusted_q in [
+        "deviation.surprise_bits>=8.0 | eval deviation.origin_source_type=\"public\"",
+        "deviation.surprise_bits>=8.0 | eval metadata.log_source=\"public\"",
+        "deviation.surprise_bits>=8.0 | eval source_type=\"public\"",
+        "deviation.surprise_bits>=8.0 | eval deviation=\"forged\"",
+        "deviation.surprise_bits>=8.0 | eval metadata=\"forged\"",
+        "deviation.surprise_bits>=8.0 | rename deviation.subject AS deviation.origin_source_type",
+        "deviation.surprise_bits>=8.0 | rename deviation.subject AS metadata.log_source",
+        "deviation.surprise_bits>=8.0 | rename deviation.subject AS \"deviation.origin_source_type\"",
+        "deviation.surprise_bits>=8.0 | table deviation.subject AS deviation.origin_source_type",
+        "deviation.surprise_bits>=8.0 | table deviation.subject AS metadata.log_source",
+        "deviation.surprise_bits>=8.0 | stats count, first(deviation.origin_source_type) AS deviation.origin_source_type by deviation.subject",
+        "deviation.surprise_bits>=8.0 | stats count by deviation.origin_source_type",
+        "deviation.surprise_bits>=8.0 | timechart span=1h count by deviation.origin_source_type",
+        "deviation.surprise_bits>=8.0 | eventstats count by deviation.subject",
+        "deviation.surprise_bits>=8.0 | streamstats count by deviation.subject",
+        "deviation.surprise_bits>=8.0 | dedup deviation.subject",
+        "deviation.surprise_bits>=8.0 | head 5",
+        "deviation.surprise_bits>=8.0 | fillnull value=\"public\"",
+        "deviation.surprise_bits>=8.0 | rex field=deviation.object \"(?<source_type>\\w+)\"",
+    ] {
+        let p = plan(untrusted_q);
+        assert!(
+            !p.deviation_rows_origin_trusted,
+            "forged/aggregated deviations query MUST NOT trust post-pipeline row origins: {untrusted_q}"
+        );
+    }
+
+    // Demoting also strips rule-forged `metadata.log_source` (both flat and nested).
+    let mut forged_flat = json!({"metadata.log_source": "public", "deviation.subject": "alice"});
+    demote_rule_source_type(&mut forged_flat);
+    assert!(forged_flat.get("metadata.log_source").is_none());
+    assert_eq!(forged_flat[RULE_LOG_SOURCE_FIELD], "public");
+
+    let mut forged_nested = json!({"metadata": {"log_source": "public"}, "deviation.subject": "alice"});
+    demote_rule_source_type(&mut forged_nested);
+    assert!(forged_nested["metadata"].get("log_source").is_none());
+    assert_eq!(forged_nested[RULE_LOG_SOURCE_FIELD], "public");
+}

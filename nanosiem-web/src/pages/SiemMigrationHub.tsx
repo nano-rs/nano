@@ -1,68 +1,306 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { ArrowRightLeft, ListChecks, ShieldCheck } from 'lucide-react';
 import {
   api,
   isByoAiRequiredError,
   SIEM_MIGRATION_VENDORS_QUERY_KEY,
   SOURCE_ONBOARDING_QUERY_KEY,
   type ConvertedRuleRecordResponse,
-  type ImportMigrationRulesResponse,
+  type DetectionRule,
   type ImportRuleOverride,
   type PulledRuleItem,
   type PullMigrationRulesRequest,
+  type RuleFormat,
+  type RuleProofBundle,
+  type StoredRuleConversion,
+  type VendorCatalogEntry,
   type VendorKind,
 } from '@/lib/api';
+import { SIEM_MIGRATION_SESSIONS_QUERY_KEY } from '@/lib/api/siem-migration';
 import {
   allProofGatesPassed,
   buildSourceTelemetryIndex,
-  isRuleImportEligible,
-  needsOperatorAcknowledgment,
 } from '@/components/migration/types';
-import { VendorSelectPanel } from '@/components/migration/VendorSelectPanel';
-import { PulledRulesTable } from '@/components/migration/PulledRulesTable';
-import { ConversionResultsTable } from '@/components/migration/ConversionResultsTable';
+import {
+  WIZARD_STEP_ORDER,
+  WizardHeader,
+  type WizardStep,
+} from '@/components/migration/WizardHeader';
+import { StepVendor } from '@/components/migration/StepVendor';
+import { StepConnect } from '@/components/migration/StepConnect';
+import { StepRules } from '@/components/migration/StepRules';
+import {
+  classifyReviewBucket,
+  StepReview,
+} from '@/components/migration/StepReview';
+import {
+  MigrationTracker,
+  type MigratedRuleTrackerItem,
+} from '@/components/migration/MigrationTracker';
 import { ProofInspectorDrawer } from '@/components/migration/ProofInspectorDrawer';
+import { pluralize } from '@/components/migration/vendor-catalog';
 import { SourceOnboarding } from '@/pages/SourceOnboarding';
 import { useAuth } from '@/contexts/AuthContext';
 import { useCapabilities } from '@/hooks/use-capabilities';
 import { useToast } from '@/hooks/use-toast';
 import { useDocumentTitle } from '@/hooks/useDocumentTitle';
+import { Button } from '@/components/ui/button';
 import { LoadErrorBanner } from '@/components/ui/load-error-banner';
-import { cn } from '@/lib/utils';
+import { LoadingIcon } from '@/components/icons/LoadingIcon';
+import { isHostedHttpsOnlyIngest } from '@/lib/hosted-ingest';
+import '@/components/migration/wizard-motion.css';
 
-type HubTab = 'workbench' | 'onboarding';
-type WorkbenchStep = 'connect' | 'select' | 'results';
+const WIZARD_SESSION_STORAGE_KEY = 'nano-siem-migration-wizard-v1';
+const TRACKER_DETECTIONS_QUERY_KEY = ['detections', 'siem-migration-tracker'] as const;
 
-function parseTabParam(raw: string | null, defaultTab: HubTab): HubTab {
-  if (raw === 'onboarding') return 'onboarding';
-  if (raw === 'workbench') return 'workbench';
-  return defaultTab;
+interface PersistedWizardDraft {
+  step: WizardStep;
+  vendor: VendorKind | null;
+  mode: 'api' | 'paste';
+  sessionId: string | null;
+  pickedIds: string[];
+  acceptedIds: string[];
+}
+
+const VALID_STEPS: ReadonlySet<string> = new Set(WIZARD_STEP_ORDER);
+const VALID_VENDORS: ReadonlySet<string> = new Set([
+  'splunk',
+  'sentinel',
+  'chronicle',
+  'elastic',
+  'wazuh',
+  'datadog',
+  'sumo_logic',
+  'qradar',
+  'sigma',
+]);
+
+function parseStepParam(raw: string | null): WizardStep | null {
+  if (raw && VALID_STEPS.has(raw)) return raw as WizardStep;
+  return null;
+}
+
+function readWizardDraft(): Partial<PersistedWizardDraft> | null {
+  try {
+    const raw = sessionStorage.getItem(WIZARD_SESSION_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object') return null;
+    const step = parseStepParam(typeof parsed.step === 'string' ? parsed.step : null);
+    const vendor =
+      typeof parsed.vendor === 'string' && VALID_VENDORS.has(parsed.vendor)
+        ? (parsed.vendor as VendorKind)
+        : null;
+    const mode = parsed.mode === 'paste' ? 'paste' : 'api';
+    const sessionId = typeof parsed.sessionId === 'string' ? parsed.sessionId : null;
+    const pickedIds = Array.isArray(parsed.pickedIds)
+      ? parsed.pickedIds.filter((x): x is string => typeof x === 'string')
+      : [];
+    const acceptedIds = Array.isArray(parsed.acceptedIds)
+      ? parsed.acceptedIds.filter((x): x is string => typeof x === 'string')
+      : [];
+    return {
+      ...(step ? { step } : {}),
+      vendor,
+      mode,
+      sessionId,
+      pickedIds,
+      acceptedIds,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function writeWizardDraft(draft: PersistedWizardDraft): void {
+  try {
+    // Strictly non-credential wizard progress ONLY. Credentials never enter this object.
+    sessionStorage.setItem(WIZARD_SESSION_STORAGE_KEY, JSON.stringify(draft));
+  } catch {
+    // Ignore storage quota or private-mode errors.
+  }
+}
+
+function defaultFormatForVendor(vendor: VendorKind): RuleFormat {
+  switch (vendor) {
+    case 'splunk':
+      return 'spl';
+    case 'sentinel':
+      return 'kql';
+    case 'chronicle':
+      return 'yaral';
+    case 'elastic':
+      return 'elastic_json';
+    case 'wazuh':
+      return 'wazuh_xml';
+    case 'datadog':
+      return 'datadog_json';
+    case 'sumo_logic':
+      return 'sumo_json';
+    case 'qradar':
+      return 'qradar_aql';
+    case 'sigma':
+      return 'sigma_yaml';
+  }
+}
+
+function storedToPulledRule(conv: StoredRuleConversion): PulledRuleItem {
+  const meta = conv.vendorMetadata ?? {};
+  const enabled = typeof meta.enabled === 'boolean' ? meta.enabled : true;
+  return {
+    conversionId: conv.id,
+    vendorRuleId: conv.vendorRuleId,
+    name: conv.vendorRuleName,
+    description: conv.convertedDescription,
+    severity: conv.convertedSeverity,
+    enabled,
+    format: defaultFormatForVendor(conv.vendor),
+    rawRule: conv.vendorRuleRaw,
+    mitreTactics: conv.convertedMitreTactics ?? [],
+    mitreTechniques: conv.convertedMitreTechniques ?? [],
+  };
+}
+
+function isRuleProofBundle(raw: unknown): raw is RuleProofBundle {
+  if (!raw || typeof raw !== 'object') return false;
+  const obj = raw as Record<string, unknown>;
+  return (
+    typeof obj.gate1Compile === 'object' &&
+    obj.gate1Compile !== null &&
+    typeof obj.gate2Positive === 'object' &&
+    obj.gate2Positive !== null &&
+    typeof obj.gate3Negative === 'object' &&
+    obj.gate3Negative !== null
+  );
+}
+
+function storedToConvertedRecord(
+  conv: StoredRuleConversion,
+): ConvertedRuleRecordResponse | null {
+  if (conv.classification === 'pending' || !isRuleProofBundle(conv.proofBundle)) {
+    return null;
+  }
+  return {
+    conversionId: conv.id,
+    outcome: {
+      vendor: conv.vendor,
+      vendorRuleId: conv.vendorRuleId,
+      vendorRuleName: conv.vendorRuleName,
+      convertedNpl: conv.convertedNpl ?? '',
+      title: conv.convertedTitle ?? conv.vendorRuleName,
+      description: conv.convertedDescription,
+      severity: conv.convertedSeverity ?? 'medium',
+      detectionMode: conv.convertedDetectionMode ?? 'scheduled',
+      scheduleCron: conv.convertedScheduleCron,
+      lookbackMinutes: conv.convertedLookbackMinutes,
+      mitreTactics: conv.convertedMitreTactics ?? [],
+      mitreTechniques: conv.convertedMitreTechniques ?? [],
+      classification: conv.classification,
+      confidence: conv.confidence,
+      adaptationNotes: conv.adaptationNotes ?? [],
+      requiredOcsfClasses: conv.requiredOcsfClasses ?? [],
+      requiredLogSources: conv.requiredLogSources ?? [],
+      requiredSourceDefs: [],
+      proofBundle: conv.proofBundle,
+    },
+  };
 }
 
 export function SiemMigrationHub() {
-  useDocumentTitle('SIEM Migration Hub');
+  useDocumentTitle('SIEM migration');
   const { hasPermission, hasAnyPermission } = useAuth();
   const { capabilities } = useCapabilities();
   const canViewDetections = hasPermission('detections:view');
   const canCreateDetections = hasPermission('detections:create');
+  const canPromoteDetections = hasPermission('detections:promote');
+  const canDeleteDetections = hasPermission('detections:delete');
   const canViewSources = hasPermission('log_sources:view');
 
-  const defaultTab: HubTab = !canViewDetections && canViewSources ? 'onboarding' : 'workbench';
   const [searchParams, setSearchParams] = useSearchParams();
-  const activeTab: HubTab = parseTabParam(searchParams.get('tab'), defaultTab);
-
   const { toast } = useToast();
   const queryClient = useQueryClient();
 
+  const initialDraft = useMemo(() => readWizardDraft(), []);
+  const urlStepParam = parseStepParam(searchParams.get('step'));
+  const urlTabParam = searchParams.get('tab');
+
+  const [showingOnboarding, setShowingOnboarding] = useState<boolean>(
+    urlTabParam === 'onboarding' || (!canViewDetections && canViewSources),
+  );
+
+  // If URL ?step= or sessionStorage specified a step explicitly, respect it immediately;
+  // otherwise wait for server sessions to decide between Tracker (existing migration) vs Step 1 (vendor).
+  const initialExplicitStep = urlStepParam ?? initialDraft?.step ?? null;
+  const [step, setStepState] = useState<WizardStep>(initialExplicitStep ?? 'vendor');
+  const [initialStepResolved, setInitialStepResolved] = useState<boolean>(
+    initialExplicitStep !== null,
+  );
+  const [motion, setMotion] = useState<'fwd' | 'bak' | ''>('');
+
+  const [vendorId, setVendorId] = useState<VendorKind | null>(initialDraft?.vendor ?? null);
+  const [connectMode, setConnectMode] = useState<'api' | 'paste'>(initialDraft?.mode ?? 'api');
+  const [sessionId, setSessionId] = useState<string | null>(initialDraft?.sessionId ?? null);
+  const [pulledRules, setPulledRules] = useState<PulledRuleItem[]>([]);
+  const [pullWarnings, setPullWarnings] = useState<string[]>([]);
+  const [pickedIds, setPickedIds] = useState<Set<string>>(
+    () => new Set(initialDraft?.pickedIds ?? []),
+  );
+  const [pullError, setPullError] = useState<string | null>(null);
+  const [pullingUi, setPullingUi] = useState(false);
+
+  const [useAi, setUseAi] = useState(false);
+  const [byoAiRequired, setByoAiRequired] = useState(false);
+  const [convertError, setConvertError] = useState<string | null>(null);
+  const [converted, setConverted] = useState(false);
+  const [conversionResults, setConversionResults] = useState<ConvertedRuleRecordResponse[]>([]);
+  const [acceptedIds, setAcceptedIds] = useState<Set<string>>(
+    () => new Set(initialDraft?.acceptedIds ?? []),
+  );
+  const [nplOverrides, setNplOverrides] = useState<Record<string, string>>({});
+  const [inspectedConversionId, setInspectedConversionId] = useState<string | null>(null);
+  const [importError, setImportError] = useState<string | null>(null);
+  const [mutatingRuleIds, setMutatingRuleIds] = useState<Set<string>>(() => new Set());
+  const [bulkPromoting, setBulkPromoting] = useState(false);
+  const [deletingAll, setDeletingAll] = useState(false);
+
+  const headingRef = useRef<HTMLHeadingElement | null>(null);
+  const contentScrollRef = useRef<HTMLDivElement | null>(null);
+  const pullAbortRef = useRef<AbortController | null>(null);
+  const pullAbortedRef = useRef(false);
+  const aiInitializedRef = useRef(false);
+  const lastAutoConvertKeyRef = useRef<string | null>(null);
+  const hydratedSessionRef = useRef<string | null>(null);
+
+  // Sync ?tab=onboarding deep links cleanly.
+  useEffect(() => {
+    if (urlTabParam === 'onboarding') {
+      setShowingOnboarding(true);
+    }
+  }, [urlTabParam]);
+
+  // Queries
   const vendorsQuery = useQuery({
     queryKey: SIEM_MIGRATION_VENDORS_QUERY_KEY,
     queryFn: () => api.siemMigration.getVendors(),
     enabled: canViewDetections,
     staleTime: 5 * 60_000,
+  });
+
+  const sessionsQuery = useQuery({
+    queryKey: [...SIEM_MIGRATION_SESSIONS_QUERY_KEY, { includeConversions: true }],
+    queryFn: () => api.siemMigration.listSessions({ limit: 50, includeConversions: true }),
+    enabled: canViewDetections,
+    staleTime: 30_000,
+  });
+
+  const detectionsQuery = useQuery({
+    queryKey: TRACKER_DETECTIONS_QUERY_KEY,
+    queryFn: () => api.listDetections(),
+    enabled: canViewDetections,
+    staleTime: 30_000,
   });
 
   const onboardingQuery = useQuery({
@@ -74,41 +312,13 @@ export function SiemMigrationHub() {
 
   const vendors = useMemo(() => vendorsQuery.data?.vendors ?? [], [vendorsQuery.data?.vendors]);
   const aiAvailable = vendorsQuery.data?.aiAvailable ?? false;
-  const skillVersion = vendorsQuery.data?.skillVersion ?? '';
-  const ocsfVersion = vendorsQuery.data?.ocsfVersion ?? '1.10';
+  const hostedEnclave =
+    Boolean(vendorsQuery.data?.hostedEnclave) || isHostedHttpsOnlyIngest();
+  const allowInsecureTlsPermitted =
+    !hostedEnclave && (vendorsQuery.data?.allowInsecureTlsPermitted ?? true);
+  const privateNetworksPermitted =
+    !hostedEnclave && (vendorsQuery.data?.privateNetworksPermitted ?? true);
 
-  const sourceTelemetryIndex = useMemo(
-    () => buildSourceTelemetryIndex(onboardingQuery.data?.items),
-    [onboardingQuery.data?.items],
-  );
-  const onboardingSummary = onboardingQuery.data?.summary;
-
-  // Workbench state (credentials never live here — kept strictly inside VendorSelectPanel)
-  const [step, setStep] = useState<WorkbenchStep>('connect');
-  const [selectedVendorId, setSelectedVendorId] = useState<VendorKind | null>(null);
-  const [sessionId, setSessionId] = useState<string | null>(null);
-  const [pulledVendorId, setPulledVendorId] = useState<VendorKind | null>(null);
-  const [redactedEndpoint, setRedactedEndpoint] = useState<string | null>(null);
-  const [pulledRules, setPulledRules] = useState<PulledRuleItem[]>([]);
-  const [pullWarnings, setPullWarnings] = useState<string[]>([]);
-  const [selectedPulledIds, setSelectedPulledIds] = useState<Set<string>>(() => new Set());
-  const [pullError, setPullError] = useState<string | null>(null);
-
-  const [useAi, setUseAi] = useState(false);
-  const [aiUsedInRun, setAiUsedInRun] = useState(false);
-  const [runSkillVersion, setRunSkillVersion] = useState('');
-  const [byoAiRequired, setByoAiRequired] = useState(false);
-
-  const [conversionResults, setConversionResults] = useState<ConvertedRuleRecordResponse[]>([]);
-  const [selectedImportIds, setSelectedImportIds] = useState<Set<string>>(() => new Set());
-  const [acknowledgedIds, setAcknowledgedIds] = useState<Set<string>>(() => new Set());
-  const [nplOverrides, setNplOverrides] = useState<Record<string, string>>({});
-  const [inspectedConversionId, setInspectedConversionId] = useState<string | null>(null);
-  const [importSummary, setImportSummary] = useState<ImportMigrationRulesResponse | null>(null);
-
-  const aiInitializedRef = useRef(false);
-
-  // Sync initial default useAi toggle once vendorsQuery reports aiAvailable.
   useEffect(() => {
     if (vendorsQuery.data && !aiInitializedRef.current) {
       aiInitializedRef.current = true;
@@ -116,16 +326,208 @@ export function SiemMigrationHub() {
     }
   }, [vendorsQuery.data]);
 
-  const effectiveVendorId = selectedVendorId ?? vendors[0]?.vendor ?? null;
-  const activeVendor = useMemo(
-    () => vendors.find((v) => v.vendor === (pulledVendorId ?? effectiveVendorId)) ?? vendors[0] ?? null,
-    [vendors, pulledVendorId, effectiveVendorId],
+  const sourceTelemetryIndex = useMemo(
+    () => buildSourceTelemetryIndex(onboardingQuery.data?.items),
+    [onboardingQuery.data?.items],
   );
+
+  const detectionsById = useMemo(() => {
+    const map = new Map<string, DetectionRule>();
+    for (const rule of detectionsQuery.data ?? []) {
+      map.set(rule.id, rule);
+    }
+    return map;
+  }, [detectionsQuery.data]);
+
+  // Real per-tenant migrated rules derived from server sessions joined with live detection rules.
+  const migratedTrackerItems: MigratedRuleTrackerItem[] = useMemo(() => {
+    const sessions = sessionsQuery.data?.sessions ?? [];
+    const seenRuleIds = new Set<string>();
+    const items: MigratedRuleTrackerItem[] = [];
+    const detectionsLoaded = detectionsQuery.isSuccess;
+
+    for (const entry of sessions) {
+      for (const conv of entry.conversions ?? []) {
+        if (!conv.importedRuleId || seenRuleIds.has(conv.importedRuleId)) continue;
+        const liveRule = detectionsById.get(conv.importedRuleId) ?? null;
+        // If detections list loaded and this imported rule was deleted from nano, exclude it.
+        if (detectionsLoaded && !liveRule) continue;
+        seenRuleIds.add(conv.importedRuleId);
+        items.push({
+          conversionId: conv.id,
+          sessionId: entry.session.id,
+          vendor: conv.vendor,
+          vendorRuleId: conv.vendorRuleId,
+          nanoRuleId: conv.importedRuleId,
+          name: liveRule?.name ?? conv.convertedTitle ?? conv.vendorRuleName,
+          severity: liveRule?.severity ?? conv.convertedSeverity ?? 'medium',
+          requiredLogSources: conv.requiredLogSources ?? [],
+          liveRule,
+        });
+      }
+    }
+    return items;
+  }, [sessionsQuery.data?.sessions, detectionsById, detectionsQuery.isSuccess]);
+
+  const alreadyImportedVendorRuleIds = useMemo(() => {
+    const set = new Set<string>();
+    for (const item of migratedTrackerItems) {
+      set.add(`${item.vendor}:${item.vendorRuleId}`);
+    }
+    return set;
+  }, [migratedTrackerItems]);
+
+  const hasMigratedRules = migratedTrackerItems.length > 0;
+
+  // Resolve initial landing screen once server sessions + detections finish loading.
+  useEffect(() => {
+    if (initialStepResolved) return;
+    if (!canViewDetections) {
+      setInitialStepResolved(true);
+      return;
+    }
+    if (sessionsQuery.isPending || detectionsQuery.isPending) return;
+    setStepState(migratedTrackerItems.length > 0 ? 'tracker' : 'vendor');
+    setInitialStepResolved(true);
+  }, [
+    initialStepResolved,
+    canViewDetections,
+    sessionsQuery.isPending,
+    detectionsQuery.isPending,
+    migratedTrackerItems.length,
+  ]);
+
+  // Hydrate pulledRules & conversionResults from server session after page reload.
+  useEffect(() => {
+    if (!sessionId || pulledRules.length > 0) return;
+    if (!sessionsQuery.data?.sessions) return;
+    if (hydratedSessionRef.current === sessionId) return;
+
+    const match = sessionsQuery.data.sessions.find((s) => s.session.id === sessionId);
+    if (!match || !match.conversions || match.conversions.length === 0) {
+      if (step === 'rules' || step === 'review') {
+        setStepState(vendorId ? 'connect' : 'vendor');
+      }
+      return;
+    }
+
+    hydratedSessionRef.current = sessionId;
+    const restoredPulled = match.conversions.map(storedToPulledRule);
+    setPulledRules(restoredPulled);
+    if (!vendorId) {
+      setVendorId(match.session.vendor);
+    }
+
+    const restoredConverted = match.conversions
+      .map(storedToConvertedRecord)
+      .filter((x): x is ConvertedRuleRecordResponse => x !== null);
+    if (restoredConverted.length > 0 && step === 'review') {
+      setConversionResults(restoredConverted);
+      setConverted(true);
+    }
+  }, [sessionId, pulledRules.length, sessionsQuery.data?.sessions, step, vendorId]);
+
+  // Persist ONLY non-credential wizard draft state to sessionStorage.
+  useEffect(() => {
+    if (!initialStepResolved) return;
+    writeWizardDraft({
+      step,
+      vendor: vendorId,
+      mode: connectMode,
+      sessionId,
+      pickedIds: [...pickedIds],
+      acceptedIds: [...acceptedIds],
+    });
+  }, [initialStepResolved, step, vendorId, connectMode, sessionId, pickedIds, acceptedIds]);
+
+  const goToStep = useCallback(
+    (next: WizardStep, opts?: { motionOverride?: 'fwd' | 'bak' | '' }) => {
+      const prevIdx = WIZARD_STEP_ORDER.indexOf(step);
+      const nextIdx = WIZARD_STEP_ORDER.indexOf(next);
+      const dir = opts?.motionOverride ?? (nextIdx >= prevIdx ? 'fwd' : 'bak');
+      setMotion(dir);
+      setStepState(next);
+      setShowingOnboarding(false);
+      setSearchParams(
+        (prev) => {
+          const params = new URLSearchParams(prev);
+          params.delete('tab');
+          if (next === 'vendor' && !hasMigratedRules) {
+            params.delete('step');
+          } else {
+            params.set('step', next);
+          }
+          return params;
+        },
+        { replace: true },
+      );
+      requestAnimationFrame(() => {
+        try {
+          contentScrollRef.current?.scrollTo({ top: 0 });
+          window.scrollTo(0, 0);
+        } catch {
+          // jsdom no-op
+        }
+        headingRef.current?.focus({ preventScroll: true });
+      });
+    },
+    [step, setSearchParams, hasMigratedRules],
+  );
+
+  // Clamp wizard step if someone navigates directly via ?step=connect|rules|review without state.
+  const activeVendor: VendorCatalogEntry | null = useMemo(
+    () => (vendorId ? vendors.find((v) => v.vendor === vendorId) ?? null : null),
+    [vendors, vendorId],
+  );
+
+  const effectiveStep: WizardStep = useMemo(() => {
+    if (step === 'tracker' && !hasMigratedRules && !sessionsQuery.isPending && !detectionsQuery.isPending) {
+      return 'vendor';
+    }
+    if ((step === 'connect' || step === 'rules' || step === 'review') && !activeVendor && vendors.length > 0) {
+      return 'vendor';
+    }
+    if ((step === 'rules' || step === 'review') && pulledRules.length === 0 && !sessionsQuery.isPending) {
+      return activeVendor ? 'connect' : 'vendor';
+    }
+    return step;
+  }, [
+    step,
+    hasMigratedRules,
+    sessionsQuery.isPending,
+    detectionsQuery.isPending,
+    activeVendor,
+    vendors.length,
+    pulledRules.length,
+  ]);
 
   const pulledByConversionId = useMemo(
     () => new Map(pulledRules.map((r) => [r.conversionId, r])),
     [pulledRules],
   );
+
+  const chosenPulledRules = useMemo(
+    () =>
+      pulledRules.filter(
+        (r) =>
+          pickedIds.has(r.conversionId) &&
+          !alreadyImportedVendorRuleIds.has(`${vendorId}:${r.vendorRuleId}`),
+      ),
+    [pulledRules, pickedIds, alreadyImportedVendorRuleIds, vendorId],
+  );
+
+  const reviewBuckets = useMemo(() => {
+    const check: ConvertedRuleRecordResponse[] = [];
+    const ready: ConvertedRuleRecordResponse[] = [];
+    const failed: ConvertedRuleRecordResponse[] = [];
+    for (const rec of conversionResults) {
+      const bucket = classifyReviewBucket(rec, acceptedIds, nplOverrides);
+      if (bucket === 'check') check.push(rec);
+      else if (bucket === 'ready') ready.push(rec);
+      else failed.push(rec);
+    }
+    return { check, ready, failed };
+  }, [conversionResults, acceptedIds, nplOverrides]);
 
   const inspectedRecord = useMemo(
     () =>
@@ -135,66 +537,91 @@ export function SiemMigrationHub() {
     [conversionResults, inspectedConversionId],
   );
 
-  const setActiveTab = (next: HubTab) => {
-    setSearchParams(
-      (prev) => {
-        const params = new URLSearchParams(prev);
-        if (next === 'onboarding') {
-          params.set('tab', 'onboarding');
-        } else {
-          params.delete('tab');
-        }
-        return params;
-      },
-      { replace: true },
-    );
-  };
-
+  // Mutations
   const pullMutation = useMutation({
-    mutationFn: (req: PullMigrationRulesRequest) => api.siemMigration.pull(req),
+    mutationFn: (req: PullMigrationRulesRequest) => {
+      const controller = new AbortController();
+      pullAbortRef.current = controller;
+      pullAbortedRef.current = false;
+      return api.siemMigration.pull(req, { signal: controller.signal });
+    },
     onMutate: () => {
       setPullError(null);
+      setPullingUi(true);
     },
     onSuccess: (res) => {
+      if (pullAbortedRef.current) return;
+      if (res.rules.length === 0) {
+        hydratedSessionRef.current = null;
+        setSessionId(null);
+        setPulledRules([]);
+        setPullWarnings(res.warnings ?? []);
+        setPickedIds(new Set());
+        setConversionResults([]);
+        setConverted(false);
+        setAcceptedIds(new Set());
+        setNplOverrides({});
+        setConvertError(null);
+        setByoAiRequired(false);
+        setImportError(null);
+        lastAutoConvertKeyRef.current = null;
+        setPullingUi(false);
+        setPullError(
+          'No rules were found matching those settings. Check your filters, permissions, or try pasting rules instead.',
+        );
+        void queryClient.invalidateQueries({ queryKey: SIEM_MIGRATION_SESSIONS_QUERY_KEY });
+        return;
+      }
+
+      hydratedSessionRef.current = res.sessionId;
       setSessionId(res.sessionId);
-      setPulledVendorId(res.vendor);
-      setRedactedEndpoint(res.redactedEndpoint);
+      setVendorId(res.vendor);
       setPulledRules(res.rules);
       setPullWarnings(res.warnings ?? []);
-      const enabledIds = res.rules.filter((r) => r.enabled).map((r) => r.conversionId);
-      setSelectedPulledIds(
-        new Set(enabledIds.length > 0 ? enabledIds : res.rules.map((r) => r.conversionId)),
-      );
+
+      // Enabled rules that aren't already in nano start ticked; disabled rules start unticked.
+      const defaultPicked = new Set<string>();
+      for (const r of res.rules) {
+        if (r.enabled && !alreadyImportedVendorRuleIds.has(`${res.vendor}:${r.vendorRuleId}`)) {
+          defaultPicked.add(r.conversionId);
+        }
+      }
+      setPickedIds(defaultPicked);
       setConversionResults([]);
-      setSelectedImportIds(new Set());
-      setAcknowledgedIds(new Set());
+      setConverted(false);
+      setAcceptedIds(new Set());
       setNplOverrides({});
-      setImportSummary(null);
-      setInspectedConversionId(null);
+      setConvertError(null);
       setByoAiRequired(false);
-      setStep('select');
-      toast({
-        title: `Pulled ${res.pulledCount} ${res.pulledCount === 1 ? 'rule' : 'rules'}`,
-        description: res.sessionName,
-      });
+      setImportError(null);
+      lastAutoConvertKeyRef.current = null;
+      setPullingUi(false);
+
+      void queryClient.invalidateQueries({ queryKey: SIEM_MIGRATION_SESSIONS_QUERY_KEY });
+      goToStep('rules', { motionOverride: 'fwd' });
     },
     onError: (err: Error) => {
+      setPullingUi(false);
+      if (pullAbortedRef.current || err.name === 'AbortError') {
+        return;
+      }
       setPullError(err.message);
-      toast({
-        title: 'Rule pull failed',
-        description: err.message,
-        variant: 'destructive',
-      });
     },
     onSettled: () => {
-      // Drop mutation variables immediately so ephemeral vendor tokens do not
-      // remain in React Query's mutation state after the pull settles.
+      pullAbortRef.current = null;
+      // Scrub mutation variables immediately so vendor credentials never stay in React Query cache.
       pullMutation.reset();
     },
   });
 
   const convertMutation = useMutation({
-    mutationFn: ({ conversionIds, useAiFlag }: { conversionIds: string[]; useAiFlag: boolean }) =>
+    mutationFn: ({
+      conversionIds,
+      useAiFlag,
+    }: {
+      conversionIds: string[];
+      useAiFlag: boolean;
+    }) =>
       api.siemMigration.convert({
         sessionId: sessionId ?? undefined,
         conversionIds,
@@ -202,25 +629,16 @@ export function SiemMigrationHub() {
       }),
     onMutate: () => {
       setByoAiRequired(false);
+      setConvertError(null);
+      setImportError(null);
     },
     onSuccess: (res) => {
       setSessionId(res.sessionId);
-      setAiUsedInRun(res.aiUsed);
-      setRunSkillVersion(res.skillVersion);
       setConversionResults(res.conversions);
-      const autoEligible = res.conversions
-        .filter((r) => !needsOperatorAcknowledgment(r))
-        .map((r) => r.conversionId);
-      setSelectedImportIds(new Set(autoEligible));
-      setAcknowledgedIds(new Set());
+      setConverted(true);
+      setAcceptedIds(new Set());
       setNplOverrides({});
-      setImportSummary(null);
-      setStep('results');
-      const passedAll = res.conversions.filter(allProofGatesPassed).length;
-      toast({
-        title: `Converted ${res.conversions.length} ${res.conversions.length === 1 ? 'rule' : 'rules'}`,
-        description: `${passedAll}/${res.conversions.length} passed all synthetic proof gates.`,
-      });
+      void queryClient.invalidateQueries({ queryKey: SIEM_MIGRATION_SESSIONS_QUERY_KEY });
     },
     onError: (err: Error) => {
       if (isByoAiRequiredError(err)) {
@@ -228,11 +646,7 @@ export function SiemMigrationHub() {
         setUseAi(false);
         return;
       }
-      toast({
-        title: 'Conversion & proof failed',
-        description: err.message,
-        variant: 'destructive',
-      });
+      setConvertError(err.message);
     },
   });
 
@@ -254,12 +668,9 @@ export function SiemMigrationHub() {
         delete next[updated.conversionId];
         return next;
       });
-      if (!needsOperatorAcknowledgment(updated)) {
-        setSelectedImportIds((prev) => new Set([...prev, updated.conversionId]));
-      }
       const passed = allProofGatesPassed(updated);
       toast({
-        title: passed ? 'Re-verification passed all gates' : 'Re-verification completed with issues',
+        title: passed ? 'Re-verification passed all checks' : 'Re-verification completed with issues',
         variant: passed ? 'default' : 'info',
       });
     },
@@ -290,37 +701,127 @@ export function SiemMigrationHub() {
         allowNeedsReview,
       });
     },
+    onMutate: () => {
+      setImportError(null);
+    },
     onSuccess: async (res) => {
-      setImportSummary(res);
-      if (canViewSources) {
-        await queryClient.invalidateQueries({ queryKey: SOURCE_ONBOARDING_QUERY_KEY });
-      }
-      const fixturesTotal = res.results.reduce((acc, r) => acc + r.fixturesPersisted, 0);
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: SIEM_MIGRATION_SESSIONS_QUERY_KEY }),
+        queryClient.invalidateQueries({ queryKey: TRACKER_DETECTIONS_QUERY_KEY }),
+        queryClient.invalidateQueries({ queryKey: ['detections'] }),
+        canViewSources
+          ? queryClient.invalidateQueries({ queryKey: SOURCE_ONBOARDING_QUERY_KEY })
+          : Promise.resolve(),
+      ]);
+
+      // Reset transient wizard state and land on the persistent Tracker.
+      setPulledRules([]);
+      setPullWarnings([]);
+      setPickedIds(new Set());
+      setConversionResults([]);
+      setConverted(false);
+      setAcceptedIds(new Set());
+      setNplOverrides({});
+      setSessionId(null);
+      setInspectedConversionId(null);
+      lastAutoConvertKeyRef.current = null;
+      hydratedSessionRef.current = null;
+
       toast({
-        title: `Imported ${res.importedCount} verified ${res.importedCount === 1 ? 'rule' : 'rules'}`,
-        description: `${fixturesTotal} permanent fixtures saved · ${res.linkedOnboardingSources.length} sources linked.`,
+        title: `Imported ${pluralize(res.importedCount, 'rule')} into staging`,
+        description:
+          res.linkedOnboardingSources.length > 0
+            ? `${pluralize(res.linkedOnboardingSources.length, 'log source')} tracked for onboarding.`
+            : 'Rules start in staging so nothing alerts yet.',
       });
+
+      goToStep('tracker', { motionOverride: 'fwd' });
     },
     onError: (err: Error) => {
+      setImportError(err.message);
       toast({
-        title: 'Rule import failed',
+        title: 'Import failed',
         description: err.message,
         variant: 'destructive',
       });
     },
   });
 
-  const handleTogglePulled = (conversionId: string) => {
-    setSelectedPulledIds((prev) => {
+  // Auto-trigger conversion on arrival at Step 4 (Review).
+  const chosenIdsKey = useMemo(
+    () => chosenPulledRules.map((r) => r.conversionId).join(','),
+    [chosenPulledRules],
+  );
+
+  useEffect(() => {
+    if (showingOnboarding || effectiveStep !== 'review') return;
+    if (converted || convertMutation.isPending || convertError || byoAiRequired) return;
+    if (chosenPulledRules.length === 0) return;
+
+    const runKey = `${sessionId ?? 'nosess'}:${chosenIdsKey}`;
+    if (lastAutoConvertKeyRef.current === runKey) return;
+    lastAutoConvertKeyRef.current = runKey;
+
+    convertMutation.mutate({
+      conversionIds: chosenPulledRules.map((r) => r.conversionId),
+      useAiFlag: useAi,
+    });
+  }, [
+    showingOnboarding,
+    effectiveStep,
+    converted,
+    convertMutation,
+    convertError,
+    byoAiRequired,
+    chosenPulledRules,
+    sessionId,
+    chosenIdsKey,
+    useAi,
+  ]);
+
+  // Handlers
+  const handlePickVendor = (entry: VendorCatalogEntry) => {
+    const sameVendor = vendorId === entry.vendor;
+    if (!sameVendor) {
+      setVendorId(entry.vendor);
+      setConnectMode(entry.supportsApiPull ? 'api' : 'paste');
+      setSessionId(null);
+      setPulledRules([]);
+      setPullWarnings([]);
+      setPickedIds(new Set());
+      setConversionResults([]);
+      setConverted(false);
+      setAcceptedIds(new Set());
+      setNplOverrides({});
+      setPullError(null);
+      setConvertError(null);
+      setByoAiRequired(false);
+      setImportError(null);
+      lastAutoConvertKeyRef.current = null;
+      hydratedSessionRef.current = null;
+    } else if (!entry.supportsApiPull) {
+      setConnectMode('paste');
+    }
+    goToStep('connect', { motionOverride: 'fwd' });
+  };
+
+  const handleToggleRule = (conversionId: string) => {
+    setPickedIds((prev) => {
       const next = new Set(prev);
       if (next.has(conversionId)) next.delete(conversionId);
       else next.add(conversionId);
       return next;
     });
+    setConverted(false);
+    setConversionResults([]);
+    setAcceptedIds(new Set());
+    setConvertError(null);
+    setByoAiRequired(false);
+    lastAutoConvertKeyRef.current = null;
   };
 
-  const handleSelectManyPulled = (conversionIds: string[], selected: boolean) => {
-    setSelectedPulledIds((prev) => {
+  const handleSelectManyRules = (conversionIds: string[], selected: boolean) => {
+    setPickedIds((prev) => {
       const next = new Set(prev);
       for (const id of conversionIds) {
         if (selected) next.add(id);
@@ -328,40 +829,35 @@ export function SiemMigrationHub() {
       }
       return next;
     });
+    setConverted(false);
+    setConversionResults([]);
+    setAcceptedIds(new Set());
+    setConvertError(null);
+    setByoAiRequired(false);
+    lastAutoConvertKeyRef.current = null;
   };
 
-  const handleConvertSelected = (overrideUseAi?: boolean) => {
-    const conversionIds = pulledRules
-      .filter((r) => selectedPulledIds.has(r.conversionId))
-      .map((r) => r.conversionId);
-    if (conversionIds.length === 0) return;
+  const handleRetryConvert = (overrideUseAi?: boolean) => {
+    const ids = chosenPulledRules.map((r) => r.conversionId);
+    if (ids.length === 0) return;
+    if (overrideUseAi !== undefined) {
+      setUseAi(overrideUseAi);
+    }
     convertMutation.mutate({
-      conversionIds,
+      conversionIds: ids,
       useAiFlag: overrideUseAi ?? useAi,
     });
   };
 
-  const handleToggleImportRule = (conversionId: string) => {
-    setSelectedImportIds((prev) => {
-      const next = new Set(prev);
-      if (next.has(conversionId)) next.delete(conversionId);
-      else next.add(conversionId);
-      return next;
-    });
+  const handleAcceptRule = (conversionId: string) => {
+    setAcceptedIds((prev) => new Set([...prev, conversionId]));
   };
 
   const handleToggleAcknowledge = (conversionId: string) => {
-    const nowAck = !acknowledgedIds.has(conversionId);
-    setAcknowledgedIds((prev) => {
+    setAcceptedIds((prev) => {
       const next = new Set(prev);
-      if (nowAck) next.add(conversionId);
-      else next.delete(conversionId);
-      return next;
-    });
-    setSelectedImportIds((prev) => {
-      const next = new Set(prev);
-      if (nowAck) next.add(conversionId);
-      else next.delete(conversionId);
+      if (next.has(conversionId)) next.delete(conversionId);
+      else next.add(conversionId);
       return next;
     });
   };
@@ -375,13 +871,14 @@ export function SiemMigrationHub() {
     });
   };
 
-  const handleImportSelected = () => {
-    const ready = conversionResults.filter(
+  const handleImportReady = () => {
+    const ready = reviewBuckets.ready;
+    if (ready.length === 0 || !canCreateDetections) return;
+    const allowNeedsReview = ready.some(
       (r) =>
-        selectedImportIds.has(r.conversionId) && isRuleImportEligible(r, acknowledgedIds),
+        r.outcome.classification === 'needs_review' ||
+        Boolean(nplOverrides[r.conversionId]),
     );
-    if (ready.length === 0) return;
-    const allowNeedsReview = ready.some((r) => r.outcome.classification === 'needs_review');
     const items: ImportRuleOverride[] = ready.map((r) => {
       const override = nplOverrides[r.conversionId];
       return override
@@ -391,241 +888,496 @@ export function SiemMigrationHub() {
     importMutation.mutate({ items, allowNeedsReview });
   };
 
-  const attentionSourceCount = onboardingSummary
-    ? onboardingSummary.missing + onboardingSummary.receivingUnparsed + onboardingSummary.stale
-    : 0;
+  const handleStartMoreMigration = () => {
+    setVendorId(null);
+    setConnectMode('api');
+    setSessionId(null);
+    setPulledRules([]);
+    setPullWarnings([]);
+    setPickedIds(new Set());
+    setConversionResults([]);
+    setConverted(false);
+    setAcceptedIds(new Set());
+    setNplOverrides({});
+    setPullError(null);
+    setConvertError(null);
+    setByoAiRequired(false);
+    setImportError(null);
+    lastAutoConvertKeyRef.current = null;
+    hydratedSessionRef.current = null;
+    goToStep('vendor', { motionOverride: 'bak' });
+  };
+
+  const refreshTrackerQueries = async () => {
+    await Promise.all([
+      queryClient.invalidateQueries({ queryKey: TRACKER_DETECTIONS_QUERY_KEY }),
+      queryClient.invalidateQueries({ queryKey: ['detections'] }),
+      queryClient.invalidateQueries({ queryKey: SIEM_MIGRATION_SESSIONS_QUERY_KEY }),
+      canViewSources
+        ? queryClient.invalidateQueries({ queryKey: SOURCE_ONBOARDING_QUERY_KEY })
+        : Promise.resolve(),
+    ]);
+  };
+
+  const handleGoLiveRule = async (ruleId: string, currentMode: DetectionRule['mode']) => {
+    setMutatingRuleIds((prev) => new Set([...prev, ruleId]));
+    try {
+      if (currentMode === 'paused') {
+        await api.resumeDetection(ruleId, 'paused');
+      } else {
+        await api.promoteDetection(ruleId, currentMode);
+      }
+      await refreshTrackerQueries();
+      toast({ title: 'Rule moved to live' });
+    } catch (err) {
+      toast({
+        title: 'Could not move rule to live',
+        description: err instanceof Error ? err.message : 'Try again',
+        variant: 'destructive',
+      });
+    } finally {
+      setMutatingRuleIds((prev) => {
+        const next = new Set(prev);
+        next.delete(ruleId);
+        return next;
+      });
+    }
+  };
+
+  const handleBackToStagingRule = async (
+    ruleId: string,
+    currentMode: DetectionRule['mode'],
+  ) => {
+    setMutatingRuleIds((prev) => new Set([...prev, ruleId]));
+    try {
+      if (currentMode === 'alerting') {
+        await api.demoteDetection(ruleId, 'alerting');
+        await api.demoteDetection(ruleId, 'live');
+      } else {
+        await api.demoteDetection(ruleId, currentMode);
+      }
+      await refreshTrackerQueries();
+      toast({ title: 'Rule moved back to staging' });
+    } catch (err) {
+      toast({
+        title: 'Could not move rule to staging',
+        description: err instanceof Error ? err.message : 'Try again',
+        variant: 'destructive',
+      });
+    } finally {
+      setMutatingRuleIds((prev) => {
+        const next = new Set(prev);
+        next.delete(ruleId);
+        return next;
+      });
+    }
+  };
+
+  const handleGoLiveAllReady = async (
+    targets: Array<{ ruleId: string; currentMode: DetectionRule['mode'] }>,
+  ) => {
+    if (targets.length === 0) return;
+    setBulkPromoting(true);
+    try {
+      const settled = await Promise.allSettled(
+        targets.map((t) =>
+          t.currentMode === 'paused'
+            ? api.resumeDetection(t.ruleId, 'paused')
+            : api.promoteDetection(t.ruleId, t.currentMode),
+        ),
+      );
+      const succeeded = settled.filter((r) => r.status === 'fulfilled').length;
+      const failed = settled.length - succeeded;
+      await refreshTrackerQueries();
+      toast({
+        title: `Moved ${pluralize(succeeded, 'rule')} to live`,
+        description: failed > 0 ? `${pluralize(failed, 'rule')} could not be updated.` : undefined,
+        variant: failed > 0 ? 'destructive' : 'default',
+      });
+    } finally {
+      setBulkPromoting(false);
+    }
+  };
+
+  const handleDeleteMigration = async (ruleIds: string[]) => {
+    if (ruleIds.length === 0) return;
+    setDeletingAll(true);
+    try {
+      const settled = await Promise.allSettled(ruleIds.map((id) => api.deleteDetection(id)));
+      const succeeded = settled.filter((r) => r.status === 'fulfilled').length;
+      const rejected = settled.filter(
+        (r): r is PromiseRejectedResult => r.status === 'rejected',
+      );
+      const failed = rejected.length;
+      await refreshTrackerQueries();
+
+      if (failed > 0) {
+        const firstReason = rejected[0]?.reason;
+        const firstErrorDetail =
+          firstReason instanceof Error
+            ? firstReason.message
+            : typeof firstReason === 'string' && firstReason.trim()
+              ? firstReason
+              : 'Check your permissions or try again.';
+        toast({
+          title:
+            succeeded > 0
+              ? `Deleted ${pluralize(succeeded, 'rule')}, but ${failed} could not be removed`
+              : `Could not remove ${pluralize(failed, 'imported rule')}`,
+          description: firstErrorDetail,
+          variant: 'destructive',
+        });
+        return;
+      }
+
+      toast({
+        title: `Deleted ${pluralize(succeeded, 'imported rule')}`,
+      });
+      handleStartMoreMigration();
+    } finally {
+      setDeletingAll(false);
+    }
+  };
+
+  const handleOpenOnboarding = () => {
+    setShowingOnboarding(true);
+    setSearchParams(
+      (prev) => {
+        const params = new URLSearchParams(prev);
+        params.set('tab', 'onboarding');
+        return params;
+      },
+      { replace: true },
+    );
+  };
+
+  const handleCloseOnboarding = () => {
+    setShowingOnboarding(false);
+    setSearchParams(
+      (prev) => {
+        const params = new URLSearchParams(prev);
+        params.delete('tab');
+        return params;
+      },
+      { replace: true },
+    );
+    if (hasMigratedRules) {
+      goToStep('tracker', { motionOverride: 'bak' });
+    }
+  };
+
+  const handleConnectBack = () => {
+    if (pullingUi) {
+      pullAbortedRef.current = true;
+      pullAbortRef.current?.abort();
+      setPullingUi(false);
+      return;
+    }
+    goToStep('vendor', { motionOverride: 'bak' });
+  };
+
+  const isBusy = pullingUi || convertMutation.isPending || importMutation.isPending;
+  const motionClass =
+    motion === 'fwd' ? 'mig-step-fwd' : motion === 'bak' ? 'mig-step-bak' : '';
+
+  const showFooter =
+    !showingOnboarding &&
+    canViewDetections &&
+    initialStepResolved &&
+    !vendorsQuery.isPending &&
+    !vendorsQuery.isError &&
+    (effectiveStep === 'connect' || effectiveStep === 'rules' || effectiveStep === 'review');
+
+  const isInitialLoading =
+    canViewDetections &&
+    (vendorsQuery.isPending ||
+      (!initialStepResolved && (sessionsQuery.isPending || detectionsQuery.isPending)));
 
   return (
     <div
-      className="flex flex-col min-h-full -m-3 bg-background text-[12px]"
+      className="flex flex-col h-[calc(100%+1.5rem)] -m-3 overflow-hidden bg-background text-foreground"
       data-testid="siem-migration-hub-page"
     >
-      {/* Page header: title + mono meta row */}
-      <div className="shrink-0 border-b border-border px-5 pt-3 pb-0">
-        <div className="flex items-center gap-2.5 flex-wrap">
-          <ArrowRightLeft className="w-4 h-4 text-muted-foreground" strokeWidth={1.5} />
-          <h1 className="text-[16px] font-semibold tracking-[-0.01em] text-foreground">
-            SIEM migration
-          </h1>
-          <span className="flex-1" />
-          <span className="font-mono text-[10.5px] text-muted-foreground border border-border rounded-sm px-2 py-0.5 bg-card">
-            OCSF {ocsfVersion} · 4-gate synthetic proof
-          </span>
-        </div>
-        <div className="flex items-center gap-4 mt-1.5 font-mono text-[10.5px] text-muted-foreground tabular-nums flex-wrap">
-          {vendors.length > 0 && <span>{vendors.length} SIEM dialects</span>}
-          {skillVersion && <span>skill v{skillVersion}</span>}
-          <span>read-only rule pull</span>
-          {onboardingSummary && (
-            <span>
-              {onboardingSummary.flowing}/{onboardingSummary.total} sources flowing
-            </span>
-          )}
-          {onboardingSummary && onboardingSummary.totalMigratedRules > 0 && (
-            <span>{onboardingSummary.totalMigratedRules} migrated rules tracked</span>
-          )}
-        </div>
-
-        {/* 2-tab workspace navigation bar */}
-        <div
-          role="tablist"
-          aria-label="SIEM migration sections"
-          className="flex items-end gap-1 mt-3 -mb-px"
-        >
-          <button
-            type="button"
-            role="tab"
-            id="migration-tab-workbench"
-            aria-selected={activeTab === 'workbench'}
-            aria-controls="migration-panel-workbench"
-            data-testid="tab-workbench"
-            onClick={() => setActiveTab('workbench')}
-            className={cn(
-              'h-8 px-2.5 inline-flex items-center gap-1.5 text-[12px] border-b-2 transition-colors',
-              activeTab === 'workbench'
-                ? 'border-primary text-foreground font-medium'
-                : 'border-transparent text-muted-foreground hover:text-foreground',
-            )}
-          >
-            <ShieldCheck className="w-3.5 h-3.5" strokeWidth={1.5} aria-hidden="true" />
-            Rule Migration &amp; Proof Workbench
-          </button>
-
-          <button
-            type="button"
-            role="tab"
-            id="migration-tab-onboarding"
-            aria-selected={activeTab === 'onboarding'}
-            aria-controls="migration-panel-onboarding"
-            data-testid="tab-onboarding"
-            onClick={() => setActiveTab('onboarding')}
-            className={cn(
-              'h-8 px-2.5 inline-flex items-center gap-1.5 text-[12px] border-b-2 transition-colors',
-              activeTab === 'onboarding'
-                ? 'border-primary text-foreground font-medium'
-                : 'border-transparent text-muted-foreground hover:text-foreground',
-            )}
-          >
-            <ListChecks className="w-3.5 h-3.5" strokeWidth={1.5} aria-hidden="true" />
-            Source Onboarding Tracker
-            {attentionSourceCount > 0 && (
-              <span className="font-mono text-[10px] rounded-sm border border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-400 px-1 py-px tabular-nums">
-                {attentionSourceCount}
-              </span>
-            )}
-          </button>
-        </div>
+      <div className="shrink-0">
+        <WizardHeader
+          step={effectiveStep}
+          vendor={vendorId}
+          mode={connectMode}
+          selectedRuleCount={chosenPulledRules.length}
+          busy={isBusy}
+          hasMigratedRules={hasMigratedRules}
+          showingOnboarding={showingOnboarding}
+          onJumpToStep={(target) => goToStep(target, { motionOverride: 'bak' })}
+          onGoToTracker={() => goToStep('tracker', { motionOverride: 'fwd' })}
+          onCloseOnboarding={handleCloseOnboarding}
+        />
       </div>
 
-      {/* Tab panels */}
-      <div className="px-5 py-4 flex-1">
-        {activeTab === 'workbench' ? (
+      <main className="flex-1 min-h-0 flex flex-col overflow-hidden">
+        <div ref={contentScrollRef} className="flex-1 min-h-0 overflow-y-auto flex flex-col">
+        {showingOnboarding ? (
+          <div className="px-6 py-5 flex-1">
+            <SourceOnboarding
+              embedded
+              onOpenWorkbench={() => {
+                setShowingOnboarding(false);
+                handleStartMoreMigration();
+              }}
+            />
+          </div>
+        ) : !canViewDetections ? (
+          <div className="w-full max-w-[720px] mx-auto px-6 py-12">
+            <div
+              role="alert"
+              className="border border-border rounded-lg bg-card p-6 text-[13px] text-muted-foreground"
+            >
+              Requires <code className="font-mono text-foreground">detections:view</code> permission
+              to migrate detection rules.
+            </div>
+          </div>
+        ) : vendorsQuery.isError ? (
+          <div className="w-full max-w-[720px] mx-auto px-6 py-12">
+            <LoadErrorBanner
+              what="SIEM migration vendors"
+              error={vendorsQuery.error}
+              onRetry={() => {
+                void vendorsQuery.refetch();
+              }}
+              retrying={vendorsQuery.isFetching}
+            />
+          </div>
+        ) : isInitialLoading ? (
           <div
-            role="tabpanel"
-            id="migration-panel-workbench"
-            aria-labelledby="migration-tab-workbench"
-            className="space-y-4"
+            role="status"
+            className="flex-1 flex items-center justify-center gap-2.5 py-16 text-[13px] text-muted-foreground"
           >
-            {!canViewDetections ? (
-              <div role="alert" className="border border-border rounded-md bg-card p-6 text-muted-foreground">
-                Requires <code className="font-mono text-foreground">detections:view</code> permission to use the Rule Migration &amp; Proof Workbench.
-              </div>
+            <LoadingIcon className="w-4 h-4 text-primary" />
+            <span>Loading SIEM migration…</span>
+          </div>
+        ) : effectiveStep === 'tracker' ? (
+          <MigrationTracker
+            key="tracker"
+            items={migratedTrackerItems}
+            sourceTelemetryIndex={sourceTelemetryIndex}
+            canPromote={canPromoteDetections}
+            canDelete={canDeleteDetections}
+            canViewSources={canViewSources}
+            mutatingRuleIds={mutatingRuleIds}
+            bulkPromoting={bulkPromoting}
+            deletingAll={deletingAll}
+            headingRef={headingRef}
+            motionClass={motionClass}
+            onMigrateMore={handleStartMoreMigration}
+            onOpenSourceOnboarding={handleOpenOnboarding}
+            onGoLive={(id, mode) => {
+              void handleGoLiveRule(id, mode);
+            }}
+            onBackToStaging={(id, mode) => {
+              void handleBackToStagingRule(id, mode);
+            }}
+            onGoLiveAllReady={(targets) => {
+              void handleGoLiveAllReady(targets);
+            }}
+            onDeleteMigration={(ruleIds) => handleDeleteMigration(ruleIds)}
+          />
+        ) : effectiveStep === 'vendor' ? (
+          <StepVendor
+            key="vendor"
+            vendors={vendors}
+            selectedVendor={vendorId}
+            headingRef={headingRef}
+            motionClass={motionClass}
+            onPickVendor={handlePickVendor}
+          />
+        ) : effectiveStep === 'connect' && activeVendor ? (
+          <StepConnect
+            key={`connect-${activeVendor.vendor}`}
+            vendor={activeVendor}
+            mode={connectMode}
+            onModeChange={setConnectMode}
+            pulling={pullingUi}
+            canPull={canCreateDetections}
+            serverError={pullError}
+            onClearServerError={() => setPullError(null)}
+            hostedEnclave={hostedEnclave}
+            allowInsecureTlsPermitted={allowInsecureTlsPermitted}
+            privateNetworksPermitted={privateNetworksPermitted}
+            headingRef={headingRef}
+            motionClass={motionClass}
+            onPull={(req) => pullMutation.mutate(req)}
+          />
+        ) : effectiveStep === 'rules' && activeVendor ? (
+          <StepRules
+            key="rules"
+            vendor={activeVendor.vendor}
+            rules={pulledRules}
+            warnings={pullWarnings}
+            pickedIds={pickedIds}
+            alreadyImportedVendorRuleIds={alreadyImportedVendorRuleIds}
+            aiAvailable={aiAvailable}
+            useAi={useAi}
+            onUseAiChange={setUseAi}
+            onToggleRule={handleToggleRule}
+            onSelectMany={handleSelectManyRules}
+            headingRef={headingRef}
+            motionClass={motionClass}
+          />
+        ) : effectiveStep === 'review' && activeVendor ? (
+          <StepReview
+            key="review"
+            vendor={activeVendor.vendor}
+            selectedPulledRules={chosenPulledRules}
+            pulledByConversionId={pulledByConversionId}
+            conversionResults={conversionResults}
+            converting={convertMutation.isPending}
+            converted={converted}
+            convertError={convertError}
+            byoAiRequired={byoAiRequired}
+            canConfigureAiSettings={
+              capabilities.melod &&
+              hasAnyPermission(['settings:ai', 'settings:ai_providers', 'settings:agent_models'])
+            }
+            acceptedIds={acceptedIds}
+            nplOverrides={nplOverrides}
+            importError={importError}
+            headingRef={headingRef}
+            motionClass={motionClass}
+            onAcceptRule={(id) => handleAcceptRule(id)}
+            onInspectRule={(id) => setInspectedConversionId(id)}
+            onRetryConvert={handleRetryConvert}
+          />
+        ) : null}
+        </div>
+
+        {/* Pinned Wizard Footer */}
+        {showFooter && (
+          <footer
+            data-testid="wizard-sticky-footer"
+            className="shrink-0 z-10 border-t border-border bg-card px-4 sm:px-8 py-3.5 flex items-center justify-between gap-4"
+          >
+            {effectiveStep === 'connect' ? (
+              <>
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={handleConnectBack}
+                  data-testid="wizard-back-btn"
+                  className="min-h-[42px] px-5 text-[13px] font-medium"
+                >
+                  Back
+                </Button>
+                <Button
+                  type="submit"
+                  form="migration-connect-form"
+                  disabled={pullingUi || !canCreateDetections}
+                  data-testid="wizard-next-btn"
+                  className="min-h-[42px] px-6 text-[13px] font-semibold"
+                >
+                  {pullingUi
+                    ? 'Pulling rules…'
+                    : (activeVendor?.supportsApiPull && connectMode === 'api')
+                      ? 'Pull my rules'
+                      : 'Read my rules'}
+                </Button>
+              </>
+            ) : effectiveStep === 'rules' ? (
+              <>
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={() => goToStep('connect', { motionOverride: 'bak' })}
+                  data-testid="wizard-back-btn"
+                  className="min-h-[42px] px-5 text-[13px] font-medium"
+                >
+                  Back
+                </Button>
+                <div className="flex items-center gap-4">
+                  <span
+                    data-testid="wizard-footer-note"
+                    className="hidden sm:inline text-[13px] text-muted-foreground tabular-nums"
+                  >
+                    {chosenPulledRules.length} of {pulledRules.length} selected
+                  </span>
+                  <Button
+                    type="button"
+                    disabled={chosenPulledRules.length === 0}
+                    onClick={() => {
+                      setConverted(false);
+                      setConversionResults([]);
+                      setAcceptedIds(new Set());
+                      setConvertError(null);
+                      setByoAiRequired(false);
+                      lastAutoConvertKeyRef.current = null;
+                      goToStep('review', { motionOverride: 'fwd' });
+                    }}
+                    data-testid="wizard-next-btn"
+                    className="min-h-[42px] px-6 text-[13px] font-semibold"
+                  >
+                    {chosenPulledRules.length > 0
+                      ? `Convert ${pluralize(chosenPulledRules.length, 'rule')}`
+                      : 'Choose a rule'}
+                  </Button>
+                </div>
+              </>
             ) : (
               <>
-                {/* Step progress strip */}
-                <nav
-                  aria-label="Migration workflow steps"
-                  className="flex flex-wrap items-center gap-1 border border-border rounded-md bg-card p-1.5"
+                <Button
+                  type="button"
+                  variant="outline"
+                  disabled={importMutation.isPending}
+                  onClick={() => goToStep('rules', { motionOverride: 'bak' })}
+                  data-testid="wizard-back-btn"
+                  className="min-h-[42px] px-5 text-[13px] font-medium"
                 >
-                  {(
-                    [
-                      { id: 'connect', label: '1. Connect & Pull', enabled: true },
-                      {
-                        id: 'select',
-                        label: `2. Select Rules${pulledRules.length ? ` (${pulledRules.length})` : ''}`,
-                        enabled: pulledRules.length > 0,
-                      },
-                      {
-                        id: 'results',
-                        label: `3. Proof & Import${conversionResults.length ? ` (${conversionResults.length})` : ''}`,
-                        enabled: conversionResults.length > 0,
-                      },
-                    ] as const
-                  ).map((item) => (
-                    <button
-                      key={item.id}
-                      type="button"
-                      disabled={!item.enabled}
-                      aria-current={step === item.id ? 'step' : undefined}
-                      onClick={() => {
-                        if (item.enabled) setStep(item.id);
-                      }}
-                      className={cn(
-                        'h-7 px-3 rounded-sm font-mono text-[11px] transition-colors',
-                        step === item.id
-                          ? 'bg-primary text-primary-foreground font-medium'
-                          : item.enabled
-                            ? 'text-muted-foreground hover:bg-muted/40 hover:text-foreground'
-                            : 'text-muted-foreground/45 cursor-not-allowed',
-                      )}
+                  Back
+                </Button>
+                <div className="flex items-center gap-4">
+                  {converted && (
+                    <span
+                      data-testid="wizard-footer-note"
+                      className="hidden sm:inline text-[13px] text-muted-foreground"
                     >
-                      {item.label}
-                    </button>
-                  ))}
-                </nav>
-
-                {vendorsQuery.isError ? (
-                  <LoadErrorBanner
-                    what="SIEM migration vendors"
-                    error={vendorsQuery.error}
-                    onRetry={() => {
-                      void vendorsQuery.refetch();
-                    }}
-                    retrying={vendorsQuery.isFetching}
-                  />
-                ) : vendorsQuery.isPending ? (
-                  <p className="py-6 text-muted-foreground" role="status">
-                    Loading supported SIEM connectors…
-                  </p>
-                ) : step === 'connect' ? (
-                  <VendorSelectPanel
-                    vendors={vendors}
-                    selectedVendorId={effectiveVendorId}
-                    onSelectVendor={(id) => {
-                      setSelectedVendorId(id);
-                      setPullError(null);
-                      pullMutation.reset();
-                    }}
-                    onPull={(req) => {
-                      pullMutation.mutate(req);
-                    }}
-                    pulling={pullMutation.isPending}
-                    canPull={canCreateDetections}
-                    error={pullError}
-                  />
-                ) : step === 'select' ? (
-                  <PulledRulesTable
-                    vendorName={activeVendor?.displayName ?? pulledVendorId ?? 'SIEM'}
-                    sessionId={sessionId ?? '—'}
-                    redactedEndpoint={redactedEndpoint}
-                    rules={pulledRules}
-                    warnings={pullWarnings}
-                    selectedConversionIds={selectedPulledIds}
-                    aiAvailable={aiAvailable}
-                    useAi={useAi}
-                    canConfigureAiSettings={
-                      capabilities.melod &&
-                      hasAnyPermission(['settings:ai', 'settings:ai_providers', 'settings:agent_models'])
+                      {reviewBuckets.check.length > 0
+                        ? `${reviewBuckets.check.length} still to check. `
+                        : ''}
+                      Rules start in staging, so nothing alerts yet.
+                    </span>
+                  )}
+                  <Button
+                    type="button"
+                    disabled={
+                      !converted ||
+                      convertMutation.isPending ||
+                      importMutation.isPending ||
+                      !canCreateDetections ||
+                      reviewBuckets.ready.length === 0
                     }
-                    byoAiRequiredError={byoAiRequired}
-                    onUseAiChange={setUseAi}
-                    onToggleRule={handleTogglePulled}
-                    onSelectMany={handleSelectManyPulled}
-                    onBackToConnect={() => setStep('connect')}
-                    onConvertSelected={handleConvertSelected}
-                    converting={convertMutation.isPending}
-                    error={convertMutation.error instanceof Error ? convertMutation.error.message : null}
-                  />
-                ) : (
-                  <ConversionResultsTable
-                    results={conversionResults}
-                    aiUsed={aiUsedInRun}
-                    skillVersion={runSkillVersion || skillVersion}
-                    selectedForImport={selectedImportIds}
-                    acknowledgedConversionIds={acknowledgedIds}
-                    nplOverrides={nplOverrides}
-                    sourceTelemetryIndex={sourceTelemetryIndex}
-                    canImport={canCreateDetections}
-                    importing={importMutation.isPending}
-                    importSummary={importSummary}
-                    error={importMutation.error instanceof Error ? importMutation.error.message : null}
-                    onToggleImportRule={handleToggleImportRule}
-                    onToggleAcknowledge={handleToggleAcknowledge}
-                    onInspectRule={(id) => setInspectedConversionId(id)}
-                    onBackToSelection={() => setStep('select')}
-                    onImportSelected={handleImportSelected}
-                    onOpenOnboardingTab={() => setActiveTab('onboarding')}
-                  />
-                )}
+                    onClick={handleImportReady}
+                    data-testid="wizard-next-btn"
+                    className="min-h-[42px] px-6 text-[13px] font-semibold"
+                  >
+                    {importMutation.isPending
+                      ? 'Importing…'
+                      : !converted
+                        ? 'Converting…'
+                        : reviewBuckets.ready.length > 0
+                          ? `Import ${pluralize(reviewBuckets.ready.length, 'rule')}`
+                          : 'Nothing to import'}
+                  </Button>
+                </div>
               </>
             )}
-          </div>
-        ) : (
-          <div
-            role="tabpanel"
-            id="migration-panel-onboarding"
-            aria-labelledby="migration-tab-onboarding"
-          >
-            <SourceOnboarding embedded />
-          </div>
+          </footer>
         )}
-      </div>
+      </main>
 
-      {/* Slide-over Proof Inspector Drawer */}
+      {/* Existing 4-Gate Proof Inspector & nPL Override Sheet */}
       <ProofInspectorDrawer
         record={inspectedRecord}
         pulledRule={
-          inspectedRecord ? pulledByConversionId.get(inspectedRecord.conversionId) ?? null : null
+          inspectedRecord
+            ? pulledByConversionId.get(inspectedRecord.conversionId) ?? null
+            : null
         }
         nplOverride={
           inspectedRecord ? nplOverrides[inspectedRecord.conversionId] : undefined
@@ -636,11 +1388,11 @@ export function SiemMigrationHub() {
         }}
         sourceTelemetryIndex={sourceTelemetryIndex}
         acknowledged={
-          inspectedRecord ? acknowledgedIds.has(inspectedRecord.conversionId) : false
+          inspectedRecord ? acceptedIds.has(inspectedRecord.conversionId) : false
         }
         onToggleAcknowledge={handleToggleAcknowledge}
         onSaveNplOverride={handleSaveNplOverride}
-        onRerunConversion={(conversionId) => rerunMutation.mutate(conversionId)}
+        onRerunConversion={(id) => rerunMutation.mutate(id)}
         rerunning={rerunMutation.isPending}
       />
     </div>

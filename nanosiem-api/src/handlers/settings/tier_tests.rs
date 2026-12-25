@@ -55,6 +55,7 @@ fn settings_cannot_change_hosted_operator_to_evade_ai_allowance() {
 fn capabilities_and_tier_agree_on_sso() {
     let caps = crate::handlers::capabilities::capabilities_response(
         crate::handlers::capabilities::SSO_AVAILABLE,
+        false,
     );
     let tier = clamp_to_build(TierLimits::for_tier_unoverridden(
         OrganizationTier::Unrestricted,

@@ -47,6 +47,8 @@ async fn ssrf_rejects_http_private_loopback_link_local_and_cloud_metadata() {
             credentials: PullCredentials::bearer("super-secret-splunk-token"),
             options: VendorPullOptions::default(),
             max_rules: 10,
+            ca_pem: None,
+            allow_insecure_tls: false,
         };
         let err = pull_vendor_rules_with_policy(&req, &strict)
             .await
@@ -79,6 +81,8 @@ async fn ssrf_rejects_http_private_loopback_link_local_and_cloud_metadata() {
             credentials: PullCredentials::bearer("tok"),
             options: VendorPullOptions::default(),
             max_rules: 10,
+            ca_pem: None,
+            allow_insecure_tls: false,
         };
         let err = pull_vendor_rules_with_policy(&req_blocked, &onprem)
             .await
@@ -178,6 +182,8 @@ async fn url_embedded_credentials_and_path_traversal_are_rejected() {
         credentials: PullCredentials::bearer("tok"),
         options: VendorPullOptions::default(),
         max_rules: 10,
+        ca_pem: None,
+        allow_insecure_tls: false,
     };
     assert!(matches!(
         pull_vendor_rules_with_policy(&req_userinfo, &policy).await,
@@ -195,6 +201,8 @@ async fn url_embedded_credentials_and_path_traversal_are_rejected() {
             ..Default::default()
         },
         max_rules: 10,
+        ca_pem: None,
+        allow_insecure_tls: false,
     };
     assert!(matches!(
         pull_vendor_rules_with_policy(&req_trav, &policy).await,
@@ -252,6 +260,8 @@ async fn pull_splunk_bearer_pagination_and_correlation_filter() {
             ..Default::default()
         },
         max_rules: 50,
+        ca_pem: None,
+        allow_insecure_tls: false,
     };
     let res = pull_vendor_rules_with_policy(&req, &PullNetworkPolicy::loopback_test_only())
         .await
@@ -324,6 +334,8 @@ async fn pull_sentinel_arm_pagination_and_rejects_cross_origin_nextlink() {
             ..Default::default()
         },
         max_rules: 50,
+        ca_pem: None,
+        allow_insecure_tls: false,
     };
     let res = pull_vendor_rules_with_policy(&req, &PullNetworkPolicy::loopback_test_only())
         .await
@@ -385,6 +397,8 @@ async fn pull_chronicle_elastic_wazuh_datadog_sumo_and_qradar_mock_apis() {
                 ..Default::default()
             },
             max_rules: 10,
+            ca_pem: None,
+            allow_insecure_tls: false,
         },
         &policy,
     )
@@ -422,6 +436,8 @@ async fn pull_chronicle_elastic_wazuh_datadog_sumo_and_qradar_mock_apis() {
             credentials: PullCredentials::api_key("el-key-b64"),
             options: VendorPullOptions { space_id: Some("secops".into()), ..Default::default() },
             max_rules: 10,
+            ca_pem: None,
+            allow_insecure_tls: false,
         },
         &policy,
     )
@@ -464,6 +480,8 @@ async fn pull_chronicle_elastic_wazuh_datadog_sumo_and_qradar_mock_apis() {
             credentials: PullCredentials::basic("wazuh", "secret"),
             options: VendorPullOptions::default(),
             max_rules: 10,
+            ca_pem: None,
+            allow_insecure_tls: false,
         },
         &policy,
     )
@@ -501,6 +519,8 @@ async fn pull_chronicle_elastic_wazuh_datadog_sumo_and_qradar_mock_apis() {
             credentials: PullCredentials::datadog("dd-api", "dd-app"),
             options: VendorPullOptions::default(),
             max_rules: 10,
+            ca_pem: None,
+            allow_insecure_tls: false,
         },
         &policy,
     )
@@ -537,6 +557,8 @@ async fn pull_chronicle_elastic_wazuh_datadog_sumo_and_qradar_mock_apis() {
             credentials: PullCredentials::basic("access-id", "access-key"),
             options: VendorPullOptions::default(),
             max_rules: 10,
+            ca_pem: None,
+            allow_insecure_tls: false,
         },
         &policy,
     )
@@ -571,6 +593,8 @@ async fn pull_chronicle_elastic_wazuh_datadog_sumo_and_qradar_mock_apis() {
             credentials: PullCredentials::sec_token("qradar-sec-tok"),
             options: VendorPullOptions::default(),
             max_rules: 10,
+            ca_pem: None,
+            allow_insecure_tls: false,
         },
         &policy,
     )
@@ -596,6 +620,8 @@ async fn response_size_cap_rejects_oversized_vendor_body() {
         credentials: PullCredentials::bearer("tok"),
         options: VendorPullOptions::default(),
         max_rules: 10,
+        ca_pem: None,
+        allow_insecure_tls: false,
     };
     assert!(matches!(
         pull_vendor_rules_with_policy(&req, &tiny_cap).await,
@@ -960,6 +986,8 @@ async fn vendor_region_and_site_allowlists_prevent_credential_exfiltration() {
             ..Default::default()
         },
         max_rules: 10,
+        ca_pem: None,
+        allow_insecure_tls: false,
     };
     assert!(matches!(
         pull_vendor_rules_with_policy(&bad_dd, &strict).await,
@@ -975,6 +1003,8 @@ async fn vendor_region_and_site_allowlists_prevent_credential_exfiltration() {
             ..Default::default()
         },
         max_rules: 10,
+        ca_pem: None,
+        allow_insecure_tls: false,
     };
     assert!(matches!(
         pull_vendor_rules_with_policy(&bad_sumo, &strict).await,
@@ -992,9 +1022,158 @@ async fn vendor_region_and_site_allowlists_prevent_credential_exfiltration() {
             ..Default::default()
         },
         max_rules: 10,
+        ca_pem: None,
+        allow_insecure_tls: false,
     };
     assert!(matches!(
         pull_vendor_rules_with_policy(&bad_chron, &strict).await,
         Err(PullError::InvalidRequest(_))
     ));
+}
+
+// =========================================================================
+// 6. Server-Side Paste Format Validation Regression Tests
+// =========================================================================
+
+#[test]
+fn paste_parsers_reject_gibberish_csdddsd_across_all_nine_vendor_formats() {
+    // Regression test for P0 bug: `csdddsd` previously parsed as a valid Sigma YAML
+    // scalar, passed verification as "Adapted, 88% conf", and was offered for import.
+    let sigma_err = parse_pasted_rules(RuleFormat::SigmaYaml, "csdddsd", None)
+        .expect_err("Sigma YAML parser MUST reject plain scalar gibberish `csdddsd`");
+    assert!(
+        matches!(sigma_err, PullError::ParseError(ref m) if m.contains("title") && m.contains("detection")),
+        "expected Sigma ParseError mentioning title & detection, got {sigma_err:?}"
+    );
+
+    // Sigma YAML mapping missing `detection` or `title` must also fail before conversion.
+    assert!(matches!(
+        parse_pasted_rules(RuleFormat::SigmaYaml, "title: Missing Detection Only\nlevel: high\n", None),
+        Err(PullError::ParseError(_))
+    ));
+    assert!(matches!(
+        parse_pasted_rules(RuleFormat::SigmaYaml, "detection:\n  selection:\n    EventID: 4625\n  condition: selection\n", None),
+        Err(PullError::ParseError(_))
+    ));
+    assert!(matches!(
+        parse_pasted_rules(RuleFormat::SigmaYaml, "title: Empty Detection\ndetection: {}\n", None),
+        Err(PullError::ParseError(_))
+    ));
+
+    // All 9 supported vendor paste formats MUST reject `csdddsd` server-side!
+    let all_formats = [
+        RuleFormat::SigmaYaml,
+        RuleFormat::Spl,
+        RuleFormat::Kql,
+        RuleFormat::Yaral,
+        RuleFormat::ElasticJson,
+        RuleFormat::WazuhXml,
+        RuleFormat::DatadogJson,
+        RuleFormat::SumoJson,
+        RuleFormat::QradarAql,
+    ];
+    for fmt in all_formats {
+        let err = parse_pasted_rules(fmt, "csdddsd", None)
+            .expect_err(&format!("format {fmt:?} MUST reject gibberish `csdddsd`"));
+        assert!(
+            matches!(err, PullError::ParseError(_)),
+            "expected ParseError for {fmt:?} on `csdddsd`, got {err:?}"
+        );
+    }
+
+    // YARA-L missing `events:` or `condition:` must be rejected.
+    assert!(matches!(
+        parse_pasted_rules(RuleFormat::Yaral, "rule empty_rule { meta: author = \"x\" }", None),
+        Err(PullError::ParseError(_))
+    ));
+
+    // JSON formats with empty objects `{}` must be rejected.
+    for json_fmt in [
+        RuleFormat::ElasticJson,
+        RuleFormat::DatadogJson,
+        RuleFormat::SumoJson,
+        RuleFormat::WazuhXml,
+        RuleFormat::Kql,
+    ] {
+        assert!(
+            matches!(
+                parse_pasted_rules(json_fmt, "{}", None),
+                Err(PullError::ParseError(_))
+            ),
+            "format {json_fmt:?} must reject empty JSON object"
+        );
+    }
+}
+
+#[test]
+fn paste_parsers_accept_valid_multidoc_and_vendor_rules() {
+    // Multi-document SPL separated by `---`
+    let spl = "index=wineventlog EventCode=4625 | stats count by src_ip | where count > 5\n---\n| tstats count from datamodel=Authentication where Authentication.action=failure by Authentication.src";
+    let parsed_spl = parse_pasted_rules(RuleFormat::Spl, spl, None).expect("valid multi-doc SPL");
+    assert_eq!(parsed_spl.rules.len(), 2);
+
+    // Valid QRadar AQL
+    let aql = "SELECT sourceip, COUNT(*) AS c FROM events WHERE eventid = '4625' GROUP BY sourceip HAVING COUNT(*) >= 5";
+    let parsed_aql = parse_pasted_rules(RuleFormat::QradarAql, aql, None).expect("valid AQL");
+    assert_eq!(parsed_aql.rules.len(), 1);
+
+    // Valid KQL with `let` statement
+    let kql = "let threshold = 5;\nSecurityEvent | where EventID == 4625 | summarize count() by IpAddress | where count_ > threshold";
+    let parsed_kql = parse_pasted_rules(RuleFormat::Kql, kql, None).expect("valid KQL");
+    assert_eq!(parsed_kql.rules.len(), 1);
+}
+
+#[tokio::test]
+async fn sigma_attack_tactic_names_normalize_to_canonical_ta_ids_for_rule_import() {
+    let sigma = r#"
+title: Suspicious PowerShell Encoded Command Execution
+id: 6d3b2c4e-9f1a-4b2c-8e1a-1234567890ab
+status: test
+description: Detects PowerShell executing encoded commands
+level: high
+logsource:
+  category: process_creation
+  product: windows
+detection:
+  selection_img:
+    Image|endswith:
+      - '\powershell.exe'
+      - '\pwsh.exe'
+  selection_cmd:
+    CommandLine|contains:
+      - '-enc'
+      - '-EncodedCommand'
+  condition: selection_img and selection_cmd
+tags:
+  - attack.execution
+  - attack.defense_evasion
+  - attack.t1059.001
+  - attack.g0007
+"#;
+    let pulled = parse_pasted_rules(RuleFormat::SigmaYaml, sigma, None)
+        .expect("Sigma PowerShell rule must parse");
+    assert_eq!(pulled.rules.len(), 1);
+    assert_eq!(pulled.rules[0].mitre_tactics, vec!["TA0002", "TA0005"]);
+    assert_eq!(pulled.rules[0].mitre_techniques, vec!["T1059.001"]);
+
+    let outcome = convert_and_prove_rule(&pulled.rules[0], None).await;
+    assert_eq!(outcome.mitre_tactics, vec!["TA0002", "TA0005"]);
+    assert_eq!(outcome.mitre_techniques, vec!["T1059.001"]);
+
+    // Verify canonicalization across Sentinel/Elastic CamelCase names, slugs, and orphan checks.
+    assert_eq!(
+        crate::normalize_mitre_mappings_for_rule_write(
+            &["Execution".into(), "CredentialAccess".into(), "command_and_control".into(), "TA0008".into(), "bogus".into()],
+            &["t1059.001".into(), "attack.t1003".into(), "S0001".into()],
+        ),
+        (
+            vec!["TA0002".into(), "TA0006".into(), "TA0008".into(), "TA0011".into()],
+            vec!["T1003".into(), "T1059.001".into()],
+        )
+    );
+    // Incomplete (only tactic, no technique) clears both to satisfy detection_rules_mitre_mapping_check.
+    assert_eq!(
+        crate::normalize_mitre_mappings_for_rule_write(&["execution".into()], &[]),
+        (Vec::<String>::new(), Vec::<String>::new())
+    );
 }

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-// NAN-482 — 4-cell overview strip for the Rules dashboard.
+// NAN-482: 4-cell overview strip for the Rules dashboard.
 // Port of design-ref/shadcn/rules-overview.jsx. Velocity spark + peak-hour
 // callout remain placeholder-today; Fleet health was wired to real data in
 // NAN-612 (see /api/rules/fleet-health).
@@ -11,7 +11,7 @@ import { AlertTriangle, ArrowRight } from 'lucide-react';
 import type { DetectionRule, FleetHealthSummary, AlertVelocityBucket, ScheduleLagSummary } from '@/lib/api/types';
 import { SEV_META, bandOf, type SeverityKey } from './helpers';
 
-interface RulesOverviewProps {
+export interface RulesOverviewProps {
   rules: DetectionRule[];
   silentCount: number;
   alerts24h: number;
@@ -20,8 +20,8 @@ interface RulesOverviewProps {
   compact?: boolean;
   /**
    * Fleet-health rollup over the schedulable rule fleet (NAN-612).
-   * Pass `null`/`undefined` while loading or on error — the Fleet health cell
-   * falls back to em-dashes, matching the original placeholder layout.
+   * Pass `null`/`undefined` while loading or on error; the Fleet health cell
+   * falls back to `-`, matching the original placeholder layout.
    */
   fleetHealth?: FleetHealthSummary | null;
   /**
@@ -35,7 +35,7 @@ interface RulesOverviewProps {
   onReviewSilent?: () => void;
 }
 
-// Dot matrix — each dot = one rule. Color by severity, dim if silent/staging.
+// Dot matrix: each dot = one rule. Color by severity, dim if silent/staging.
 function FleetMatrix({ rules }: { rules: DetectionRule[] }) {
   const ordered = useMemo(() => {
     const order: Record<string, number> = { firing: 0, active: 1, silent: 2, staging: 3, disabled: 4 };
@@ -68,10 +68,10 @@ function FleetMatrix({ rules }: { rules: DetectionRule[] }) {
 // 24-hour velocity bars. NAN-1019: wired to `/api/alerts/velocity` instead
 // of the hard-coded fake series. When no buckets are loaded yet (or when a
 // quiet tenant has zero alerts in the window), all bars render at the
-// minimum height (faint outline) — same shape, honest data.
+// minimum height (faint outline): same shape, honest data.
 function VelocitySpark({ buckets, compact = false }: { buckets?: AlertVelocityBucket[] | null; compact?: boolean }) {
   // Server returns one bucket per hour over the requested window, but be
-  // defensive about empty / missing data — fall back to 24 zeros so the
+  // defensive about empty / missing data: fall back to 24 zeros so the
   // sparkline still occupies its layout slot.
   const bars: number[] = useMemo(() => {
     if (!buckets || buckets.length === 0) return Array(24).fill(0);
@@ -141,7 +141,7 @@ export function RulesOverview({ rules, silentCount, alerts24h, fleetHealth, velo
       style={{ background: 'var(--border)', containerType: 'inline-size' }}
     >
       <div className="grid grid-cols-[1fr_1fr_1fr_1fr] @max-[1100px]:grid-cols-2 @max-[640px]:grid-cols-1 gap-px">
-        {/* Cell 1 — Detection fleet */}
+        {/* Cell 1: Detection fleet */}
         <div className="p-3.5 flex flex-col bg-card">
           <div className="font-mono text-[9.5px] uppercase tracking-[0.12em] text-muted-foreground font-semibold">
             Detection fleet
@@ -184,10 +184,10 @@ export function RulesOverview({ rules, silentCount, alerts24h, fleetHealth, velo
           </div>
         </div>
 
-        {/* Cell 2 — Firing now */}
+        {/* Cell 2: Firing now */}
         <div className="p-3.5 relative bg-card">
           <div className="font-mono text-[9.5px] uppercase tracking-[0.12em] text-muted-foreground font-semibold flex items-center gap-1.5">
-            <span className="w-[5px] h-[5px] rounded-full bg-destructive animate-pulse" />
+            <span className="w-[5px] h-[5px] rounded-full bg-destructive" />
             Firing now
           </div>
           <div className="flex items-baseline gap-1.5 mt-1">
@@ -207,12 +207,9 @@ export function RulesOverview({ rules, silentCount, alerts24h, fleetHealth, velo
             </div>
             <VelocitySpark buckets={velocity} />
           </div>
-          <div className="mt-2 text-[10.5px] text-muted-foreground">
-            24h velocity trend
-          </div>
         </div>
 
-        {/* Cell 3 — Needs review */}
+        {/* Cell 3: Needs review */}
         <div className="p-3.5 relative bg-card">
           <div className="font-mono text-[9.5px] uppercase tracking-[0.12em] text-muted-foreground font-semibold flex items-center gap-1.5">
             <AlertTriangle className="w-3 h-3 text-warning" strokeWidth={2} />
@@ -239,10 +236,10 @@ export function RulesOverview({ rules, silentCount, alerts24h, fleetHealth, velo
           )}
         </div>
 
-        {/* Cell 4 — Fleet health (NAN-612). Backed by /api/rules/fleet-health.
+        {/* Cell 4: Fleet health (NAN-612). Backed by /api/rules/fleet-health.
             Counts are over the schedulable fleet (Live/Alerting + scheduled +
             has cron). When `fleetHealth` is null/undefined or `total` is 0,
-            we fall back to em-dashes — same shape as the original placeholder. */}
+            we fall back to `-`, same shape as the original placeholder. */}
         <FleetHealthCell fleetHealth={fleetHealth ?? null} schedulingLag={schedulingLag ?? null} />
       </div>
     </div>
@@ -327,7 +324,7 @@ function CompactRulesOverview({
 
         <div className="min-w-0 bg-card px-3 py-2.5">
           <OverviewLabel>
-            <span className="size-[5px] rounded-full bg-destructive animate-pulse" />
+            <span className="size-[5px] rounded-full bg-destructive" />
             Firing now
           </OverviewLabel>
           <div className="mt-1 flex items-end justify-between gap-3">
@@ -370,7 +367,7 @@ function CompactRulesOverview({
         <div className="min-w-0 bg-card px-3 py-2.5">
           <OverviewLabel><Term id="fleet-health">Fleet health</Term></OverviewLabel>
           <div className="mt-1 flex items-baseline gap-1.5">
-            <OverviewValue>{healthPct ?? '—'}</OverviewValue>
+            <OverviewValue>{healthPct ?? '-'}</OverviewValue>
             {healthPct != null && <span className="text-[12px] text-muted-foreground">%</span>}
             {hasHealth && (
               <span className="font-mono text-[9.5px] text-muted-foreground tabular-nums">
@@ -379,9 +376,9 @@ function CompactRulesOverview({
             )}
           </div>
           <div className="mt-1.5 flex items-center gap-3 font-mono text-[9.5px] text-muted-foreground">
-            <HealthDatum label="Healthy" value={hasHealth ? fleetHealth?.healthy ?? 0 : '—'} color="var(--success)" />
-            <HealthDatum label="Slow" value={hasHealth ? fleetHealth?.slow ?? 0 : '—'} color="var(--warning)" />
-            <HealthDatum label="Errors" value={hasHealth ? fleetHealth?.errors ?? 0 : '—'} color="var(--destructive)" />
+            <HealthDatum label="Healthy" value={hasHealth ? fleetHealth?.healthy ?? 0 : '-'} color="var(--success)" />
+            <HealthDatum label="Slow" value={hasHealth ? fleetHealth?.slow ?? 0 : '-'} color="var(--warning)" />
+            <HealthDatum label="Errors" value={hasHealth ? fleetHealth?.errors ?? 0 : '-'} color="var(--destructive)" />
           </div>
           {!hasHealth && (
             <div className="mt-1 truncate text-[9.5px] text-muted-foreground/70">
@@ -423,7 +420,7 @@ function HealthDatum({ label, value, color }: { label: string; value: number | s
 
 // Tri-segment progress bar (green / amber / red) sized proportionally so a
 // reviewer can read the mix at a glance. Empty (pending) rules in the fleet
-// — those without a `last_run_at` — show as the empty remainder of the bar.
+// (those without a `last_run_at`) show as the empty remainder of the bar.
 function FleetHealthCell({ fleetHealth, schedulingLag }: { fleetHealth: FleetHealthSummary | null; schedulingLag: ScheduleLagSummary | null }) {
   const total = fleetHealth?.total ?? 0;
   const healthy = fleetHealth?.healthy ?? 0;
@@ -450,7 +447,7 @@ function FleetHealthCell({ fleetHealth, schedulingLag }: { fleetHealth: FleetHea
       </div>
       <div className="flex items-baseline gap-1.5 mt-1">
         <span className="text-[26px] font-semibold text-foreground tabular-nums leading-none">
-          {pct == null ? '—' : pct}
+          {pct == null ? '-' : pct}
         </span>
         <span className="text-[14px] text-muted-foreground">%</span>
         {hasData && (
@@ -481,7 +478,7 @@ function FleetHealthCell({ fleetHealth, schedulingLag }: { fleetHealth: FleetHea
             <span>Healthy</span>
           </div>
           <div className="text-foreground tabular-nums mt-0.5">
-            {hasData ? healthy : '—'}
+            {hasData ? healthy : '-'}
           </div>
         </div>
         <div>
@@ -490,7 +487,7 @@ function FleetHealthCell({ fleetHealth, schedulingLag }: { fleetHealth: FleetHea
             <span>Slow</span>
           </div>
           <div className="text-foreground tabular-nums mt-0.5">
-            {hasData ? slow : '—'}
+            {hasData ? slow : '-'}
           </div>
         </div>
         <div>
@@ -499,7 +496,7 @@ function FleetHealthCell({ fleetHealth, schedulingLag }: { fleetHealth: FleetHea
             <span>Errors</span>
           </div>
           <div className="text-foreground tabular-nums mt-0.5">
-            {hasData ? errors : '—'}
+            {hasData ? errors : '-'}
           </div>
         </div>
       </div>
@@ -522,7 +519,7 @@ function formatLag(secs: number): string {
 }
 
 /**
- * NAN-3064 — scheduling lag in one dense mono line: rules behind schedule,
+ * NAN-3064: scheduling lag in one dense mono line: rules behind schedule,
  * max and p95 lag. Turns destructive when a rule lags more than twice its
  * interval (the scheduler can't keep up); the title lists the worst rules.
  */

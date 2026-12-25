@@ -5,12 +5,13 @@
 
 import type { ReactNode } from 'react';
 import {
-  Box,
   Download,
   GitCommit,
   Search as SearchIcon,
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
+import { BetaBadge } from '@/components/ui/beta-badge';
+import { PageHeader } from '@/components/ui/page-header';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { PermissionAction } from '@/components/repositories/PermissionAction';
 import type { ActionAccess } from '@/components/repositories/repository-action-policy';
@@ -36,26 +37,20 @@ export function ReposHeader({
   viewToggleSlot,
 }: HeaderProps) {
   return (
-    <div className="shrink-0 border-b border-border bg-card/30 px-5 py-3.5 flex items-center gap-4">
-      <div className="w-[38px] h-[38px] rounded-lg border border-border bg-card flex items-center justify-center shrink-0">
-        <Box className="w-[18px] h-[18px] text-foreground/70" strokeWidth={1.5} />
-      </div>
-      <div className="flex-1 min-w-0">
-        <div className="flex items-center gap-2.5 flex-wrap">
-          <div className="text-[16.5px] font-semibold tracking-[-0.01em] text-foreground">
-            <Term id="parser-repository">Parser repositories</Term>
-          </div>
-          <span className="text-[10px] font-mono uppercase tracking-wider text-muted-foreground border border-border rounded px-1.5 py-px">
-            beta
-          </span>
-          {viewToggleSlot}
-        </div>
-      </div>
-
-      {airgapSlot && (
-        <div className="flex items-center shrink-0">{airgapSlot}</div>
-      )}
-    </div>
+    <PageHeader
+      className="shrink-0 border-b border-border bg-card/30 px-5 py-3.5"
+      title={<Term id="parser-repository">Parser repositories</Term>}
+      badge={<BetaBadge />}
+      description="Browse, import, and sync community and official OCSF parsers from Git repositories."
+      actions={
+        viewToggleSlot || airgapSlot ? (
+          <>
+            {viewToggleSlot}
+            {airgapSlot}
+          </>
+        ) : undefined
+      }
+    />
   );
 }
 

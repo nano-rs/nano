@@ -1,0 +1,50 @@
+slug: k8s_pod_exec_egress
+name: Kubernetes pod exec / attach
+description: Flags principals invoking interactive pod exec, attach, or port-forward operations on unfamiliar Kubernetes workloads.
+family: process
+mode: categorical
+privileged: true
+default_enabled: true
+default_shadow: false
+spec:
+  match:
+    class_uids: [6003]
+    source_types: [kubernetes_audit]
+    where:
+      - field: api.operation
+        op: in
+        values:
+          - create pods/exec
+          - connect pods/exec
+          - get pods/exec
+          - create pods/attach
+          - connect pods/attach
+          - create pods/portforward
+          - connect pods/portforward
+          - pods/exec
+          - pods/attach
+          - pods/portforward
+          - exec
+          - attach
+          - portforward
+      - field: status_id
+        op: eq
+        value: "1"
+  subject:
+    fields:
+      - actor.user.name
+      - actor.user.uid
+    kind: user
+    normalizer: lower
+  object:
+    fields:
+      - resources.namespace|unmapped.k8s_namespace|unmapped.namespace
+      - resources.name
+    join: "/"
+    normalizer: lower
+  thresholds:
+    min_active_days: 0
+    surprise_floor_bits: 6.0
+    fleet_common_damping: false
+  limits:
+    max_edges_per_tenant: 25000

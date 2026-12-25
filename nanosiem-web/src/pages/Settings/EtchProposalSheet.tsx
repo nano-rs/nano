@@ -35,6 +35,7 @@ import { Button } from '@/components/ui/button';
 import { Checkbox } from '@/components/ui/checkbox';
 import { ConfirmDialog } from '@/components/ui/confirm-dialog';
 import { DetailSheet } from '@/components/ui/detail-sheet';
+import { SectionLabel } from '@/components/ui/section-label';
 import { Term } from '@/components/ui/term';
 import { Textarea } from '@/components/ui/textarea';
 import { LoadingIcon } from '@/components/icons/LoadingIcon';
@@ -79,44 +80,37 @@ function getProposalStatusMeta(status: EtchProposalStatus): {
     case 'pending_review':
       return {
         label: 'Pending review',
-        className:
-          'border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-400',
+        className: 'border-warning/35 bg-warning/10 text-warning',
       };
     case 'auto_migrating':
       return {
         label: 'Auto-migrating',
-        className:
-          'border-sky-500/35 bg-sky-500/10 text-sky-700 dark:text-sky-400',
+        className: 'border-primary/35 bg-primary/10 text-primary',
       };
     case 'promoted_pivt_auto':
       return {
         label: 'Auto-migrated (pivt)',
-        className:
-          'border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400',
+        className: 'border-success/35 bg-success/10 text-success',
       };
     case 'promoted_after_review':
       return {
         label: 'Promoted',
-        className:
-          'border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400',
+        className: 'border-success/35 bg-success/10 text-success',
       };
     case 'promoted_auto':
       return {
         label: 'Auto-promoted',
-        className:
-          'border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400',
+        className: 'border-success/35 bg-success/10 text-success',
       };
     case 'rejected':
       return {
         label: 'Rejected',
-        className:
-          'border-red-500/30 bg-red-500/10 text-red-700 dark:text-red-400',
+        className: 'border-destructive/30 bg-destructive/10 text-destructive',
       };
     case 'rolled_back':
       return {
         label: 'Rolled back',
-        className:
-          'border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-400',
+        className: 'border-warning/35 bg-warning/10 text-warning',
       };
     case 'superseded':
       return {
@@ -139,7 +133,7 @@ export function ProposalStatusBadge({ status }: { status: EtchProposalStatus }) 
   return (
     <span
       className={cn(
-        'inline-flex items-center rounded border px-1.5 py-0.5 font-mono text-[10.5px] font-medium whitespace-nowrap',
+        'inline-flex items-center rounded-sm border px-1.5 py-0.5 text-[10.5px] font-medium whitespace-nowrap',
         meta.className,
       )}
     >
@@ -169,17 +163,17 @@ function formatApplyStatus(status: EtchImpactItem['apply_status']): {
     case 'applied':
       return {
         label: 'Applied',
-        className: 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400',
+        className: 'border-success/30 bg-success/10 text-success',
       };
     case 'rolled_back':
       return {
         label: 'Rolled back',
-        className: 'border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-400',
+        className: 'border-warning/30 bg-warning/10 text-warning',
       };
     case 'failed':
       return {
         label: 'Apply failed',
-        className: 'border-red-500/30 bg-red-500/10 text-red-700 dark:text-red-400',
+        className: 'border-destructive/30 bg-destructive/10 text-destructive',
       };
     case 'skipped':
       return {
@@ -195,16 +189,16 @@ function ValidationCheckPill({ label, ok }: { label: string; ok: boolean }) {
   return (
     <span
       className={cn(
-        'inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-[10px]',
+        'inline-flex items-center gap-1 rounded-sm border px-1.5 py-0.5 text-[10.5px] font-medium',
         ok
-          ? 'border-emerald-500/25 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400'
-          : 'border-red-500/30 bg-red-500/10 text-red-700 dark:text-red-400',
+          ? 'border-success/25 bg-success/10 text-success'
+          : 'border-destructive/30 bg-destructive/10 text-destructive',
       )}
     >
       {ok ? (
-        <CheckCircle2 className="w-2.5 h-2.5 shrink-0" />
+        <CheckCircle2 className="w-2.5 h-2.5 shrink-0" strokeWidth={1.5} />
       ) : (
-        <XCircle className="w-2.5 h-2.5 shrink-0" />
+        <XCircle className="w-2.5 h-2.5 shrink-0" strokeWidth={1.5} />
       )}
       {label}
     </span>
@@ -237,26 +231,24 @@ function FieldDiffSection({ diff }: { diff: EtchFieldDiff }) {
   return (
     <section aria-label="Field diff" className="space-y-2.5">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <h3 className="text-[10px] font-medium uppercase tracking-[0.12em] text-muted-foreground">
-          Field diff
-        </h3>
-        <span className="font-mono text-[10.5px] text-muted-foreground">
+        <SectionLabel as="h3">Field diff</SectionLabel>
+        <span className="text-[11px] text-muted-foreground tabular-nums">
           {diff.samples_compared} {diff.samples_compared === 1 ? 'sample' : 'samples'} compared
         </span>
       </div>
 
       {isEmpty ? (
-        <div className="rounded border border-border bg-background/50 px-3 py-2 text-[11.5px] text-muted-foreground">
+        <div className="rounded-md border border-border bg-background/50 px-3 py-2 text-[11.5px] text-muted-foreground">
           No field-level diff changes recorded for this proposal.
         </div>
       ) : (
-        <div className="rounded border border-border bg-background/50 p-3 space-y-2.5">
+        <div className="rounded-md border border-border bg-background/50 p-3 space-y-2.5">
           {diff.added_fields.length > 0 && (
             <div className="flex flex-wrap items-center gap-1.5">
               {diff.added_fields.map((field) => (
                 <span
                   key={`add-${field}`}
-                  className="inline-flex items-center rounded border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 font-mono text-[11px] text-emerald-700 dark:text-emerald-400"
+                  className="inline-flex items-center rounded-sm border border-success/30 bg-success/10 px-1.5 py-0.5 font-mono text-[11px] text-success"
                 >
                   +{field}
                 </span>
@@ -269,7 +261,7 @@ function FieldDiffSection({ diff }: { diff: EtchFieldDiff }) {
               {diff.removed_fields.map((field) => (
                 <span
                   key={`rem-${field}`}
-                  className="inline-flex items-center rounded border border-red-500/30 bg-red-500/10 px-1.5 py-0.5 font-mono text-[11px] text-red-700 dark:text-red-400"
+                  className="inline-flex items-center rounded-sm border border-destructive/30 bg-destructive/10 px-1.5 py-0.5 font-mono text-[11px] text-destructive"
                 >
                   -{field}
                 </span>
@@ -282,13 +274,13 @@ function FieldDiffSection({ diff }: { diff: EtchFieldDiff }) {
               {diff.moved_fields.map((moved) => (
                 <span
                   key={`move-${moved.old_path}-${moved.new_path}`}
-                  className="inline-flex items-center gap-1 rounded border border-amber-500/35 bg-amber-500/10 px-1.5 py-0.5 font-mono text-[11px] text-amber-800 dark:text-amber-300"
+                  className="inline-flex items-center gap-1 rounded-sm border border-warning/35 bg-warning/10 px-1.5 py-0.5 font-mono text-[11px] text-warning"
                 >
                   <span>{moved.old_path}</span>
-                  <ArrowRight className="w-3 h-3 shrink-0" />
+                  <ArrowRight className="w-3 h-3 shrink-0" strokeWidth={1.5} />
                   <span className="font-semibold">{moved.new_path}</span>
-                  <span className="text-[10px] opacity-80">
-                    ({Math.round(moved.confidence * 100)}% · {moved.sample_matches})
+                  <span className="text-[10.5px] opacity-80 tabular-nums">
+                    ({Math.round(moved.confidence * 100)}%, {moved.sample_matches})
                   </span>
                 </span>
               ))}
@@ -300,11 +292,11 @@ function FieldDiffSection({ diff }: { diff: EtchFieldDiff }) {
               {diff.type_changes.map((tc) => (
                 <span
                   key={`type-${tc.path}`}
-                  className="inline-flex items-center gap-1 rounded border border-sky-500/30 bg-sky-500/10 px-1.5 py-0.5 font-mono text-[11px] text-sky-800 dark:text-sky-300"
+                  className="inline-flex items-center gap-1 rounded-sm border border-primary/30 bg-primary/10 px-1.5 py-0.5 font-mono text-[11px] text-primary"
                 >
                   <span>{tc.path}:</span>
                   <span>{tc.old_type}</span>
-                  <ArrowRight className="w-3 h-3 shrink-0" />
+                  <ArrowRight className="w-3 h-3 shrink-0" strokeWidth={1.5} />
                   <span className="font-semibold">{tc.new_type}</span>
                 </span>
               ))}
@@ -313,17 +305,17 @@ function FieldDiffSection({ diff }: { diff: EtchFieldDiff }) {
                 <span
                   key={`class-${cc.old_class_uid}-${cc.new_class_uid}-${idx}`}
                   className={cn(
-                    'inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-[11px]',
+                    'inline-flex items-center gap-1 rounded-sm border px-1.5 py-0.5 font-mono text-[11px]',
                     cc.is_base_event_recovery
-                      ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400'
-                      : 'border-amber-500/35 bg-amber-500/10 text-amber-800 dark:text-amber-300',
+                      ? 'border-success/30 bg-success/10 text-success'
+                      : 'border-warning/35 bg-warning/10 text-warning',
                   )}
                 >
                   <span>class_uid {cc.old_class_uid}</span>
-                  <ArrowRight className="w-3 h-3 shrink-0" />
+                  <ArrowRight className="w-3 h-3 shrink-0" strokeWidth={1.5} />
                   <span className="font-semibold">{cc.new_class_uid}</span>
                   {cc.is_base_event_recovery && (
-                    <span className="text-[10px] opacity-85">· Base Event recovery</span>
+                    <span className="font-sans text-[10.5px] opacity-85 ml-1">Base Event recovery</span>
                   )}
                 </span>
               ))}
@@ -639,7 +631,7 @@ export function EtchProposalSheet({
   const footer = proposal ? (
     <div className="flex w-full flex-col gap-2.5">
       {isPendingReview && canManageProposals && hasBlockingBreaking && (
-        <label className="flex items-center gap-2 text-[11.5px] text-amber-700 dark:text-amber-400 cursor-pointer select-none">
+        <label className="flex items-center gap-2 text-[11.5px] text-warning cursor-pointer select-none">
           <Checkbox
             data-testid="etch-force-promote-checkbox"
             checked={forcePromoteWithoutMigrations}
@@ -670,9 +662,9 @@ export function EtchProposalSheet({
               data-testid="etch-proposal-reject-btn"
               disabled={anyActionPending}
               onClick={() => setRejectDialogOpen(true)}
-              className="h-7 text-[11.5px] mr-auto border-red-500/35 text-red-700 hover:bg-red-500/10 dark:text-red-400"
+              className="h-7 text-[11.5px] mr-auto border-destructive/35 text-destructive hover:bg-destructive/10"
             >
-              <XCircle className="w-3.5 h-3.5 mr-1.5" />
+              <XCircle className="w-3.5 h-3.5 mr-1.5" strokeWidth={1.5} />
               Reject
             </Button>
 
@@ -688,7 +680,7 @@ export function EtchProposalSheet({
               {migrateMutation.isPending && migratingItemId === null ? (
                 <LoadingIcon className="w-3 h-3 mr-1.5" />
               ) : (
-                <Wrench className="w-3.5 h-3.5 mr-1.5" />
+                <Wrench className="w-3.5 h-3.5 mr-1.5" strokeWidth={1.5} />
               )}
               {pivtCanRun ? 'Generate & Validate (pivt)' : 'Generate & Validate'}
             </Button>
@@ -711,7 +703,7 @@ export function EtchProposalSheet({
               {approveMutation.isPending ? (
                 <LoadingIcon className="w-3 h-3 mr-1.5" />
               ) : (
-                <ShieldCheck className="w-3.5 h-3.5 mr-1.5" />
+                <ShieldCheck className="w-3.5 h-3.5 mr-1.5" strokeWidth={1.5} />
               )}
               Approve & Promote
             </Button>
@@ -726,12 +718,12 @@ export function EtchProposalSheet({
             data-testid="etch-proposal-rollback-btn"
             disabled={anyActionPending}
             onClick={() => setRollbackDialogOpen(true)}
-            className="h-7 text-[11.5px] border-red-500/35 text-red-700 hover:bg-red-500/10 dark:text-red-400"
+            className="h-7 text-[11.5px] border-destructive/35 text-destructive hover:bg-destructive/10"
           >
             {rollbackMutation.isPending ? (
               <LoadingIcon className="w-3 h-3 mr-1.5" />
             ) : (
-              <RotateCcw className="w-3.5 h-3.5 mr-1.5" />
+              <RotateCcw className="w-3.5 h-3.5 mr-1.5" strokeWidth={1.5} />
             )}
             Rollback parser & queries
           </Button>
@@ -786,10 +778,10 @@ export function EtchProposalSheet({
               <ProposalStatusBadge status={proposal.status} />
               <span>{formatUTCCompact(proposal.updated_at || proposal.created_at)}</span>
               {proposal.reviewed_by && (
-                <span>
-                  reviewed by {proposal.reviewed_by}
-                  {proposal.reviewed_at ? ` · ${formatUTCCompact(proposal.reviewed_at)}` : ''}
-                </span>
+                <span>reviewed by {proposal.reviewed_by}</span>
+              )}
+              {proposal.reviewed_by && proposal.reviewed_at && (
+                <span>{formatUTCCompact(proposal.reviewed_at)}</span>
               )}
             </>
           ) : undefined
@@ -804,10 +796,10 @@ export function EtchProposalSheet({
             <LoadingIcon className="w-5 h-5 text-muted-foreground" />
           </div>
         ) : error && !proposal ? (
-          <div className="rounded border border-red-500/30 bg-red-500/10 p-3 flex items-start gap-2">
-            <AlertTriangle className="w-4 h-4 text-red-600 dark:text-red-400 mt-0.5 shrink-0" />
+          <div className="rounded-md border border-destructive/30 bg-destructive/10 p-3 flex items-start gap-2">
+            <AlertTriangle className="w-4 h-4 text-destructive mt-0.5 shrink-0" strokeWidth={1.5} />
             <div className="min-w-0 flex-1">
-              <div className="text-[12px] font-medium text-red-700 dark:text-red-400">
+              <div className="text-[12px] font-medium text-destructive">
                 Failed to load proposal details
               </div>
               <div className="text-[11px] text-muted-foreground mt-0.5">{error.message}</div>
@@ -827,13 +819,11 @@ export function EtchProposalSheet({
             {proposal.pivt_summary && (
               <div
                 data-testid="etch-proposal-pivt-summary"
-                className="rounded border border-border bg-accent/35 px-3 py-2.5 flex items-start gap-2.5"
+                className="rounded-md border border-border bg-muted/40 px-3 py-2.5 flex items-start gap-2.5"
               >
-                <ShieldCheck className="w-4 h-4 text-primary mt-0.5 shrink-0" />
+                <ShieldCheck className="w-4 h-4 text-primary mt-0.5 shrink-0" strokeWidth={1.5} />
                 <div className="min-w-0 flex-1">
-                  <div className="font-mono text-[10px] uppercase tracking-[0.1em] text-muted-foreground">
-                    pivt summary
-                  </div>
+                  <SectionLabel as="div">pivt summary</SectionLabel>
                   <p className="mt-0.5 text-[12px] text-foreground leading-relaxed">
                     {proposal.pivt_summary}
                   </p>
@@ -845,13 +835,12 @@ export function EtchProposalSheet({
 
             <section aria-label="Impacted content" className="space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <h3 className="text-[10px] font-medium uppercase tracking-[0.12em] text-muted-foreground">
-                  Impacted content
-                </h3>
-                <span className="font-mono text-[10.5px] text-muted-foreground">
-                  {items.length} {items.length === 1 ? 'item' : 'items'} · {proposal.breaking_count}{' '}
-                  breaking · {proposal.beneficial_count} unblocked
-                </span>
+                <SectionLabel as="h3">Impacted content</SectionLabel>
+                <div className="flex flex-wrap items-center gap-x-3 text-[11px] text-muted-foreground tabular-nums">
+                  <span>{items.length} {items.length === 1 ? 'item' : 'items'}</span>
+                  <span>{proposal.breaking_count} breaking</span>
+                  <span>{proposal.beneficial_count} unblocked</span>
+                </div>
               </div>
 
               {isLoading ? (
@@ -860,8 +849,8 @@ export function EtchProposalSheet({
                   <span>Loading impacted queries…</span>
                 </div>
               ) : error ? (
-                <div className="rounded border border-red-500/30 bg-red-500/10 p-3 flex items-center justify-between gap-2">
-                  <span className="text-[11.5px] text-red-700 dark:text-red-400">
+                <div className="rounded-md border border-destructive/30 bg-destructive/10 p-3 flex items-center justify-between gap-2">
+                  <span className="text-[11.5px] text-destructive">
                     Could not load impacted items: {error.message}
                   </span>
                   <Button type="button" size="sm" variant="outline" onClick={onRetry} className="h-7 text-[11px]">
@@ -869,7 +858,7 @@ export function EtchProposalSheet({
                   </Button>
                 </div>
               ) : groupedBySurface.length === 0 ? (
-                <div className="rounded border border-border bg-background/50 px-3 py-4 text-center text-[11.5px] text-muted-foreground">
+                <div className="rounded-md border border-border bg-background/50 px-3 py-4 text-center text-[11.5px] text-muted-foreground">
                   No downstream queries reference the changed fields.
                 </div>
               ) : (
@@ -877,10 +866,8 @@ export function EtchProposalSheet({
                   {groupedBySurface.map(({ surface, items: surfaceItems }) => (
                     <div key={surface} className="space-y-2">
                       <div className="flex items-center justify-between border-b border-border/60 pb-1">
-                        <span className="font-mono text-[10.5px] uppercase tracking-[0.08em] text-muted-foreground">
-                          {SURFACE_PLURAL_LABELS[surface]}
-                        </span>
-                        <span className="font-mono text-[10.5px] text-muted-foreground">
+                        <SectionLabel as="div">{SURFACE_PLURAL_LABELS[surface]}</SectionLabel>
+                        <span className="font-mono text-[10.5px] tabular-nums text-muted-foreground">
                           {surfaceItems.length}
                         </span>
                       </div>
@@ -895,12 +882,12 @@ export function EtchProposalSheet({
                           <div
                             key={item.id}
                             data-testid={`etch-impact-item-${item.id}`}
-                            className="rounded border border-border bg-background/50 p-3 space-y-2.5"
+                            className="rounded-md border border-border bg-background/50 p-3 space-y-2.5"
                           >
                             <div className="flex flex-wrap items-start justify-between gap-2">
                               <div className="min-w-0 flex-1 space-y-1">
                                 <div className="flex flex-wrap items-center gap-1.5">
-                                  <span className="rounded border border-border bg-muted/60 px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+                                  <span className="rounded-sm border border-border bg-muted/60 px-1.5 py-0.5 text-[10.5px] text-muted-foreground">
                                     {SURFACE_LABELS[item.object_type]}
                                   </span>
                                   <span className="text-[12.5px] font-medium text-foreground">
@@ -912,27 +899,27 @@ export function EtchProposalSheet({
                                     </span>
                                   )}
                                   {item.impact_severity === 'breaking' ? (
-                                    <span className="inline-flex items-center rounded border border-red-500/35 bg-red-500/10 px-1.5 py-0.5 font-mono text-[10px] font-medium text-red-700 dark:text-red-400">
+                                    <span className="inline-flex items-center rounded-sm border border-destructive/35 bg-destructive/10 px-1.5 py-0.5 text-[10.5px] font-medium text-destructive">
                                       Breaking
                                     </span>
                                   ) : item.impact_severity === 'beneficial' ? (
-                                    <span className="inline-flex items-center rounded border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 font-mono text-[10px] font-medium text-emerald-700 dark:text-emerald-400">
+                                    <span className="inline-flex items-center rounded-sm border border-success/30 bg-success/10 px-1.5 py-0.5 text-[10.5px] font-medium text-success">
                                       Unblocked
                                     </span>
                                   ) : (
-                                    <span className="inline-flex items-center rounded border border-border bg-muted/50 px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+                                    <span className="inline-flex items-center rounded-sm border border-border bg-muted/50 px-1.5 py-0.5 text-[10.5px] text-muted-foreground">
                                       Informational
                                     </span>
                                   )}
                                   {rewriteLabel && (
-                                    <span className="inline-flex items-center rounded border border-border bg-card px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+                                    <span className="inline-flex items-center rounded-sm border border-border bg-card px-1.5 py-0.5 text-[10.5px] text-muted-foreground">
                                       {rewriteLabel}
                                     </span>
                                   )}
                                   {applyMeta && (
                                     <span
                                       className={cn(
-                                        'inline-flex items-center rounded border px-1.5 py-0.5 font-mono text-[10px]',
+                                        'inline-flex items-center rounded-sm border px-1.5 py-0.5 text-[10.5px] font-medium',
                                         applyMeta.className,
                                       )}
                                     >
@@ -943,13 +930,13 @@ export function EtchProposalSheet({
 
                                 {item.affected_fields.length > 0 && (
                                   <div className="flex flex-wrap items-center gap-1">
-                                    <span className="font-mono text-[10px] text-muted-foreground">
+                                    <span className="text-[11px] text-muted-foreground">
                                       Fields:
                                     </span>
                                     {item.affected_fields.map((field) => (
                                       <code
                                         key={field}
-                                        className="rounded border border-border/70 bg-muted/40 px-1 py-0.5 font-mono text-[10px] text-foreground/90"
+                                        className="rounded-sm border border-border/70 bg-muted/40 px-1 py-0.5 font-mono text-[10.5px] text-foreground/90"
                                       >
                                         {field}
                                       </code>
@@ -970,9 +957,9 @@ export function EtchProposalSheet({
                                       setEditingItemId(item.id);
                                       setDraftQuery(item.proposed_query ?? item.original_query);
                                     }}
-                                    className="h-6 px-2 text-[10.5px]"
+                                    className="h-6 px-2 text-[11px]"
                                   >
-                                    <Pencil className="w-3 h-3 mr-1" />
+                                    <Pencil className="w-3 h-3 mr-1" strokeWidth={1.5} />
                                     Edit query
                                   </Button>
                                   <Button
@@ -987,12 +974,12 @@ export function EtchProposalSheet({
                                         itemId: item.id,
                                       })
                                     }
-                                    className="h-6 px-2 text-[10.5px]"
+                                    className="h-6 px-2 text-[11px]"
                                   >
                                     {migrateMutation.isPending && migratingItemId === item.id ? (
                                       <LoadingIcon className="w-3 h-3 mr-1" />
                                     ) : (
-                                      <RefreshCw className="w-3 h-3 mr-1" />
+                                      <RefreshCw className="w-3 h-3 mr-1" strokeWidth={1.5} />
                                     )}
                                     Re-validate
                                   </Button>
@@ -1002,29 +989,33 @@ export function EtchProposalSheet({
 
                             <div className="flex flex-wrap items-center gap-2 pt-0.5">
                               {item.validation_status === 'passed' ? (
-                                <span className="inline-flex items-center gap-1 font-mono text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
-                                  <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                                  Validation: PASS
-                                  {report ? ` (${report.live_exec_ms}ms)` : ''}
-                                  {report && report.live_row_count != null
-                                    ? ` · ${report.live_row_count} rows`
-                                    : ''}
+                                <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-success tabular-nums">
+                                  <CheckCircle2 className="w-3.5 h-3.5 shrink-0" strokeWidth={1.5} />
+                                  <span>
+                                    Validation: PASS
+                                    {report ? ` (${report.live_exec_ms}ms)` : ''}
+                                  </span>
+                                  {report && report.live_row_count != null && (
+                                    <span className="font-mono text-[10.5px] font-normal text-muted-foreground">
+                                      {report.live_row_count} rows
+                                    </span>
+                                  )}
                                 </span>
                               ) : item.validation_status === 'failed' ? (
-                                <span className="inline-flex items-center gap-1 font-mono text-[11px] font-medium text-red-700 dark:text-red-400">
-                                  <XCircle className="w-3.5 h-3.5 shrink-0" />
+                                <span className="inline-flex items-center gap-1 text-[11px] font-medium text-destructive tabular-nums">
+                                  <XCircle className="w-3.5 h-3.5 shrink-0" strokeWidth={1.5} />
                                   Validation: FAIL
                                   {report && report.live_exec_ms > 0
                                     ? ` (${report.live_exec_ms}ms)`
                                     : ''}
                                 </span>
                               ) : item.validation_status === 'skipped' ? (
-                                <span className="inline-flex items-center gap-1 font-mono text-[11px] text-muted-foreground">
+                                <span className="inline-flex items-center gap-1 text-[11px] text-muted-foreground">
                                   Validation: Skipped
                                 </span>
                               ) : (
-                                <span className="inline-flex items-center gap-1 font-mono text-[11px] text-amber-700 dark:text-amber-400">
-                                  <Clock className="w-3.5 h-3.5 shrink-0" />
+                                <span className="inline-flex items-center gap-1 text-[11px] text-warning">
+                                  <Clock className="w-3.5 h-3.5 shrink-0" strokeWidth={1.5} />
                                   Unvalidated
                                 </span>
                               )}
@@ -1039,11 +1030,11 @@ export function EtchProposalSheet({
                             )}
 
                             {report && report.errors.length > 0 && (
-                              <div className="space-y-1 rounded border border-red-500/25 bg-red-500/5 px-2.5 py-1.5">
+                              <div className="space-y-1 rounded-sm border border-destructive/25 bg-destructive/5 px-2.5 py-1.5">
                                 {report.errors.map((errLine, idx) => (
                                   <div
                                     key={idx}
-                                    className="font-mono text-[10.5px] text-red-700 dark:text-red-400"
+                                    className="font-mono text-[10.5px] text-destructive"
                                   >
                                     {errLine}
                                   </div>
@@ -1052,17 +1043,17 @@ export function EtchProposalSheet({
                             )}
 
                             {item.apply_error && (
-                              <div className="rounded border border-red-500/25 bg-red-500/5 px-2.5 py-1.5 font-mono text-[10.5px] text-red-700 dark:text-red-400">
+                              <div className="rounded-sm border border-destructive/25 bg-destructive/5 px-2.5 py-1.5 font-mono text-[10.5px] text-destructive">
                                 Apply error: {item.apply_error}
                               </div>
                             )}
 
                             {report && report.warnings.length > 0 && (
-                              <div className="space-y-1 rounded border border-amber-500/30 bg-amber-500/5 px-2.5 py-1.5">
+                              <div className="space-y-1 rounded-sm border border-warning/30 bg-warning/5 px-2.5 py-1.5">
                                 {report.warnings.map((warnLine, idx) => (
                                   <div
                                     key={idx}
-                                    className="font-mono text-[10.5px] text-amber-800 dark:text-amber-300"
+                                    className="font-mono text-[10.5px] text-warning"
                                   >
                                     {warnLine}
                                   </div>
@@ -1072,18 +1063,16 @@ export function EtchProposalSheet({
 
                             <div className="grid grid-cols-1 lg:grid-cols-2 gap-2.5 pt-1">
                               <div className="min-w-0 space-y-1">
-                                <div className="font-mono text-[10px] uppercase tracking-[0.08em] text-muted-foreground">
+                                <SectionLabel as="div">
                                   Before (current <Term id="npl">nPL</Term>)
-                                </div>
-                                <pre className="overflow-x-auto rounded border border-border bg-card/70 p-2 font-mono text-[11px] leading-relaxed text-foreground/90 whitespace-pre-wrap break-all">
+                                </SectionLabel>
+                                <pre className="overflow-x-auto rounded-sm border border-border bg-card/70 p-2 font-mono text-[11px] leading-relaxed text-foreground/90 whitespace-pre-wrap break-all">
                                   {item.original_query}
                                 </pre>
                               </div>
 
                               <div className="min-w-0 space-y-1">
-                                <div className="font-mono text-[10px] uppercase tracking-[0.08em] text-muted-foreground">
-                                  After (proposed nPL)
-                                </div>
+                                <SectionLabel as="div">After (proposed nPL)</SectionLabel>
                                 {isEditing ? (
                                   <div className="space-y-2">
                                     <Textarea
@@ -1104,7 +1093,7 @@ export function EtchProposalSheet({
                                           setEditingItemId(null);
                                           setDraftQuery('');
                                         }}
-                                        className="h-6 px-2 text-[10.5px]"
+                                        className="h-6 px-2 text-[11px]"
                                       >
                                         Cancel
                                       </Button>
@@ -1122,12 +1111,12 @@ export function EtchProposalSheet({
                                             proposedQuery: draftQuery,
                                           })
                                         }
-                                        className="h-6 px-2 text-[10.5px]"
+                                        className="h-6 px-2 text-[11px]"
                                       >
                                         {updateItemMutation.isPending ? (
                                           <LoadingIcon className="w-3 h-3 mr-1" />
                                         ) : (
-                                          <CheckCircle2 className="w-3 h-3 mr-1" />
+                                          <CheckCircle2 className="w-3 h-3 mr-1" strokeWidth={1.5} />
                                         )}
                                         Save & Re-validate
                                       </Button>
@@ -1136,9 +1125,9 @@ export function EtchProposalSheet({
                                 ) : (
                                   <pre
                                     className={cn(
-                                      'overflow-x-auto rounded border p-2 font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-all',
+                                      'overflow-x-auto rounded-sm border p-2 font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-all',
                                       item.proposed_query
-                                        ? 'border-emerald-500/25 bg-emerald-500/5 text-foreground'
+                                        ? 'border-success/25 bg-success/5 text-foreground'
                                         : 'border-border bg-card/40 text-muted-foreground italic',
                                     )}
                                   >

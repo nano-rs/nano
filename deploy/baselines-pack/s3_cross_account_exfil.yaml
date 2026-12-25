@@ -1,0 +1,41 @@
+slug: s3_cross_account_exfil
+name: S3 bulk data read / exfiltration
+description: Detects sudden spikes in outbound bytes read or copied from S3 buckets by IAM principals outside their normal daily transfer volume.
+family: cloud_iam
+mode: volume
+privileged: false
+default_enabled: true
+default_shadow: true
+spec:
+  match:
+    class_uids: [6003]
+    source_types: [aws_cloudtrail, aws_s3_access]
+    where:
+      - field: api.service.name
+        op: eq
+        value: s3
+      - field: api.operation
+        op: in
+        values:
+          - GetObject
+          - CopyObject
+          - SelectObjectContent
+          - REST.GET.OBJECT
+          - REST.COPY.OBJECT
+          - REST.POST.SELECT
+  subject:
+    fields:
+      - actor.user.name
+      - actor.user.uid
+    kind: iam_role
+    normalizer: lower
+  metric:
+    field: traffic.bytes_out|http_response.length|unmapped.bytesTransferredOut|unmapped.bytes_sent|unmapped.object_size
+  thresholds:
+    min_active_days: 3
+    surprise_floor_bits: 6.5
+    burst_multiplier: 4.0
+    burst_floor: 1000000.0
+    fleet_common_damping: true
+  limits:
+    max_edges_per_tenant: 50000

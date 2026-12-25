@@ -13,6 +13,7 @@
  */
 
 import { useMemo, useCallback, useState } from 'react';
+import { useDocumentTitle } from '@/hooks/useDocumentTitle';
 import { useNavigate, Navigate } from 'react-router-dom';
 import {
   AlertTriangle,
@@ -30,10 +31,13 @@ import {
   SkipForward,
   Lock,
   ArrowUpRight,
-  Flag,
 } from 'lucide-react';
 import { PivtIcon } from '@/components/icons/PivtIcon';
 import { LoadingIcon } from '@/components/icons/LoadingIcon';
+import { MetaRow, PageHeader } from '@/components/ui/page-header';
+import { SectionLabel } from '@/components/ui/section-label';
+import { Skeleton } from '@/components/ui/skeleton';
+import { StatusText, type StatusTone } from '@/components/ui/status-text';
 import {
   useOnboardingProgress,
   useOnboardingStatus,
@@ -147,17 +151,12 @@ const STEPS: SetupStep[] = [
   },
 ];
 
-const Eyebrow = ({ children }: { children: React.ReactNode }) => (
-  <span className="font-mono text-[10px] font-semibold uppercase tracking-[0.14em] text-muted-foreground">
-    {children}
-  </span>
-);
-
 /**
  * NAN-5309: instance setup is for roles that can read its status. Anyone else
  * goes to their landing page instead of a checklist built from 403 fallbacks.
  */
 export function OnboardingWizard() {
+  useDocumentTitle('Getting Started');
   const { hasPermission } = useAuth();
   if (!hasPermission(INSTANCE_SETUP_PERMISSION)) return <Navigate to="/" replace />;
   return <InstanceSetupWizard />;
@@ -347,41 +346,29 @@ function InstanceSetupWizard() {
 
   return (
     <div className="mx-auto w-full max-w-[820px] space-y-3">
-      {/* HEADER CARD */}
-      <div className="rounded-md border border-border bg-card p-4">
-        <div className="mb-2 flex items-center gap-2">
-          <Flag className="h-3 w-3 text-primary" />
-          <Eyebrow>Getting Started</Eyebrow>
-        </div>
-        <div className="mb-2 flex flex-wrap items-center gap-x-2 gap-y-1 font-mono text-[10.5px] text-muted-foreground/70">
-          <span>instance setup</span>
-          <span className="text-muted-foreground/40">·</span>
-          <span>first data source</span>
-          <span className="text-muted-foreground/40">·</span>
-          <span>search readiness</span>
-        </div>
-        <div className="flex items-center justify-between gap-4">
-          <div className="min-w-0">
-            <h1 className="text-[20px] font-semibold leading-tight tracking-[-0.015em] text-foreground">
-              Get nano running.
-            </h1>
-          </div>
+      {/* HEADER */}
+      <PageHeader
+        className="rounded-md border border-border bg-card p-4"
+        breadcrumb="Getting started"
+        title="Get nano running."
+        description="Complete initial setup for team access, log sources, parsers, and AI assistance."
+        actions={
           <button
             type="button"
             disabled={busyAction !== null}
             onClick={handleDismiss}
             className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-border/70 px-2.5 text-[11.5px] text-muted-foreground hover:bg-muted/50 hover:text-foreground disabled:opacity-50"
           >
-            <X className="h-[11px] w-[11px]" />
+            <X className="h-[11px] w-[11px]" strokeWidth={1.5} />
             {busyAction === 'dismiss' ? 'Dismissing…' : 'Dismiss'}
           </button>
-        </div>
-      </div>
+        }
+      />
 
       {/* PROGRESS CARD */}
       <div className="rounded-md border border-border bg-card p-4">
         <div className="mb-2.5 flex items-center gap-2">
-          <Eyebrow>Setup progress</Eyebrow>
+          <SectionLabel>Setup progress</SectionLabel>
           <div className="flex-1" />
           <span className="font-mono text-[18px] leading-none tabular-nums text-foreground">
             {stepsLoading ? '—' : doneCount}
@@ -389,29 +376,37 @@ function InstanceSetupWizard() {
           </span>
         </div>
         <div className="flex gap-[3px]" role="progressbar" aria-valuenow={stepsLoading ? 0 : progressPercent} aria-valuemin={0} aria-valuemax={100}>
-          {stepStates.map(({ step, counted }) => (
-            <div
-              key={step.key}
-              className={cn(
-                'h-2 flex-1 rounded-[1px]',
-                stepsLoading ? 'animate-pulse bg-foreground/[0.08]' : counted ? 'bg-primary' : 'bg-foreground/[0.06]',
-              )}
-            />
-          ))}
+          {stepStates.map(({ step, counted }) =>
+            stepsLoading ? (
+              <Skeleton key={step.key} className="h-2 flex-1 rounded-[1px]" />
+            ) : (
+              <div
+                key={step.key}
+                className={cn(
+                  'h-2 flex-1 rounded-[1px]',
+                  counted ? 'bg-primary' : 'bg-foreground/[0.06]',
+                )}
+              />
+            ),
+          )}
         </div>
-        <div className="mt-2 flex items-center justify-between">
+        <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
           {stepsLoading ? (
-            <span className="font-mono text-[10.5px] text-muted-foreground/70">
+            <span className="text-[11px] text-muted-foreground">
               Checking setup status…
             </span>
           ) : (
             <>
-              <span className="font-mono text-[10.5px] text-muted-foreground/70">
-                {progressPercent}% complete &middot;{' '}
-                <span className="text-muted-foreground">{remaining}</span> remaining
-              </span>
-              <span className="font-mono text-[10.5px] text-muted-foreground/70">
-                est. <span className="text-muted-foreground">~ {estMinutes} min</span> to finish
+              <MetaRow className="gap-x-3 text-[11px]">
+                <span>
+                  <span className="font-mono tabular-nums text-foreground">{progressPercent}%</span> complete
+                </span>
+                <span>
+                  <span className="font-mono tabular-nums text-foreground">{remaining}</span> remaining
+                </span>
+              </MetaRow>
+              <span className="text-[11px] text-muted-foreground">
+                Est. <span className="font-mono tabular-nums text-foreground">~{estMinutes} min</span> to finish
               </span>
             </>
           )}
@@ -422,10 +417,10 @@ function InstanceSetupWizard() {
         <div
           role="alert"
           data-testid="onboarding-status-error"
-          className="flex items-center justify-between gap-3 rounded-md border border-amber-500/40 bg-amber-500/10 px-4 py-2.5 text-[12px] text-amber-700 dark:text-amber-400"
+          className="flex items-center justify-between gap-3 rounded-md border border-warning/40 bg-warning/10 px-4 py-2.5 text-[12px] text-warning"
         >
           <div className="flex items-center gap-2 min-w-0">
-            <AlertTriangle className="h-4 w-4 shrink-0" />
+            <AlertTriangle className="h-4 w-4 shrink-0" strokeWidth={1.5} />
             <span>
               Could not verify live setup status ({statusError instanceof Error ? statusError.message : String(statusError)}).
               Checklist statuses below may be incomplete.
@@ -434,7 +429,7 @@ function InstanceSetupWizard() {
           <button
             type="button"
             onClick={() => void refetchStatus()}
-            className="inline-flex h-7 shrink-0 items-center rounded-md border border-amber-500/40 px-2.5 text-[11.5px] font-medium hover:bg-amber-500/15"
+            className="inline-flex h-7 shrink-0 items-center rounded-md border border-warning/40 px-2.5 text-[11.5px] font-medium hover:bg-warning/15"
           >
             Retry
           </button>
@@ -449,31 +444,26 @@ function InstanceSetupWizard() {
           aria-label="Loading setup steps"
           data-testid="onboarding-steps-skeleton"
         >
-          {steps.map((step, idx) => (
+          {steps.map((step) => (
             <div
               key={step.key}
               className="flex items-center gap-3 rounded-md border border-border bg-card px-3.5 py-2.5"
             >
-              <div className="flex shrink-0 items-center gap-2.5">
-                <span className="w-4 text-right font-mono text-[10px] tabular-nums text-muted-foreground/40">
-                  {String(idx + 1).padStart(2, '0')}
-                </span>
-                <div className="h-7 w-7 shrink-0 animate-pulse rounded-md border border-border/70 bg-muted/40" />
-              </div>
+              <Skeleton className="h-7 w-7 shrink-0 rounded-md" />
               <div className="min-w-0 flex-1 space-y-1.5">
                 <div className="flex items-center gap-2">
                   <span className="text-[13px] font-semibold text-foreground">{step.label}</span>
-                  <span className="h-4 w-24 animate-pulse rounded bg-muted/60" />
+                  <Skeleton className="h-4 w-24" />
                 </div>
-                <div className="h-3 w-2/3 animate-pulse rounded bg-muted/40" />
+                <Skeleton className="h-3 w-2/3" />
               </div>
-              <div className="h-7 w-20 shrink-0 animate-pulse rounded-md bg-muted/40" />
+              <Skeleton className="h-7 w-20 shrink-0 rounded-md" />
             </div>
           ))}
         </div>
       ) : (
       <div className="space-y-1.5">
-        {stepStates.map(({ step, isDone, isSkipped, isLocked }, idx) => {
+        {stepStates.map(({ step, isDone, isSkipped, isLocked }) => {
           const Icon = step.icon;
           return (
             <div
@@ -483,41 +473,36 @@ function InstanceSetupWizard() {
                 isLocked
                   ? 'border-border/60 opacity-70'
                   : isDone
-                  ? 'border-emerald-500/25 hover:border-emerald-500/40'
+                  ? 'border-success/25 hover:border-success/40'
                   : isSkipped
                   ? 'border-border/60 opacity-70'
                   : 'border-border hover:border-border/70 hover:bg-muted/30',
               )}
             >
-              {/* leading number + icon */}
-              <div className="flex shrink-0 items-center gap-2.5">
-                <span className="w-4 text-right font-mono text-[10px] tabular-nums text-muted-foreground/40">
-                  {String(idx + 1).padStart(2, '0')}
-                </span>
-                <div
-                  className={cn(
-                    'flex h-7 w-7 shrink-0 items-center justify-center rounded-md border',
-                    isLocked
-                      ? 'border-border/70 bg-muted/30 text-muted-foreground/70'
-                      : isDone
-                      ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-500'
-                      : 'border-border/70 bg-foreground/[0.025] text-muted-foreground',
-                  )}
-                >
-                  {isLocked ? (
-                    <Lock className="h-[14px] w-[14px]" />
-                  ) : isDone ? (
-                    <Check className="h-[14px] w-[14px]" />
-                  ) : (
-                    <Icon className="h-[14px] w-[14px]" />
-                  )}
-                </div>
+              {/* leading icon */}
+              <div
+                className={cn(
+                  'flex h-7 w-7 shrink-0 items-center justify-center rounded-md border',
+                  isLocked
+                    ? 'border-border/70 bg-muted/30 text-muted-foreground/70'
+                    : isDone
+                    ? 'border-success/35 bg-success/10 text-success'
+                    : 'border-border/70 bg-foreground/[0.025] text-muted-foreground',
+                )}
+              >
+                {isLocked ? (
+                  <Lock className="h-[14px] w-[14px]" strokeWidth={1.5} />
+                ) : isDone ? (
+                  <Check className="h-[14px] w-[14px]" strokeWidth={1.5} />
+                ) : (
+                  <Icon className="h-[14px] w-[14px]" strokeWidth={1.5} />
+                )}
               </div>
 
               <div className="min-w-0 flex-1">
                 <div className="flex items-center gap-2">
                   <span className="text-[13px] font-semibold text-foreground">{step.label}</span>
-                  <StatusPill isDone={isDone} isSkipped={isSkipped} isLocked={isLocked} unknown={!status} step={step} />
+                  <StepStatus isDone={isDone} isSkipped={isSkipped} isLocked={isLocked} unknown={!status} step={step} />
                 </div>
                 <p
                   className="mt-0.5 text-[11.5px] leading-[1.45] text-muted-foreground/80"
@@ -537,10 +522,10 @@ function InstanceSetupWizard() {
                     href="https://nano.rs"
                     target="_blank"
                     rel="noopener noreferrer"
-                    className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md border border-amber-500/40 bg-amber-500/10 px-2.5 text-[11.5px] font-medium text-amber-500 hover:bg-amber-500/15"
+                    className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md border border-warning/40 bg-warning/10 px-2.5 text-[11.5px] font-medium text-warning hover:bg-warning/15"
                   >
                     Learn more
-                    <ArrowUpRight className="h-[11px] w-[11px]" />
+                    <ArrowUpRight className="h-[11px] w-[11px]" strokeWidth={1.5} />
                   </a>
                 ) : (
                   <>
@@ -554,7 +539,7 @@ function InstanceSetupWizard() {
                         }}
                         className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-[11px] text-muted-foreground/70 opacity-0 transition-opacity hover:text-foreground group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary disabled:opacity-50"
                       >
-                        <SkipForward className="h-3 w-3" />
+                        <SkipForward className="h-3 w-3" strokeWidth={1.5} />
                         {skippingStep === step.key ? 'Skipping…' : 'Skip'}
                       </button>
                     )}
@@ -570,13 +555,13 @@ function InstanceSetupWizard() {
                     >
                       {isDone ? (
                         <>
-                          <ExternalLink className="h-[11px] w-[11px]" />
+                          <ExternalLink className="h-[11px] w-[11px]" strokeWidth={1.5} />
                           Review
                         </>
                       ) : (
                         <>
                           Configure
-                          <ArrowRight className="h-[11px] w-[11px]" />
+                          <ArrowRight className="h-[11px] w-[11px]" strokeWidth={1.5} />
                         </>
                       )}
                     </button>
@@ -591,7 +576,6 @@ function InstanceSetupWizard() {
 
       {/* FOOTER ACTION ROW */}
       <div className="flex items-center gap-3 rounded-md border border-border bg-card px-4 py-2.5">
-        <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-primary" />
         <span className="text-[12px] text-muted-foreground">
           Finish early any time.
         </span>
@@ -602,13 +586,13 @@ function InstanceSetupWizard() {
           onClick={handleFinish}
           className="inline-flex h-8 items-center gap-1.5 rounded-md bg-primary px-3 text-[12px] font-medium text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
         >
-          <Check className="h-[12px] w-[12px]" />
+          <Check className="h-[12px] w-[12px]" strokeWidth={1.5} />
           {busyAction === 'finish' ? 'Finishing…' : allDone ? 'Finish setup' : 'Finish early'}
         </button>
       </div>
 
       {/* NAN-936 F-3: full sub-footer row removed. NAN-911 removed the
-          "nano · home · first run" breadcrumb half but left the orphan
+          legacy breadcrumb half but left the orphan
           "talk to support" link; NAN-911's spec was no body-rendered
           chrome, so the whole row goes. Support is reachable from the
           user menu (Docs entry) and from the global TopBar. */}
@@ -616,7 +600,7 @@ function InstanceSetupWizard() {
   );
 }
 
-interface StatusPillProps {
+interface StepStatusProps {
   isDone: boolean;
   isSkipped: boolean;
   isLocked: boolean;
@@ -625,14 +609,12 @@ interface StatusPillProps {
   step: SetupStep;
 }
 
-function StatusPill({ isDone, isSkipped, isLocked, unknown, step }: StatusPillProps) {
-  const tone = isLocked
-    ? 'bg-amber-500/10 border-amber-500/30 text-amber-700 dark:text-amber-400'
+function StepStatus({ isDone, isSkipped, isLocked, unknown, step }: StepStatusProps) {
+  const tone: StatusTone = isLocked
+    ? 'warning'
     : isDone
-    ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-700 dark:text-emerald-400'
-    : isSkipped || unknown
-    ? 'bg-muted/40 border-border/70 text-muted-foreground'
-    : 'bg-amber-500/10 border-amber-500/30 text-amber-700 dark:text-amber-400';
+    ? 'success'
+    : 'neutral';
 
   const label = isLocked
     ? 'Not included'
@@ -645,16 +627,8 @@ function StatusPill({ isDone, isSkipped, isLocked, unknown, step }: StatusPillPr
     : step.todoLabel;
 
   return (
-    <span
-      className={cn(
-        'inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-[9.5px] uppercase tracking-[0.1em]',
-        tone,
-      )}
-    >
-      {isDone && (
-        <span className="h-1 w-1 rounded-full bg-emerald-500" />
-      )}
+    <StatusText tone={tone} dot={isDone || isLocked}>
       {label}
-    </span>
+    </StatusText>
   );
 }

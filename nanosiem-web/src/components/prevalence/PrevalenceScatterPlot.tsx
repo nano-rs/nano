@@ -459,7 +459,7 @@ export function PrevalenceScatterPlot({
           x={PL + 6}
           y={rareZoneBottom - 6}
           fontSize="9"
-          fontFamily="Geist Mono"
+          fontFamily="var(--font-mono)"
           letterSpacing="0.12em"
           fontWeight="600"
           opacity="0.7"
@@ -472,7 +472,7 @@ export function PrevalenceScatterPlot({
           y={PT + 12}
           textAnchor="end"
           fontSize="9"
-          fontFamily="Geist Mono"
+          fontFamily="var(--font-mono)"
           letterSpacing="0.12em"
           fontWeight="600"
           opacity="0.7"
@@ -529,7 +529,7 @@ export function PrevalenceScatterPlot({
             y={PT + PLOT_H + 14}
             textAnchor="middle"
             fontSize="9.5"
-            fontFamily="Geist Mono"
+            fontFamily="var(--font-mono)"
             style={{ fill: 'var(--muted-foreground)' }}
           >
             {fmtXTick(t)}
@@ -543,7 +543,7 @@ export function PrevalenceScatterPlot({
             y={yScale(v) + 3}
             textAnchor="end"
             fontSize="9.5"
-            fontFamily="Geist Mono"
+            fontFamily="var(--font-mono)"
             style={{ fill: 'var(--muted-foreground)' }}
           >
             {fmtYTick(v)}
@@ -556,7 +556,7 @@ export function PrevalenceScatterPlot({
           y={H - 4}
           textAnchor="middle"
           fontSize="9.5"
-          fontFamily="Geist Mono"
+          fontFamily="var(--font-mono)"
           letterSpacing="0.12em"
           fontWeight="600"
           style={{ fill: 'var(--muted-foreground)' }}
@@ -569,7 +569,7 @@ export function PrevalenceScatterPlot({
           transform={`rotate(-90 10 ${PT + PLOT_H / 2})`}
           textAnchor="middle"
           fontSize="9.5"
-          fontFamily="Geist Mono"
+          fontFamily="var(--font-mono)"
           letterSpacing="0.12em"
           fontWeight="600"
           style={{ fill: 'var(--muted-foreground)' }}

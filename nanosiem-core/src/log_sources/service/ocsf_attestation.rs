@@ -361,6 +361,14 @@ async fn batch_vrl_stage(
         })
 }
 
+fn missing_receipt_error_message(first_publish: bool) -> String {
+    if first_publish {
+        "this parser has no OCSF sample-validation receipt; supply at least one representative raw event in `ocsf_sample_logs`, or acknowledge an unattested first publish".to_string()
+    } else {
+        "this parser change has no OCSF sample-validation receipt; supply at least one representative raw event in `ocsf_sample_logs`".to_string()
+    }
+}
+
 impl LogSourceService {
     /// Run the parser (+ extension) over `samples` with OCSF validation; see
     /// [`run_ocsf_samples`].
@@ -727,11 +735,9 @@ impl LogSourceService {
                 if input.acknowledge_unattested && live.is_none() {
                     return Ok(GatePlan::Done(OcsfGateOutcome::Unattested));
                 }
-                return Err(LogSourceServiceError::OcsfValidationFailed(if live.is_none() {
-                    "this parser has no OCSF sample-validation receipt; supply at least one representative raw event, or acknowledge an unattested first publish".to_string()
-                } else {
-                    "this parser change has no OCSF sample-validation receipt; supply at least one representative raw event".to_string()
-                }));
+                return Err(LogSourceServiceError::OcsfValidationFailed(
+                    missing_receipt_error_message(live.is_none()),
+                ));
             }
             Ok(GatePlan::Run(bundled))
         } else {

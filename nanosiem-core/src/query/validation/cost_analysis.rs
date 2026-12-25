@@ -293,6 +293,7 @@ fn dataset_label(ds: crate::query::clickhouse_sql_gen::otel::Dataset) -> &'stati
         Dataset::Metrics => "metrics",
         Dataset::Risk => "risk",
         Dataset::Signals => "signals",
+        Dataset::Deviations => "deviations",
     }
 }
 

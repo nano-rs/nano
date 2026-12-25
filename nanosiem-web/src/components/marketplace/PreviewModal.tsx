@@ -21,6 +21,7 @@ import {
 } from 'lucide-react';
 import { LoadingIcon } from '@/components/icons/LoadingIcon';
 import { DetailSheet } from '@/components/ui/detail-sheet';
+import { CodeBlock } from '@/components/ui/code-block';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
@@ -217,9 +218,13 @@ function PreviewResultBody({ response }: { response: PreviewResponse }) {
           <div className="font-mono text-[10px] font-semibold uppercase tracking-[0.14em] text-muted-foreground mb-1.5">
             Output
           </div>
-          <pre className="rounded-md border border-border/60 bg-muted/20 p-3 font-mono text-[11.5px] text-foreground/90 leading-[1.55] overflow-x-auto whitespace-pre">
-            {JSON.stringify(response.output, null, 2)}
-          </pre>
+          <CodeBlock
+            language="json"
+            value={response.output}
+            copyable
+            wrap={false}
+            maxHeightClassName="max-h-96"
+          />
         </div>
       )}
 
@@ -234,9 +239,13 @@ function PreviewResultBody({ response }: { response: PreviewResponse }) {
           >
             Stderr
           </summary>
-          <pre className="mt-1.5 rounded-md border border-border/60 bg-muted/20 p-3 font-mono text-[11px] text-muted-foreground leading-[1.55] overflow-x-auto whitespace-pre-wrap">
-            {response.stderr}
-          </pre>
+          <CodeBlock
+            language="text"
+            code={response.stderr}
+            copyable
+            className="mt-1.5"
+            maxHeightClassName="max-h-56"
+          />
         </details>
       )}
     </div>

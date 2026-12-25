@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { INTERNAL_DO_SECRET_HEADER, sha256Hex } from "../src/auth.js";
 import {
+  BEHAVIOR_TRIAGE_AGENT_MAX_TOKENS,
   DEFAULT_HOSTED_INCLUDED_AI_DAILY_LIMIT,
   DEFAULT_HOSTED_INCLUDED_AI_MODEL,
   HOSTED_INCLUDED_AI_RATE_LIMIT_WINDOW_MS,
@@ -9,6 +10,7 @@ import {
   QUERY_AGENT_MAX_TOKENS,
   normalizeGatewayCompletionsUrl,
   parseHostedIncludedAiAgent,
+  resolveBehaviorTriageDailyCap,
   resolveHostedIncludedAiConfig,
   sanitizeHostedAiRequestPayload,
 } from "../src/hosted-ai.js";
@@ -289,7 +291,13 @@ describe("hosted included AI config, allowlist, and payload hardening", () => {
   });
 
   it("enforces strict edge agent allowlist", () => {
-    for (const okAgent of ["query", "query_correction", "parser", "parser_edit"]) {
+    for (const okAgent of [
+      "query",
+      "query_correction",
+      "parser",
+      "parser_edit",
+      "behavior_triage",
+    ]) {
       expect(parseHostedIncludedAiAgent(okAgent)).toBe(okAgent);
     }
     for (const badAgent of [
@@ -500,6 +508,9 @@ describe("zero-trust container env isolation & POST /internal/enclave-ai/v1/chat
       expect(resp.status).toBe(403);
       const body = (await resp.json()) as { code: string; message: string };
       expect(body.code).toBe("hosted_ai_agent_not_included");
+      expect(body.message).toContain("Search query building");
+      expect(body.message).toContain("nano/etch");
+      expect(body.message).toContain("behavior_triage");
     }
     expect(fetchSpy).toHaveBeenCalledTimes(0);
 
@@ -832,5 +843,75 @@ describe("zero-trust container env isolation & POST /internal/enclave-ai/v1/chat
     expect((await callBridge()).status).toBe(200);
     expect(fetchSpy).toHaveBeenCalledTimes(5);
     expect((await callBridge()).status).toBe(429);
+  });
+
+  it("admits behavior_triage with 4096 max_tokens and enforces reserved quota slice without starving interactive query/parser", async () => {
+    expect(resolveBehaviorTriageDailyCap(200)).toBe(50);
+    expect(resolveBehaviorTriageDailyCap(1000)).toBe(50);
+    expect(resolveBehaviorTriageDailyCap(20)).toBe(5);
+    expect(resolveBehaviorTriageDailyCap(2)).toBe(1);
+
+    const triageSanitized = sanitizeHostedAiRequestPayload(
+      {
+        model: "anthropic/claude-opus-5",
+        messages: [{ role: "user", content: "triage episode" }],
+        max_tokens: 32_768,
+      },
+      "behavior_triage",
+      { model: DEFAULT_HOSTED_INCLUDED_AI_MODEL },
+    );
+    expect(triageSanitized.ok).toBe(true);
+    if (triageSanitized.ok) {
+      expect(triageSanitized.payload.max_tokens).toBe(BEHAVIOR_TRIAGE_AGENT_MAX_TOKENS);
+      expect(triageSanitized.payload.model).toBe(DEFAULT_HOSTED_INCLUDED_AI_MODEL);
+    }
+
+    // Configure an enclave with dailyLimit=8 -> behavior_triage slice is floor(8 * 0.25) = 2/day!
+    const { env, seedEnclave } = makeHarness({
+      HOSTED_INCLUDED_AI_DAILY_LIMIT: "8",
+    });
+    await seedEnclave();
+
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
+      Response.json({
+        choices: [{ message: { role: "assistant", content: "{\"verdict\":\"escalated\"}" } }],
+      }),
+    );
+
+    const callAgent = (agent: string) =>
+      handleWorkerFetch(
+        new Request("https://us-east-01.cloud.nano.rs/internal/enclave-ai/v1/chat/completions", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${BRIDGE_TOKEN}`,
+            "x-nano-enclave-id": ACME_ID,
+            "x-nano-enclave-slug": "acme",
+            "x-nano-ai-agent": agent,
+          },
+          body: JSON.stringify({
+            model: "nano-included",
+            max_tokens: 8192,
+            messages: [{ role: "user", content: "packet" }],
+          }),
+        }),
+        env,
+      );
+
+    // 1st & 2nd behavior_triage succeed within the reserved 25% slice.
+    expect((await callAgent("behavior_triage")).status).toBe(200);
+    expect((await callAgent("behavior_triage")).status).toBe(200);
+
+    // 3rd behavior_triage hits the reserved sub-cap (429 hosted_ai_behavior_triage_quota_exceeded)!
+    const cappedTriage = await callAgent("behavior_triage");
+    expect(cappedTriage.status).toBe(429);
+    const cappedBody = (await cappedTriage.json()) as { code?: string };
+    expect(cappedBody.code).toBe("hosted_ai_behavior_triage_quota_exceeded");
+    expect(Number(cappedTriage.headers.get("retry-after"))).toBeGreaterThanOrEqual(1);
+
+    // Interactive Search (`query`) and nano/etch (`parser`) STILL succeed on their protected 75% quota!
+    expect((await callAgent("query")).status).toBe(200);
+    expect((await callAgent("parser")).status).toBe(200);
+    expect(fetchSpy).toHaveBeenCalledTimes(4);
   });
 });
